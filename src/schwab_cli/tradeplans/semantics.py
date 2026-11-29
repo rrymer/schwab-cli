@@ -7,12 +7,15 @@ No class in this module places orders.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal, InvalidOperation
 from math import isfinite
 from typing import Any, ClassVar, Mapping
 
 from .contracts import (
     Action, Expression, GraphValidator, Literal, Operation, PlanCompiler,
-    PlanStep, Reference, Symbol, Option, Rule, SemanticInterpreter, Strategy, Stream,
+    PlanStep, Reference, Symbol, Option, OptionRight, SettlementType, ExerciseType,
+    Rule, SemanticInterpreter, Strategy, Stream,
     TradePlan, Transition,
 )
 
@@ -342,12 +345,34 @@ class ActionCompiler:
         legs = []
         for raw in raw_legs:
             leg = self.expressions.mapping(raw, "option leg")
-            self.expressions.keys(leg, {"side", "symbol", "underlying", "ratio"}, "option leg")
+            self.expressions.keys(
+                leg, {"side", "symbol", "underlying", "expiration", "strike", "right",
+                      "multiplier", "settlement_type", "exercise_type", "ratio"}, "option leg",
+            )
             side = self.expressions.identifier(leg.get("side"), "option side").upper()
             if side not in {"BUY", "SELL"}:
                 raise TradePlanSemanticError("Option leg side must be BUY or SELL")
             underlying = Symbol(self.expressions.identifier(leg.get("underlying"), "option underlying"))
-            symbol = Option(self.expressions.identifier(leg.get("symbol"), "option symbol"), underlying=underlying)
+            try:
+                expiration = datetime.fromisoformat(
+                    self.expressions.identifier(leg.get("expiration"), "option expiration")
+                )
+                strike = Decimal(str(leg["strike"]))
+                multiplier = Decimal(str(leg["multiplier"]))
+                right = OptionRight(self.expressions.identifier(leg.get("right"), "option right").upper())
+                settlement = SettlementType(
+                    self.expressions.identifier(leg.get("settlement_type"), "option settlement").upper()
+                )
+                exercise = ExerciseType(
+                    self.expressions.identifier(leg.get("exercise_type"), "option exercise type").upper()
+                )
+            except (ValueError, KeyError, InvalidOperation, OverflowError) as exc:
+                raise TradePlanSemanticError("Invalid or missing option contract terms") from exc
+            symbol = Option(
+                self.expressions.identifier(leg.get("symbol"), "option symbol"),
+                underlying=underlying, expiration=expiration, strike=strike, right=right,
+                multiplier=multiplier, settlement_type=settlement, exercise_type=exercise,
+            )
             ratio = leg.get("ratio", 1)
             if type(ratio) is not int or ratio < 1:
                 raise TradePlanSemanticError("Option leg ratio must be a positive integer")
