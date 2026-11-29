@@ -175,7 +175,29 @@ Schwab CLI `SELL` meaning of selling long holdings. Any later broker adapter
 must resolve position effect explicitly. `CLOSE` is a market flatten in qkt,
 so this compiler does not accept an entry order clause on `CLOSE`.
 
+Instrument identity is modeled explicitly: `Symbol(Reference)` has
+`Equity` and `Option` subclasses. ETFs use `Equity` for now. Generic
+`Reference` remains available for market-data and strategy-state expressions.
+Legacy plan actions may still use stream aliases as string targets.
+
+`OPEN OPTIONS` now requires concrete option symbols; this is a deliberate
+local simplification of upstream qkt's delta/DTE leg selector. A composite
+contains one or more `Buy`/`Sell` legs, each with an explicit option
+`symbol` and optional positive integer `ratio` (default 1). Parent
+`sizing` determines the total structure quantity/risk. Neither leg selection
+nor independent leg submission is performed here. Example:
+
+```yaml
+then:
+  action: OPEN
+  target: credit_spread
+  sizing: {unit: PCT_RISK, value: 1}
+  legs:
+    - {side: SELL, symbol: "SPXW  261218P06000000"}
+    - {side: BUY, symbol: "SPXW  261218P05950000"}
+```
+
 The monitor merged in #50 remains read-only. This PR **does not enable
 `positions add --plan --submit`**; PR #51 is superseded. Runtime capabilities,
-fill progression, order risk checks, and option structure resolution require
+fill progression and order risk checks require
 separate implementation.
