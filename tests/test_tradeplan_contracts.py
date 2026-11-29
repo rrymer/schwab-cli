@@ -50,10 +50,10 @@ class TradePlanContractTests(unittest.TestCase):
             self.assertIsInstance(symbol, Reference)
             self.assertIsInstance(symbol, Expression)
             self.assertEqual(symbol.references(), frozenset({symbol.name}))
-        self.assertNotIsInstance(Option("SPXW  261218P06000000"), Equity)
+        self.assertNotIsInstance(Option("SPXW  261218P06000000", underlying=Symbol("SPX")), Equity)
         with self.assertRaises(ValueError):
             Option(" ", underlying=Symbol("SPX"))
-        option_order = Buy(target=Option("SPXW  261218P06000000"),
+        option_order = Buy(target=Option("SPXW  261218P06000000", underlying=Symbol("SPX")),
                            sizing=SizingSpec(Literal(1)))
         self.assertIsInstance(option_order.target, Option)
         self.assertEqual(option_order.target.underlying, Symbol("SPX"))
