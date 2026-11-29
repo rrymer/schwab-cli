@@ -2,15 +2,34 @@
 import unittest
 from abc import ABC
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 
 from schwab_cli.tradeplans.semantics import Buy, SizingSpec
 
 from schwab_cli.tradeplans.contracts import (
     Action, ActionExecutor, ConditionEvaluator, DocumentLoader,
-    Equity, Expression, GraphValidator, Literal, Operation, Option, PlanCompiler, PlanStep,
+    Equity, ExerciseType, Expression, GraphValidator, Literal, Operation, Option,
+    OptionRight, SettlementType, PlanCompiler, PlanStep,
     Reference, Rule, SafeguardEvaluator, SemanticInterpreter, Strategy, Symbol,
     Stream, TradePlan, Transition,
 )
+
+
+
+def example_option(**overrides):
+    fields = dict(
+        name="SPXW  261218P06000000",
+        underlying=Symbol("SPX"),
+        expiration=datetime(2026, 12, 18, 21, tzinfo=timezone.utc),
+        strike=Decimal("6000"),
+        right=OptionRight.PUT,
+        multiplier=Decimal("100"),
+        settlement_type=SettlementType.CASH,
+        exercise_type=ExerciseType.EUROPEAN,
+    )
+    fields.update(overrides)
+    return Option(**fields)
 
 
 def sample():
@@ -45,22 +64,50 @@ class TradePlanContractTests(unittest.TestCase):
             Operation("AND", (Literal(True), "not an expression"))
 
     def test_symbols_are_typed_references(self):
-        for symbol in (Equity("SPY"), Equity("QQQ"), Option("SPXW  261218P06000000", underlying=Symbol("SPX"))):
+        for symbol in (Equity("SPY"), Equity("QQQ"), example_option()):
             self.assertIsInstance(symbol, Symbol)
             self.assertIsInstance(symbol, Reference)
             self.assertIsInstance(symbol, Expression)
             self.assertEqual(symbol.references(), frozenset({symbol.name}))
-        self.assertNotIsInstance(Option("SPXW  261218P06000000", underlying=Symbol("SPX")), Equity)
+        self.assertNotIsInstance(example_option(), Equity)
         with self.assertRaises(ValueError):
-            Option(" ", underlying=Symbol("SPX"))
-        option_order = Buy(target=Option("SPXW  261218P06000000", underlying=Symbol("SPX")),
+            example_option(name=" ")
+        option_order = Buy(target=example_option(),
                            sizing=SizingSpec(Literal(1)))
         self.assertIsInstance(option_order.target, Option)
         self.assertEqual(option_order.target.underlying, Symbol("SPX"))
         with self.assertRaises(TypeError):
             Option("SPXW  261218P06000000")
         with self.assertRaises(TypeError):
-            Option("SPXW  261218P06000000", underlying="SPX")
+            example_option(underlying="SPX")
+
+    def test_option_contract_terms_and_dte(self):
+        option = example_option()
+        self.assertEqual(option.right, OptionRight.PUT)
+        self.assertEqual(option.exercise_type, ExerciseType.EUROPEAN)
+        self.assertEqual(option.settlement_type, SettlementType.CASH)
+        self.assertEqual(option.strike, Decimal("6000"))
+        self.assertEqual(option.multiplier, Decimal("100"))
+        self.assertEqual(option.dte(option.expiration - timedelta(hours=36)), 1.5)
+        self.assertEqual(option.dte(option.expiration + timedelta(days=1)), -1)
+        self.assertEqual(option.dte(datetime(2026, 12, 18, 16, tzinfo=timezone.utc)), 5 / 24)
+        for attr, invalid in (
+            ("expiration", datetime(2026, 12, 18)),
+            ("strike", Decimal("NaN")),
+            ("strike", Decimal("0")),
+            ("multiplier", Decimal("-1")),
+            ("right", "PUT"),
+            ("settlement_type", "CASH"),
+            ("exercise_type", "EUROPEAN"),
+        ):
+            with self.subTest(attr=attr, invalid=invalid), self.assertRaises((ValueError, TypeError)):
+                example_option(**{attr: invalid})
+        with self.assertRaises(TypeError):
+            example_option().dte("2026-12-18")
+        with self.assertRaises(ValueError):
+            option.dte(datetime(2026, 12, 18))
+        with self.assertRaises(TypeError):
+            Option("SPXW  261218P06000000", underlying=Symbol("SPX"))
 
     def test_strategy_rule_and_action_validation(self):
         strategy, plan = sample()
