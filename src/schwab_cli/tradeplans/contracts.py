@@ -106,8 +106,8 @@ class Strategy:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("Strategy name cannot be empty")
-        if type(self.version) is not int or self.version < 1:
-            raise ValueError("Strategy version must be a positive integer")
+        if type(self.version) is not int or self.version < 0:
+            raise ValueError("Strategy version must be a nonnegative integer")
         if not self.streams:
             raise ValueError("Strategy must declare at least one stream")
 

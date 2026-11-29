@@ -489,8 +489,8 @@ class QktYamlSemanticInterpreter(SemanticInterpreter):
         helper.keys(data, {"name", "version", "symbols", "parameters"}, "strategy")
         name = helper.identifier(data.get("name"), "strategy.name")
         version = data.get("version")
-        if type(version) is not int or version < 1:
-            raise TradePlanSemanticError("strategy.version must be a positive integer")
+        if type(version) is not int or version < 0:
+            raise TradePlanSemanticError("strategy.version must be a nonnegative integer")
         symbols = helper.mapping(data.get("symbols"), "strategy.symbols")
         if not symbols:
             raise TradePlanSemanticError("strategy.symbols cannot be empty")
