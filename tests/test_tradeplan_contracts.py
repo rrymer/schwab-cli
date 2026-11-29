@@ -7,8 +7,8 @@ from schwab_cli.tradeplans.semantics import Buy, SizingSpec
 
 from schwab_cli.tradeplans.contracts import (
     Action, ActionExecutor, ConditionEvaluator, DocumentLoader,
-    Expression, GraphValidator, Literal, Operation, PlanCompiler, PlanStep,
-    Reference, Rule, SafeguardEvaluator, SemanticInterpreter, Strategy,
+    Equity, Expression, GraphValidator, Literal, Operation, Option, PlanCompiler, PlanStep,
+    Reference, Rule, SafeguardEvaluator, SemanticInterpreter, Strategy, Symbol,
     Stream, TradePlan, Transition,
 )
 
@@ -43,6 +43,19 @@ class TradePlanContractTests(unittest.TestCase):
         self.assertEqual(Literal(None).references(), frozenset())
         with self.assertRaises(TypeError):
             Operation("AND", (Literal(True), "not an expression"))
+
+    def test_symbols_are_typed_references(self):
+        for symbol in (Equity("SPY"), Equity("QQQ"), Option("SPXW  261218P06000000")):
+            self.assertIsInstance(symbol, Symbol)
+            self.assertIsInstance(symbol, Reference)
+            self.assertIsInstance(symbol, Expression)
+            self.assertEqual(symbol.references(), frozenset({symbol.name}))
+        self.assertNotIsInstance(Option("SPXW  261218P06000000"), Equity)
+        with self.assertRaises(ValueError):
+            Option(" ")
+        option_order = Buy(target=Option("SPXW  261218P06000000"),
+                           sizing=SizingSpec(Literal(1)))
+        self.assertIsInstance(option_order.target, Option)
 
     def test_strategy_rule_and_action_validation(self):
         strategy, plan = sample()
