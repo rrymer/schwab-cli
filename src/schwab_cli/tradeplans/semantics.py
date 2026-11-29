@@ -39,7 +39,7 @@ class SizingSpec:
 
 
 @dataclass(frozen=True)
-class OrderSpec:
+class OrderType:
     """qkt order clauses; price expressions are evaluated when the rule fires."""
     type: str = "MARKET"
     limit_price: Expression | None = None
@@ -87,7 +87,7 @@ class BracketSpec:
 class Trade(Action):
     """Base action that targets an instrument/stream. No side effects."""
     target: str
-    order: OrderSpec | None = None
+    order: OrderType | None = None
 
     def __post_init__(self) -> None:
         if type(self.target) is not str or not self.target.strip():
@@ -301,12 +301,12 @@ class ActionCompiler:
             return SizingSpec(self.expressions.compile(value.get("value")), unit)
         return SizingSpec(self.expressions.compile(value))
 
-    def order(self, value: Any) -> OrderSpec:
+    def order(self, value: Any) -> OrderType:
         data = self.expressions.mapping(value, "order")
         self.expressions.keys(data, {"type", "limit_price", "stop_price", "trail", "tif", "until"}, "order")
         kind = self.expressions.identifier(data.get("type", "MARKET"), "order type").upper()
         tif = self.expressions.identifier(data.get("tif", "GTC"), "time in force").upper()
-        return OrderSpec(
+        return OrderType(
             type=kind, tif=tif,
             limit_price=self.expressions.compile(data["limit_price"]) if "limit_price" in data else None,
             stop_price=self.expressions.compile(data["stop_price"]) if "stop_price" in data else None,
