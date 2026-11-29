@@ -9,6 +9,7 @@ from schwab_cli.tradeplans.contracts import (
     Reference, SettlementType, Symbol,
 )
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from schwab_cli.tradeplans.resolver import ContractResolver
 from schwab_cli.tradeplans.semantics import (
     ActionCompiler, BracketSpec, Buy, Cancel, CancelAll, Close, CloseAll,
     ExpressionCompiler, Flatten, Latch, Log, OcoEntry, OpenOptions, OrderType,
@@ -18,7 +19,22 @@ from schwab_cli.tradeplans.semantics import (
 
 class ConcreteActionTests(unittest.TestCase):
     def setUp(self):
-        self.compiler = ActionCompiler()
+        names = {
+            "SPXW  261218P06000000": (Decimal("6000"), OptionRight.PUT),
+            "SPXW  261218P05950000": (Decimal("5950"), OptionRight.PUT),
+            "SPXW  261218C06100000": (Decimal("6100"), OptionRight.CALL),
+        }
+        contracts = {
+            name: Option(
+                name, underlying=Symbol("SPX"),
+                expiration=datetime(2026, 12, 18, 21, tzinfo=timezone.utc),
+                strike=strike, right=right, multiplier=Decimal("100"),
+                settlement_type=SettlementType.CASH,
+                exercise_type=ExerciseType.EUROPEAN,
+            )
+            for name, (strike, right) in names.items()
+        }
+        self.compiler = ActionCompiler(resolver=ContractResolver(contracts.get))
         self.aliases = {"spy", "qqq"}
 
     def compile(self, **values):
@@ -149,12 +165,8 @@ class ConcreteActionTests(unittest.TestCase):
         action = self.compile(action="OPEN", target="ps",
                               sizing={"unit": "PCT_RISK", "value": 1},
                               legs=[
-                                  {"side": "SELL", "symbol": "SPXW  261218P06000000", "underlying": "SPX", "expiration": "2026-12-18T21:00:00+00:00",
-                                   "strike": 6000, "right": "PUT", "multiplier": 100,
-                                   "settlement_type": "CASH", "exercise_type": "EUROPEAN"},
-                                  {"side": "BUY", "symbol": "SPXW  261218P05950000", "underlying": "SPX", "expiration": "2026-12-18T21:00:00+00:00",
-                                   "strike": 5950, "right": "PUT", "multiplier": 100,
-                                   "settlement_type": "CASH", "exercise_type": "EUROPEAN"},
+                                  {"side": "SELL", "symbol": "SPXW  261218P06000000"},
+                                  {"side": "BUY", "symbol": "SPXW  261218P05950000"},
                               ])
         self.assertIsInstance(action, OpenOptions)
         self.assertIsInstance(action, Trade)
@@ -173,9 +185,7 @@ class ConcreteActionTests(unittest.TestCase):
     def test_one_leg_options_and_integer_ratios(self):
         action = self.compile(
             action="OPEN", target="call", sizing=2,
-            legs=[{"side": "BUY", "symbol": "SPXW  261218C06100000", "underlying": "SPX", "expiration": "2026-12-18T21:00:00+00:00",
-                                   "strike": 6100, "right": "CALL", "multiplier": 100,
-                                   "settlement_type": "CASH", "exercise_type": "EUROPEAN", "ratio": 3}],
+            legs=[{"side": "BUY", "symbol": "SPXW  261218C06100000", "ratio": 3}],
         )
         self.assertIsInstance(action, Trade)
         self.assertEqual(len(action.legs), 1)
@@ -190,9 +200,7 @@ class ConcreteActionTests(unittest.TestCase):
         spec = dict(action="OPEN", target="ps", sizing=1,
                     legs=[{"side": "SELL", "symbol": "SPXW  261218P06000000"}])
         for legs in ([],
-                     [{"side": "SELL", "symbol": "SPXW  261218P06000000", "underlying": "SPX", "expiration": "2026-12-18T21:00:00+00:00",
-                                   "strike": 6000, "right": "PUT", "multiplier": 100,
-                                   "settlement_type": "CASH", "exercise_type": "EUROPEAN", "ratio": 1.5}],
+                     [{"side": "SELL", "symbol": "SPXW  261218P06000000", "ratio": 1.5}],
                      [{"side": "BUY", "option_type": "PUT", "delta": .2}]):
             with self.subTest(legs=legs), self.assertRaises(TradePlanSemanticError):
                 self.compile(**{**spec, "legs": legs})
@@ -200,22 +208,23 @@ class ConcreteActionTests(unittest.TestCase):
             OpenOptions(target="ps", sizing=SizingSpec(Literal(1)),
                         legs=(self.compile(action="BUY", target="spy", sizing=1),))
 
-    def test_option_contract_fields_are_required_at_compile_time(self):
-        valid = dict(
-            action="OPEN", target="single", sizing=1,
-            legs=[{"side": "BUY", "symbol": "SPXW  261218P06000000",
-                   "underlying": "SPX", "expiration": "2026-12-18T21:00:00+00:00",
-                   "strike": 6000, "right": "PUT", "multiplier": 100,
-                   "settlement_type": "CASH", "exercise_type": "EUROPEAN"}],
-        )
-        for field in ("underlying", "expiration", "strike", "right",
-                      "multiplier", "settlement_type", "exercise_type"):
-            leg = {k: v for k, v in valid["legs"][0].items() if k != field}
-            with self.subTest(field=field), self.assertRaises((TradePlanSemanticError, ValueError, TypeError)):
-                self.compile(**{**valid, "legs": [leg]})
-        bad = {**valid["legs"][0], "expiration": "2026-12-18"}
-        with self.assertRaises(ValueError):
-            self.compile(**{**valid, "legs": [bad]})
+    def test_option_yaml_uses_only_symbol_and_validates_metadata(self):
+        spec = dict(action="OPEN", target="spread", sizing=1,
+                    legs=[{"side": "SELL", "symbol": "SPXW  261218P06000000"},
+                          {"side": "BUY", "symbol": "SPXW  261218P05950000"}])
+        spread = self.compile(**spec)
+        self.assertEqual(spread.legs[0].target.strike, Decimal("6000"))
+        self.assertEqual(spread.legs[1].target.strike, Decimal("5950"))
+        with self.assertRaisesRegex(TradePlanSemanticError, "unsupported fields"):
+            self.compile(**{**spec, "legs": [
+                {"side": "SELL", "symbol": "SPXW  261218P06000000", "strike": 5900}
+            ]})
+        with self.assertRaisesRegex(TradePlanSemanticError, "Unresolved"):
+            self.compile(**{**spec, "legs": [
+                {"side": "SELL", "symbol": "SPXW  261218P06500000"}
+            ]})
+        with self.assertRaisesRegex(TradePlanSemanticError, "requires an injected"):
+            ActionCompiler().compile(spec, self.aliases)
 
     def test_invalid_actions_fail_closed(self):
         invalid = (
