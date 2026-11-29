@@ -37,6 +37,8 @@ class ConcreteActionTests(unittest.TestCase):
         close = self.compile(action="close", target="spy")
         self.assertIsInstance(buy, Buy)
         self.assertIsInstance(sell, Sell)
+        self.assertIs(type(buy).__bases__[0], Trade)
+        self.assertIs(type(sell).__bases__[0], Trade)
         self.assertIsInstance(close, Close)
         self.assertEqual([buy.verb, sell.verb, close.verb], ["BUY", "SELL", "CLOSE"])
         self.assertEqual(buy.arguments, {"sizing": 2})
