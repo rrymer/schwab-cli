@@ -2,7 +2,7 @@
 import unittest
 from dataclasses import FrozenInstanceError
 
-from schwab_cli.tradeplans.contracts import Action, Literal, Operation, Option, Reference
+from schwab_cli.tradeplans.contracts import Action, Literal, Operation, Option, Reference, Symbol
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 from schwab_cli.tradeplans.semantics import (
     ActionCompiler, BracketSpec, Buy, Cancel, CancelAll, Close, CloseAll,
@@ -142,27 +142,29 @@ class ConcreteActionTests(unittest.TestCase):
         action = self.compile(action="OPEN", target="ps",
                               sizing={"unit": "PCT_RISK", "value": 1},
                               legs=[
-                                  {"side": "SELL", "symbol": "SPXW  261218P06000000"},
-                                  {"side": "BUY", "symbol": "SPXW  261218P05950000"},
+                                  {"side": "SELL", "symbol": "SPXW  261218P06000000", "underlying": "SPX"},
+                                  {"side": "BUY", "symbol": "SPXW  261218P05950000", "underlying": "SPX"},
                               ])
         self.assertIsInstance(action, OpenOptions)
         self.assertIsInstance(action, Trade)
         self.assertIsInstance(action.legs[0], Sell)
         self.assertIsInstance(action.legs[1], Buy)
-        self.assertEqual(action.legs[0].target, Option("SPXW  261218P06000000"))
+        self.assertEqual(action.legs[0].target, Option("SPXW  261218P06000000", underlying=Symbol("SPX")))
         self.assertEqual(action.legs[1].target.name, "SPXW  261218P05950000")
+        self.assertEqual(action.legs[1].target.underlying, Symbol("SPX"))
         self.assertEqual(action.sizing.unit, "PCT_RISK")
 
     def test_one_leg_options_and_integer_ratios(self):
         action = self.compile(
             action="OPEN", target="call", sizing=2,
-            legs=[{"side": "BUY", "symbol": "SPXW  261218C06100000", "ratio": 3}],
+            legs=[{"side": "BUY", "symbol": "SPXW  261218C06100000", "underlying": "SPX", "ratio": 3}],
         )
         self.assertIsInstance(action, Trade)
         self.assertEqual(len(action.legs), 1)
         self.assertIsInstance(action.legs[0], Buy)
         self.assertEqual(action.legs[0].sizing.value, Literal(3))
         self.assertIsInstance(action.legs[0].target, Option)
+        self.assertEqual(action.legs[0].target.underlying.name, "SPX")
         self.assertNotIsInstance(action.legs[0], Sell)
         self.assertNotIsInstance(self.compile(action="SELL", target="spy", sizing=1), Buy)
 
@@ -170,7 +172,7 @@ class ConcreteActionTests(unittest.TestCase):
         spec = dict(action="OPEN", target="ps", sizing=1,
                     legs=[{"side": "SELL", "symbol": "SPXW  261218P06000000"}])
         for legs in ([],
-                     [{"side": "SELL", "symbol": "SPXW  261218P06000000", "ratio": 1.5}],
+                     [{"side": "SELL", "symbol": "SPXW  261218P06000000", "underlying": "SPX", "ratio": 1.5}],
                      [{"side": "BUY", "option_type": "PUT", "delta": .2}]):
             with self.subTest(legs=legs), self.assertRaises(TradePlanSemanticError):
                 self.compile(**{**spec, "legs": legs})
