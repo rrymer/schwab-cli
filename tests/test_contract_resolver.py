@@ -8,6 +8,8 @@ from schwab_cli.tradeplans.contracts import (
     ExerciseType, Option, OptionRight, SettlementType, Symbol,
 )
 from schwab_cli.tradeplans.resolver import ContractResolutionError, ContractResolver
+from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from schwab_cli.tradeplans.semantics import ActionCompiler, QktYamlPlanCompiler, OpenOptions, TradePlanSemanticError
 
 
 NAME = "SPXW  261218P06000000"
@@ -62,6 +64,45 @@ class ContractResolverTests(unittest.TestCase):
 
         with self.assertRaisesRegex(ContractResolutionError, "lookup failed"):
             ContractResolver(broken).resolve(NAME)
+
+    def test_full_yaml_plan_resolves_options_from_symbols(self):
+        metadata = {NAME: contract()}
+        other_name = "SPXW  261218P05950000"
+        metadata[other_name] = contract(name=other_name, strike=Decimal("5950"))
+        source = """
+strategy:
+  name: uat_spx_spread
+  version: 1
+  symbols:
+    spx: {source: "SCHWAB:SPX", timeframe: quote}
+plan:
+  id: hold_to_expiry
+  entry: open
+  blocks:
+    open:
+      when: {op: "*"}
+      then:
+        action: OPEN
+        target: put_spread
+        sizing: 1
+        legs:
+          - {side: SELL, symbol: "SPXW  261218P06000000"}
+          - {side: BUY, symbol: "SPXW  261218P05950000"}
+        next: END
+    END:
+      when: {op: "*"}
+      then: {action: STOP}
+"""
+        compiler = QktYamlPlanCompiler(
+            actions=ActionCompiler(resolver=ContractResolver(metadata.get))
+        )
+        plan = YamlDocumentLoader(compiler=compiler).load(source)
+        trade = plan.steps[0].actions[0]
+        self.assertIsInstance(trade, OpenOptions)
+        self.assertEqual(tuple(leg.target.strike for leg in trade.legs),
+                         (Decimal("6000"), Decimal("5950")))
+        with self.assertRaisesRegex(TradePlanSemanticError, "requires an injected"):
+            YamlDocumentLoader().load(source)
 
     def test_contract_is_immutable(self):
         original = contract()
