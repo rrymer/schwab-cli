@@ -4,8 +4,10 @@ from dataclasses import FrozenInstanceError
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from schwab_cli.tradeplans.contracts import Action, ExerciseType, Literal, Operation, Option, OptionRight,
-    Reference, SettlementType, Symbol
+from schwab_cli.tradeplans.contracts import (
+    Action, ExerciseType, Literal, Operation, Option, OptionRight,
+    Reference, SettlementType, Symbol,
+)
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 from schwab_cli.tradeplans.semantics import (
     ActionCompiler, BracketSpec, Buy, Cancel, CancelAll, Close, CloseAll,
