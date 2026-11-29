@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Mapping
 
 from .contracts import (
     Action, Expression, GraphValidator, Literal, Operation, PlanCompiler,
-    PlanStep, Reference, Symbol, Equity, Option, Rule, SemanticInterpreter, Strategy, Stream,
+    PlanStep, Reference, Symbol, Option, Rule, SemanticInterpreter, Strategy, Stream,
     TradePlan, Transition,
 )
 
