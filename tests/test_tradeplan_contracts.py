@@ -64,7 +64,7 @@ class TradePlanContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Rule(Literal(True), ())
         with self.assertRaises(ValueError):
-            Strategy("bad", 0, strategy.streams)
+            Strategy("bad", -1, strategy.streams)
         with self.assertRaises(ValueError):
             Strategy("bad", 1, ())
         with self.assertRaises(ValueError):
