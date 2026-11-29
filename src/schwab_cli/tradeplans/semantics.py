@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Mapping
 
 from .contracts import (
     Action, Expression, GraphValidator, Literal, Operation, PlanCompiler,
-    PlanStep, Reference, Rule, SemanticInterpreter, Strategy, Stream,
+    PlanStep, Reference, Symbol, Equity, Option, Rule, SemanticInterpreter, Strategy, Stream,
     TradePlan, Transition,
 )
 
@@ -86,46 +86,16 @@ class BracketSpec:
 @dataclass(frozen=True, kw_only=True)
 class Trade(Action):
     """Base action that targets an instrument/stream. No side effects."""
-    target: str
+    target: str | Symbol
     order: OrderType | None = None
 
     def __post_init__(self) -> None:
-        if type(self.target) is not str or not self.target.strip():
-            raise TradePlanSemanticError("Trade requires a target stream")
+        if not isinstance(self.target, Symbol) and (type(self.target) is not str or not self.target.strip()):
+            raise TradePlanSemanticError("Trade requires a target stream or Symbol")
 
     @property
     def arguments(self) -> Mapping[str, Any]:
         return {"order": self.order} if self.order is not None else {}
-
-
-@dataclass(frozen=True)
-class OptionSelection:
-    """Unresolved qkt option contract selection."""
-    option_type: str
-    delta: Expression
-    dte_min: int | None = None
-    dte_max: int | None = None
-    same_expiry: bool = False
-
-    def __post_init__(self):
-        if self.option_type not in {"PUT", "CALL"}:
-            raise TradePlanSemanticError("Option type must be PUT or CALL")
-        if not isinstance(self.delta, Expression):
-            raise TradePlanSemanticError("Option delta must be an Expression")
-        if isinstance(self.delta, Literal) and (
-            type(self.delta.value) not in (int, float)
-            or not isfinite(self.delta.value)
-            or not 0 < self.delta.value <= 1
-        ):
-            raise TradePlanSemanticError("Option delta must be between zero and one")
-        if type(self.same_expiry) is not bool:
-            raise TradePlanSemanticError("same_expiry must be boolean")
-        if self.same_expiry:
-            if self.dte_min is not None or self.dte_max is not None:
-                raise TradePlanSemanticError("SAME EXPIRY cannot also specify DTE")
-        elif (type(self.dte_min) is not int or type(self.dte_max) is not int
-              or not 0 <= self.dte_min <= self.dte_max):
-            raise TradePlanSemanticError("Option selection requires DTE range or SAME EXPIRY")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -133,7 +103,6 @@ class EntryTrade(Trade):
     """Common entry attributes; BUY and SELL are sibling actions."""
     sizing: SizingSpec
     bracket: BracketSpec | None = None
-    option: OptionSelection | None = None
 
     @property
     def arguments(self) -> Mapping[str, Any]:
@@ -144,8 +113,6 @@ class EntryTrade(Trade):
             data["order"] = self.order
         if self.bracket is not None:
             data["bracket"] = self.bracket
-        if self.option is not None:
-            data["option"] = self.option
         return data
 
 
@@ -254,26 +221,20 @@ class Latch(Action):
 
 @dataclass(frozen=True, kw_only=True)
 class OpenOptions(Trade):
-    """Composite transaction with one or more BUY/SELL option legs."""
-    venue: str
-    root: str
+    """One composite transaction whose legs identify concrete option symbols."""
     legs: tuple[Buy | Sell, ...]
     sizing: SizingSpec
     verb: ClassVar[str] = "OPEN"
 
-    def __post_init__(self):
+    def __post_init__(self) -> None:
         super().__post_init__()
-        if not self.venue.strip() or not self.root.strip():
-            raise TradePlanSemanticError("OPEN OPTIONS requires venue and root")
-        if not self.legs or not all(type(x) in (Buy, Sell) for x in self.legs):
-            raise TradePlanSemanticError("OPEN OPTIONS requires at least one BUY/SELL leg")
-        if self.order is not None:
-            raise TradePlanSemanticError("Composite order instructions are not supported")
+        if not self.legs or not all(type(leg) in (Buy, Sell) for leg in self.legs):
+            raise TradePlanSemanticError("OPEN OPTIONS requires one or more BUY/SELL legs")
         for leg in self.legs:
-            if leg.target != self.target or leg.option is None:
-                raise TradePlanSemanticError("Leg must reference parent and option selection")
+            if not isinstance(leg.target, Option):
+                raise TradePlanSemanticError("Every OPEN OPTIONS leg must target an Option symbol")
             if leg.order is not None or leg.bracket is not None:
-                raise TradePlanSemanticError("No independent leg orders or brackets")
+                raise TradePlanSemanticError("No independently submitted leg orders or brackets")
             if (leg.sizing.unit != "UNITS"
                 or not isinstance(leg.sizing.value, Literal)
                 or type(leg.sizing.value.value) is not int
@@ -371,7 +332,7 @@ class ActionCompiler:
         )
 
     def options(self, data: dict) -> OpenOptions:
-        self.expressions.keys(data, {"action", "target", "venue", "root", "legs", "sizing"}, "OPEN")
+        self.expressions.keys(data, {"action", "target", "legs", "sizing"}, "OPEN")
         target = self.expressions.identifier(data.get("target"), "structure alias")
         raw_legs = data.get("legs")
         if type(raw_legs) is not list or not raw_legs:
@@ -381,30 +342,19 @@ class ActionCompiler:
         legs = []
         for raw in raw_legs:
             leg = self.expressions.mapping(raw, "option leg")
-            self.expressions.keys(
-                leg, {"side", "option_type", "delta", "dte_min", "dte_max",
-                      "same_expiry", "ratio"}, "option leg",
-            )
+            self.expressions.keys(leg, {"side", "symbol", "ratio"}, "option leg")
             side = self.expressions.identifier(leg.get("side"), "option side").upper()
             if side not in {"BUY", "SELL"}:
-                raise TradePlanSemanticError("Option side must be BUY or SELL")
-            selection = OptionSelection(
-                option_type=self.expressions.identifier(leg.get("option_type"), "option type").upper(),
-                delta=self.expressions.compile(leg.get("delta")),
-                dte_min=leg.get("dte_min"), dte_max=leg.get("dte_max"),
-                same_expiry=leg.get("same_expiry", False),
-            )
+                raise TradePlanSemanticError("Option leg side must be BUY or SELL")
+            symbol = Option(self.expressions.identifier(leg.get("symbol"), "option symbol"))
             ratio = leg.get("ratio", 1)
             if type(ratio) is not int or ratio < 1:
                 raise TradePlanSemanticError("Option leg ratio must be a positive integer")
             legs.append((Buy if side == "BUY" else Sell)(
-                target=target, sizing=SizingSpec(Literal(ratio)), option=selection,
+                target=symbol, sizing=SizingSpec(Literal(ratio)),
             ))
         return OpenOptions(
-            target=target,
-            venue=self.expressions.identifier(data.get("venue"), "options venue"),
-            root=self.expressions.identifier(data.get("root"), "options root"),
-            legs=tuple(legs), sizing=self.sizing(data["sizing"]),
+            target=target, legs=tuple(legs), sizing=self.sizing(data["sizing"]),
         )
 
     def latch(self, data: dict, aliases: set[str]) -> Latch:
