@@ -45,17 +45,22 @@ class TradePlanContractTests(unittest.TestCase):
             Operation("AND", (Literal(True), "not an expression"))
 
     def test_symbols_are_typed_references(self):
-        for symbol in (Equity("SPY"), Equity("QQQ"), Option("SPXW  261218P06000000")):
+        for symbol in (Equity("SPY"), Equity("QQQ"), Option("SPXW  261218P06000000", underlying=Symbol("SPX"))):
             self.assertIsInstance(symbol, Symbol)
             self.assertIsInstance(symbol, Reference)
             self.assertIsInstance(symbol, Expression)
             self.assertEqual(symbol.references(), frozenset({symbol.name}))
         self.assertNotIsInstance(Option("SPXW  261218P06000000"), Equity)
         with self.assertRaises(ValueError):
-            Option(" ")
+            Option(" ", underlying=Symbol("SPX"))
         option_order = Buy(target=Option("SPXW  261218P06000000"),
                            sizing=SizingSpec(Literal(1)))
         self.assertIsInstance(option_order.target, Option)
+        self.assertEqual(option_order.target.underlying, Symbol("SPX"))
+        with self.assertRaises(TypeError):
+            Option("SPXW  261218P06000000")
+        with self.assertRaises(TypeError):
+            Option("SPXW  261218P06000000", underlying="SPX")
 
     def test_strategy_rule_and_action_validation(self):
         strategy, plan = sample()
