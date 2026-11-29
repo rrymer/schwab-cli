@@ -57,7 +57,14 @@ class Equity(Symbol):
 
 @dataclass(frozen=True)
 class Option(Symbol):
-    """An identified option contract (broker/OCC symbol, not selection rules)."""
+    """An identified option contract and its required underlying instrument."""
+
+    underlying: Symbol
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.underlying, Symbol):
+            raise TypeError("Option underlying must be a Symbol")
 
 
 @dataclass(frozen=True)
