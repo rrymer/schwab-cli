@@ -175,43 +175,53 @@ Schwab CLI `SELL` meaning of selling long holdings. Any later broker adapter
 must resolve position effect explicitly. `CLOSE` is a market flatten in qkt,
 so this compiler does not accept an entry order clause on `CLOSE`.
 
-Instrument identity is modeled explicitly: `Symbol(Reference)` has
-`Equity` and `Option` subclasses. Every `Option` requires `underlying: Symbol`, timezone-aware `expiration`, positive `Decimal` `strike` and `multiplier`, `OptionRight`, `SettlementType`, and `ExerciseType`. `Option.dte(as_of)` returns fractional calendar days from an explicit timezone-aware datetime. No quotes or market lookups are involved. ETFs use `Equity` for now. Generic
-`Reference` remains available for market-data and strategy-state expressions.
-Legacy plan actions may still use stream aliases as string targets.
+Instrument identity is modeled explicitly: `Symbol(Reference)` has `Equity`
+and `Option` subclasses. `Option` retains required immutable contract terms:
+underlying symbol, timezone-aware expiration, decimal strike and multiplier,
+put/call right, settlement and exercise conventions. `dte(as_of)` computes
+fractional calendar days without accessing a clock or market feed.
 
-`OPEN OPTIONS` now requires concrete option symbols; this is a deliberate
-local simplification of upstream qkt's delta/DTE leg selector. A composite
-contains one or more `Buy`/`Sell` legs, each with an explicit option
-`symbol`, required `underlying` symbol, expiration, strike, right, multiplier, settlement/exercise type, and optional positive integer `ratio` (default 1). Parent
-`sizing` determines the total structure quantity/risk. Neither leg selection
-nor independent leg submission is performed here. Example:
+**Option legs in YAML now specify only an option symbol and direction, plus an
+optional positive integer ratio.** Contract fields are supplied by an injected
+`ContractResolver`, which parses the OCC-style symbol and checks the
+metadata-provided expiration date, strike and right against the encoded values.
+The metadata lookup also supplies the underlying, expiration timestamp,
+multiplier, settlement and exercise type. Unknown symbols, mismatches, and
+missing resolver configuration fail closed. Symbol parsing alone does not
+establish authoritative contract metadata, and no Schwab metadata adapter
+is connected yet.
+
+`OPEN OPTIONS` is a composite transaction, never independently submitted legs:
 
 ```yaml
 then:
   action: OPEN
   target: credit_spread
-  sizing: {unit: PCT_RISK, value: 1}
+  sizing: 1
   legs:
-    - side: SELL
-      symbol: "SPXW  261218P06000000"
-      underlying: SPX
-      expiration: "2026-12-18T21:00:00+00:00"
-      strike: 6000
-      right: PUT
-      multiplier: 100
-      settlement_type: CASH
-      exercise_type: EUROPEAN
-    - side: BUY
-      symbol: "SPXW  261218P05950000"
-      underlying: SPX
-      expiration: "2026-12-18T21:00:00+00:00"
-      strike: 5950
-      right: PUT
-      multiplier: 100
-      settlement_type: CASH
-      exercise_type: EUROPEAN
+    - {side: SELL, symbol: "SPXW  261218P06000000"}
+    - {side: BUY, symbol: "SPXW  261218P05950000"}
+  next: END
 ```
+
+For an offline test or injected loader, a lookup returns validated `Option`
+objects keyed by the full broker symbol:
+
+```python
+from schwab_cli.tradeplans.resolver import ContractResolver
+from schwab_cli.tradeplans.semantics import ActionCompiler, QktYamlPlanCompiler
+from schwab_cli.tradeplans.loader import YamlDocumentLoader
+
+# contracts: dict[str, Option], populated from trusted fixture metadata
+resolver = ContractResolver(contracts.get)
+compiler = QktYamlPlanCompiler(actions=ActionCompiler(resolver=resolver))
+plan = YamlDocumentLoader(compiler=compiler).load(yaml_text)
+```
+
+This deliberately does **not** infer SPX contract conventions from the root,
+use market quotes, or contact Schwab. Dynamic contract lookup will be
+implemented through a provider adapter separately. For now, the default
+loader rejects `OPEN OPTIONS` if no resolver is injected.
 
 The monitor merged in #50 remains read-only. This PR **does not enable
 `positions add --plan --submit`**; PR #51 is superseded. Runtime capabilities,
