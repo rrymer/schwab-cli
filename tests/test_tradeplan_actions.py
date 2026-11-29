@@ -6,7 +6,7 @@ from schwab_cli.tradeplans.contracts import Action, Literal, Operation, Referenc
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 from schwab_cli.tradeplans.semantics import (
     ActionCompiler, BracketSpec, Buy, Cancel, CancelAll, Close, CloseAll,
-    ExpressionCompiler, Flatten, Latch, Log, OcoEntry, OpenOptions, OrderSpec,
+    ExpressionCompiler, Flatten, Latch, Log, OcoEntry, OpenOptions, OrderType,
     Resize, Sell, SizingSpec, Stop, Trade, TradePlanSemanticError,
 )
 
@@ -54,7 +54,7 @@ class ConcreteActionTests(unittest.TestCase):
             with self.subTest(order_data=order_data):
                 trade = self.compile(action="BUY", target="spy", sizing=1,
                                      order=order_data)
-                self.assertIsInstance(trade.order, OrderSpec)
+                self.assertIsInstance(trade.order, OrderType)
                 self.assertEqual(trade.order.type, kind)
                 if kind == "LIMIT":
                     self.assertIsInstance(trade.order.limit_price, (Reference, Literal))
