@@ -6,7 +6,7 @@ from schwab_cli.tradeplans.contracts import Action, Literal, Operation, Referenc
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 from schwab_cli.tradeplans.semantics import (
     ActionCompiler, BracketSpec, Buy, Cancel, CancelAll, Close, CloseAll,
-    ExpressionCompiler, Flatten, Latch, Log, OcoEntry, OpenOptions, OrderType,
+    ExpressionCompiler, Flatten, Latch, Log, OcoEntry, OpenOptions, OptionSelection, OrderType,
     Resize, Sell, SizingSpec, Stop, Trade, TradePlanSemanticError,
 )
 
@@ -148,11 +148,44 @@ class ConcreteActionTests(unittest.TestCase):
                                    "same_expiry": True},
                               ])
         self.assertIsInstance(action, OpenOptions)
-        self.assertEqual(action.legs[1].same_expiry, True)
+        self.assertIsInstance(action, Trade)
+        self.assertIsInstance(action.legs[0], Sell)
+        self.assertIsInstance(action.legs[1], Buy)
+        self.assertEqual(action.legs[1].option.same_expiry, True)
+        self.assertEqual(action.legs[0].sizing.value, Literal(1))
+        self.assertEqual(action.sizing.unit, "PCT_RISK")
         with self.assertRaises(TradePlanSemanticError):
             self.compile(action="OPEN", target="ps", venue="SCHWAB", root="SPX",
                          sizing=1, legs=[{"side": "BUY", "option_type": "PUT",
                                          "delta": 2, "same_expiry": True}])
+
+    def test_one_leg_options_and_integer_ratios(self):
+        action = self.compile(
+            action="OPEN", target="call", venue="SCHWAB", root="SPX",
+            sizing=2, legs=[
+                {"side": "BUY", "option_type": "CALL", "delta": 0.5,
+                 "dte_min": 7, "dte_max": 14, "ratio": 3},
+            ],
+        )
+        self.assertIsInstance(action, Trade)
+        self.assertEqual(len(action.legs), 1)
+        self.assertIsInstance(action.legs[0], Buy)
+        self.assertEqual(action.legs[0].sizing.value, Literal(3))
+        self.assertEqual(action.legs[0].option.option_type, "CALL")
+        self.assertNotIsInstance(action.legs[0], Sell)
+        self.assertNotIsInstance(self.compile(action="SELL", target="spy", sizing=1), Buy)
+
+    def test_invalid_composite_shapes_fail_closed(self):
+        spec = dict(action="OPEN", target="ps", venue="SCHWAB", root="SPX",
+                    sizing=1, legs=[{"side": "SELL", "option_type": "PUT",
+                                     "delta": 0.2, "dte_min": 30, "dte_max": 45}])
+        for legs in ([], [{"side": "SELL", "option_type": "PUT", "delta": .2,
+                            "dte_min": 30, "dte_max": 45, "ratio": 1.5}]):
+            with self.subTest(legs=legs), self.assertRaises(TradePlanSemanticError):
+                self.compile(**{**spec, "legs": legs})
+        with self.assertRaises(TradePlanSemanticError):
+            OpenOptions(target="ps", venue="SCHWAB", root="SPX", sizing=SizingSpec(Literal(1)),
+                        legs=(self.compile(action="BUY", target="spy", sizing=1),))
 
     def test_invalid_actions_fail_closed(self):
         invalid = (
