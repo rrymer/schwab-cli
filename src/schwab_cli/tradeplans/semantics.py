@@ -101,32 +101,38 @@ class Trade(Action):
         return {"order": self.order} if self.order is not None else {}
 
 
+def _sized_trade_arguments(trade: Buy | Sell) -> Mapping[str, Any]:
+    """Serialize common BUY/SELL clauses without inventing an entry superclass."""
+    size = trade.sizing.value
+    value = size.value if isinstance(size, Literal) and trade.sizing.unit == "UNITS" else trade.sizing
+    data: dict[str, Any] = {"sizing": value}
+    if trade.order is not None:
+        data["order"] = trade.order
+    if trade.bracket is not None:
+        data["bracket"] = trade.bracket
+    return data
+
+
 @dataclass(frozen=True, kw_only=True)
-class EntryTrade(Trade):
-    """Common entry attributes; BUY and SELL are sibling actions."""
+class Buy(Trade):
     sizing: SizingSpec
     bracket: BracketSpec | None = None
+    verb: ClassVar[str] = "BUY"
 
     @property
     def arguments(self) -> Mapping[str, Any]:
-        size = self.sizing.value
-        value = size.value if isinstance(size, Literal) and self.sizing.unit == "UNITS" else self.sizing
-        data: dict[str, Any] = {"sizing": value}
-        if self.order is not None:
-            data["order"] = self.order
-        if self.bracket is not None:
-            data["bracket"] = self.bracket
-        return data
+        return _sized_trade_arguments(self)
 
 
 @dataclass(frozen=True, kw_only=True)
-class Buy(EntryTrade):
-    verb: ClassVar[str] = "BUY"
-
-
-@dataclass(frozen=True, kw_only=True)
-class Sell(EntryTrade):
+class Sell(Trade):
+    sizing: SizingSpec
+    bracket: BracketSpec | None = None
     verb: ClassVar[str] = "SELL"
+
+    @property
+    def arguments(self) -> Mapping[str, Any]:
+        return _sized_trade_arguments(self)
 
 
 @dataclass(frozen=True, kw_only=True)
