@@ -46,6 +46,21 @@ class Reference(Expression):
 
 
 @dataclass(frozen=True)
+class Symbol(Reference):
+    """Explicit tradable instrument identity, as distinct from a data reference."""
+
+
+@dataclass(frozen=True)
+class Equity(Symbol):
+    """An equity-traded instrument, including shares of ETFs."""
+
+
+@dataclass(frozen=True)
+class Option(Symbol):
+    """An identified option contract (broker/OCC symbol, not selection rules)."""
+
+
+@dataclass(frozen=True)
 class Operation(Expression):
     """An operator or function call; no operator is executed during construction."""
 
