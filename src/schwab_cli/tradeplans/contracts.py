@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
 from typing import Any, Mapping
 
 
@@ -55,16 +58,59 @@ class Equity(Symbol):
     """An equity-traded instrument, including shares of ETFs."""
 
 
+class OptionRight(str, Enum):
+    CALL = "CALL"
+    PUT = "PUT"
+
+
+class SettlementType(str, Enum):
+    CASH = "CASH"
+    PHYSICAL = "PHYSICAL"
+
+
+class ExerciseType(str, Enum):
+    AMERICAN = "AMERICAN"
+    EUROPEAN = "EUROPEAN"
+
+
 @dataclass(frozen=True)
 class Option(Symbol):
-    """An identified option contract and its required underlying instrument."""
+    """Immutable contract terms; no market-data lookups or quote fields."""
 
     underlying: Symbol
+    expiration: datetime
+    strike: Decimal
+    right: OptionRight
+    multiplier: Decimal
+    settlement_type: SettlementType
+    exercise_type: ExerciseType
 
     def __post_init__(self) -> None:
         super().__post_init__()
         if not isinstance(self.underlying, Symbol):
             raise TypeError("Option underlying must be a Symbol")
+        if not isinstance(self.expiration, datetime):
+            raise TypeError("Option expiration must be a datetime")
+        if self.expiration.tzinfo is None or self.expiration.utcoffset() is None:
+            raise ValueError("Option expiration must be timezone-aware")
+        if not isinstance(self.strike, Decimal) or not self.strike.is_finite() or self.strike <= 0:
+            raise ValueError("Option strike must be a positive finite Decimal")
+        if not isinstance(self.multiplier, Decimal) or not self.multiplier.is_finite() or self.multiplier <= 0:
+            raise ValueError("Option multiplier must be a positive finite Decimal")
+        if not isinstance(self.right, OptionRight):
+            raise TypeError("Option right must be an OptionRight")
+        if not isinstance(self.settlement_type, SettlementType):
+            raise TypeError("Option settlement_type must be a SettlementType")
+        if not isinstance(self.exercise_type, ExerciseType):
+            raise TypeError("Option exercise_type must be an ExerciseType")
+
+    def dte(self, as_of: datetime) -> float:
+        """Fractional calendar days to expiration from an explicit instant."""
+        if not isinstance(as_of, datetime):
+            raise TypeError("as_of must be a datetime")
+        if as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise ValueError("as_of must be timezone-aware")
+        return (self.expiration - as_of).total_seconds() / 86400
 
 
 @dataclass(frozen=True)
