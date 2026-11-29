@@ -12,7 +12,7 @@ from typing import Any, ClassVar, Mapping
 
 from .contracts import (
     Action, Expression, GraphValidator, Literal, Operation, PlanCompiler,
-    PlanStep, Reference, Symbol, Equity, Option, Rule, SemanticInterpreter, Strategy, Stream,
+    PlanStep, Reference, Symbol, Option, Rule, SemanticInterpreter, Strategy, Stream,
     TradePlan, Transition,
 )
 
@@ -346,7 +346,7 @@ class ActionCompiler:
             side = self.expressions.identifier(leg.get("side"), "option side").upper()
             if side not in {"BUY", "SELL"}:
                 raise TradePlanSemanticError("Option leg side must be BUY or SELL")
-            underlying = Equity(self.expressions.identifier(leg.get("underlying"), "option underlying"))
+            underlying = Symbol(self.expressions.identifier(leg.get("underlying"), "option underlying"))
             symbol = Option(self.expressions.identifier(leg.get("symbol"), "option symbol"), underlying=underlying)
             ratio = leg.get("ratio", 1)
             if type(ratio) is not int or ratio < 1:
