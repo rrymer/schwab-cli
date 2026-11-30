@@ -2,7 +2,9 @@
 
 This document covers the **implemented** strategy parsing/semantic marshalling pipeline and the **proposed** Schwab order-entry design. Mermaid diagrams render directly in GitHub Markdown.
 
-## Strategy parsing and marshalling (implemented)
+## Strategy parsing and marshalling (current implementation, including legacy PlanStep)
+
+> **Architecture gap:** `PlanStep`, `Transition`, and the step-oriented `TradePlan` workflow are still implemented on `main`, although our preferred design is to use `Strategy → Rule → Action` directly. The diagrams below are an **as-built snapshot**, not the target architecture. We have **not** removed the classes or migrated the compiler, loader, monitor, pretty printer, or topology validation. Any future refactor must deliberately preserve structural validation rather than dropping it.
 
 The class diagram follows the current code in `tradeplans/utils.py`, `loader.py`, `semantics.py`, `contracts.py`, and `formatting.py`. Here **marshalling** means constructing typed domain objects from YAML and formatting a `TradePlan` for display, **not** round-tripping it back to YAML or generating broker requests.
 
@@ -102,7 +104,74 @@ classDiagram
 
 The semantic interpreter creates the `Strategy` and its `Stream` definitions. The plan compiler constructs `Rule`, `PlanStep`, `Transition`, and typed `Action` objects; `ExpressionCompiler` builds `Literal`, `Reference`, and `Operation` expression nodes. An `ActionCompiler` can use an injected `ContractResolver` to resolve option symbols; the default option compiler fails closed without one. Parsing does **not** submit an order.
 
-### Typed semantic model and human-readable marshalling
+### Intended strategy model (not yet implemented)
+
+This is the conceptual model we're moving toward. In particular, `EntryTrade` and `CompiledStep` do not belong in this hierarchy, and entry/exit intent is supplied by the rule/action semantics, not a separate step wrapper.
+
+```mermaid
+classDiagram
+    direction TB
+
+    class Strategy {
+        +str name
+        +Stream[] streams
+        +Rule[] rules
+    }
+    class Stream {
+        +str alias
+        +str source
+        +str timeframe
+    }
+    class Rule {
+        +Expression condition
+        +Action[] actions
+    }
+    class Expression {
+        <<abstract>>
+    }
+    class Literal
+    class Reference
+    class Operation
+    class Action {
+        <<abstract>>
+    }
+    class Trade {
+        <<abstract>>
+    }
+    class Buy {
+        +SizingSpec sizing
+        +BracketSpec bracket
+    }
+    class Sell {
+        +SizingSpec sizing
+        +BracketSpec bracket
+    }
+    class Close
+    class OrderCompiler {
+        +compile(action, context) OrderInstruction[]
+    }
+    class OrderInstruction {
+        <<abstract>>
+    }
+
+    Strategy *-- Stream
+    Strategy *-- Rule
+    Rule --> Expression : condition
+    Rule --> Action : actions
+    Expression <|-- Literal
+    Expression <|-- Reference
+    Expression <|-- Operation
+    Action <|-- Trade
+    Trade <|-- Buy
+    Trade <|-- Sell
+    Trade <|-- Close
+    OrderCompiler ..> Action
+    OrderCompiler ..> OrderInstruction
+```
+
+The actual refactor needs a decision about **where named transitions, terminal semantics, and graph validation live** if the separate step graph disappears. Removing `PlanStep` without replacing those guarantees would quietly weaken safety.
+
+### Typed semantic model and human-readable marshalling (current implementation)
 
 ```mermaid
 classDiagram
