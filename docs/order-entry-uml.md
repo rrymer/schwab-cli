@@ -1,6 +1,209 @@
-# Order-entry UML design
+# Schwab CLI architecture UML
 
-These are **proposed** class diagrams for the first equity bracket order in Schwab CLI. They document design discussions, not an implemented order-entry system. The later design supersedes the earlier idea of a separate `OrderIntent` and `CompiledStep`. Strategy steps and rules are already compiled.
+This document covers the **implemented** strategy parsing/semantic marshalling pipeline and the **proposed** Schwab order-entry design. Mermaid diagrams render directly in GitHub Markdown.
+
+## Strategy parsing and marshalling (implemented)
+
+The class diagram follows the current code in `tradeplans/utils.py`, `loader.py`, `semantics.py`, `contracts.py`, and `formatting.py`. Here **marshalling** means constructing typed domain objects from YAML and formatting a `TradePlan` for display, **not** round-tripping it back to YAML or generating broker requests.
+
+```mermaid
+classDiagram
+    direction TB
+
+    class FileDocumentLoader {
+        +Path path
+        +DocumentLoader document_loader
+        +load() TradePlan
+    }
+    class DocumentLoader {
+        <<abstract>>
+        +load(source) TradePlan
+    }
+    class YamlDocumentLoader {
+        +SemanticInterpreter interpreter
+        +PlanCompiler compiler
+        +GraphValidator validator
+        +load(source) TradePlan
+    }
+    class SemanticInterpreter {
+        <<abstract>>
+        +interpret(document) Strategy
+    }
+    class QktYamlSemanticInterpreter {
+        +interpret(document) Strategy
+    }
+    class PlanCompiler {
+        <<abstract>>
+        +compile(strategy, document) TradePlan
+    }
+    class QktYamlPlanCompiler {
+        +ExpressionCompiler expressions
+        +ActionCompiler actions
+        +compile(strategy, document) TradePlan
+    }
+    class ExpressionCompiler {
+        +compile(raw) Expression
+        +condition(raw) Expression
+    }
+    class ActionCompiler {
+        +ContractResolver resolver
+        +compile(raw, aliases) Action
+    }
+    class ContractResolver {
+        +resolve(symbol) Option
+    }
+    class GraphValidator {
+        <<abstract>>
+        +validate(plan)
+    }
+    class AcyclicPlanValidator {
+        +validate(plan)
+    }
+    class TradePlan {
+        +str identifier
+        +Strategy strategy
+        +str entry
+        +PlanStep[] steps
+        +__str__() str
+    }
+    class Strategy {
+        +str name
+        +Stream[] streams
+        +Rule[] rules
+    }
+    class PlanStep {
+        +str identifier
+        +Action[] actions
+        +Transition[] transitions
+    }
+
+    DocumentLoader <|-- YamlDocumentLoader
+    SemanticInterpreter <|-- QktYamlSemanticInterpreter
+    PlanCompiler <|-- QktYamlPlanCompiler
+    GraphValidator <|-- AcyclicPlanValidator
+
+    FileDocumentLoader o-- DocumentLoader
+    YamlDocumentLoader o-- SemanticInterpreter
+    YamlDocumentLoader o-- PlanCompiler
+    YamlDocumentLoader o-- GraphValidator
+    QktYamlPlanCompiler o-- ExpressionCompiler
+    QktYamlPlanCompiler o-- ActionCompiler
+    ActionCompiler o-- ContractResolver
+
+    QktYamlSemanticInterpreter ..> Strategy : constructs
+    QktYamlPlanCompiler ..> TradePlan : constructs
+    TradePlan *-- Strategy
+    TradePlan *-- "1..*" PlanStep
+    Strategy *-- "0..*" Rule
+    PlanStep *-- "0..*" Transition
+```
+
+`get_loader(path)` creates a `FileDocumentLoader` that reads the YAML file and delegates to `YamlDocumentLoader.load(source)`. The YAML loader rejects duplicate keys, unsupported values and oversized or cyclic inputs, then calls `SemanticInterpreter.interpret()`, `PlanCompiler.compile()`, and `GraphValidator.validate()` in sequence. The validator checks reachability, terminal steps, references to successor steps and acyclic graph structure. Validation is on by default.
+
+The semantic interpreter creates the `Strategy` and its `Stream` definitions. The plan compiler constructs `Rule`, `PlanStep`, `Transition`, and typed `Action` objects; `ExpressionCompiler` builds `Literal`, `Reference`, and `Operation` expression nodes. An `ActionCompiler` can use an injected `ContractResolver` to resolve option symbols; the default option compiler fails closed without one. Parsing does **not** submit an order.
+
+### Typed semantic model and human-readable marshalling
+
+```mermaid
+classDiagram
+    direction TB
+
+    class TradePlan {
+        +Strategy strategy
+        +PlanStep[] steps
+        +__str__() str
+    }
+    class Strategy {
+        +Stream[] streams
+        +Rule[] rules
+    }
+    class Stream {
+        +str alias
+        +str source
+        +str timeframe
+    }
+    class Rule {
+        +Expression condition
+        +Action[] actions
+    }
+    class PlanStep {
+        +Action[] actions
+        +Transition[] transitions
+    }
+    class Transition {
+        +str destination
+        +Expression condition
+    }
+    class Expression {
+        <<abstract>>
+        +references() set
+    }
+    class Literal
+    class Reference {
+        +str name
+    }
+    class Operation {
+        +str name
+        +Expression[] operands
+    }
+    class Action {
+        <<abstract>>
+        +verb
+    }
+    class Trade {
+        <<abstract>>
+        +Symbol target
+        +OrderType order
+    }
+    class Buy {
+        +SizingSpec sizing
+        +BracketSpec bracket
+    }
+    class Sell {
+        +SizingSpec sizing
+        +BracketSpec bracket
+    }
+    class Close
+    class BracketSpec {
+        +Expression stop_loss
+        +Expression take_profit
+    }
+    class TradePlanFormatter {
+        <<function>>
+        +format_trade_plan(plan) str
+    }
+
+    TradePlan *-- Strategy
+    TradePlan *-- PlanStep
+    Strategy *-- Stream
+    Strategy *-- Rule
+    Rule --> Expression : condition
+    Rule --> Action : actions
+    PlanStep --> Action : actions
+    PlanStep *-- Transition
+
+    Expression <|-- Literal
+    Expression <|-- Reference
+    Expression <|-- Operation
+    Operation *-- Expression : operands
+
+    Action <|-- Trade
+    Trade <|-- Buy
+    Trade <|-- Sell
+    Trade <|-- Close
+    Buy --> BracketSpec
+    Sell --> BracketSpec
+
+    TradePlan ..> TradePlanFormatter : __str__ delegates
+```
+
+`TradePlanFormatter` is a **diagram label for the module-level function** `format_trade_plan(plan)`, **not a Python class**. `print(plan)` calls `TradePlan.__str__()` and that function to render the compiled plan's streams, rules, actions and transitions. No YAML serializer or reversible marshalling API is implemented. `repr(plan)` retains the standard dataclass representation.
+
+---
+
+## Order-entry UML design (proposed)
+
+These diagrams describe the proposed first equity bracket order. The later design supersedes the ideas of a separate `OrderIntent` and `CompiledStep`; strategy steps and rules are already compiled.
 
 ## 1. Strategy semantics to broker instructions
 
