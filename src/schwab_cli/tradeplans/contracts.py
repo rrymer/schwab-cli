@@ -207,6 +207,12 @@ class TradePlan:
     entry: str
     steps: tuple[PlanStep, ...]
 
+    def __str__(self) -> str:
+        """Readable overview for print(plan); repr remains a diagnostic dataclass repr."""
+        from .formatting import format_trade_plan
+
+        return format_trade_plan(self)
+
 
 class DocumentLoader(ABC):
     """Load a complete, validated TradePlan from a source document."""
