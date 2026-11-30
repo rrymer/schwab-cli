@@ -48,6 +48,20 @@ def sample():
 
 
 class TradePlanContractTests(unittest.TestCase):
+    def test_print_plan_is_readable_and_preserves_repr(self):
+        strategy, plan = sample()
+        rendered = str(plan)
+        self.assertIn("TradePlan: plan-1", rendered)
+        self.assertIn("Strategy: test (v1)", rendered)
+        self.assertIn("asset: BACKTEST:SPY [1h]", rendered)
+        self.assertIn("when:", rendered)
+        self.assertIn("BUY:", rendered)
+        self.assertIn("next: END", rendered)
+        self.assertIn("END [terminal]", rendered)
+        self.assertIn("TradePlan(identifier=", repr(plan))
+        self.assertEqual(str(plan), rendered)
+        self.assertEqual(strategy.name, "test")
+
     def test_abcs_are_not_instantiable(self):
         for cls in (Expression, Action, DocumentLoader, SemanticInterpreter,
                     PlanCompiler, GraphValidator, ConditionEvaluator,
