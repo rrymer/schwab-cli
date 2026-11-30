@@ -8,6 +8,9 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
+from datetime import datetime
+from decimal import Decimal
+from enum import Enum
 from typing import Any, Mapping
 
 
@@ -46,6 +49,71 @@ class Reference(Expression):
 
 
 @dataclass(frozen=True)
+class Symbol(Reference):
+    """Explicit tradable instrument identity, as distinct from a data reference."""
+
+
+@dataclass(frozen=True)
+class Equity(Symbol):
+    """An equity-traded instrument, including shares of ETFs."""
+
+
+class OptionRight(str, Enum):
+    CALL = "CALL"
+    PUT = "PUT"
+
+
+class SettlementType(str, Enum):
+    CASH = "CASH"
+    PHYSICAL = "PHYSICAL"
+
+
+class ExerciseType(str, Enum):
+    AMERICAN = "AMERICAN"
+    EUROPEAN = "EUROPEAN"
+
+
+@dataclass(frozen=True)
+class Option(Symbol):
+    """Immutable contract terms; no market-data lookups or quote fields."""
+
+    underlying: Symbol
+    expiration: datetime
+    strike: Decimal
+    right: OptionRight
+    multiplier: Decimal
+    settlement_type: SettlementType
+    exercise_type: ExerciseType
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        if not isinstance(self.underlying, Symbol):
+            raise TypeError("Option underlying must be a Symbol")
+        if not isinstance(self.expiration, datetime):
+            raise TypeError("Option expiration must be a datetime")
+        if self.expiration.tzinfo is None or self.expiration.utcoffset() is None:
+            raise ValueError("Option expiration must be timezone-aware")
+        if not isinstance(self.strike, Decimal) or not self.strike.is_finite() or self.strike <= 0:
+            raise ValueError("Option strike must be a positive finite Decimal")
+        if not isinstance(self.multiplier, Decimal) or not self.multiplier.is_finite() or self.multiplier <= 0:
+            raise ValueError("Option multiplier must be a positive finite Decimal")
+        if not isinstance(self.right, OptionRight):
+            raise TypeError("Option right must be an OptionRight")
+        if not isinstance(self.settlement_type, SettlementType):
+            raise TypeError("Option settlement_type must be a SettlementType")
+        if not isinstance(self.exercise_type, ExerciseType):
+            raise TypeError("Option exercise_type must be an ExerciseType")
+
+    def dte(self, as_of: datetime) -> float:
+        """Fractional calendar days to expiration from an explicit instant."""
+        if not isinstance(as_of, datetime):
+            raise TypeError("as_of must be a datetime")
+        if as_of.tzinfo is None or as_of.utcoffset() is None:
+            raise ValueError("as_of must be timezone-aware")
+        return (self.expiration - as_of).total_seconds() / 86400
+
+
+@dataclass(frozen=True)
 class Operation(Expression):
     """An operator or function call; no operator is executed during construction."""
 
@@ -69,23 +137,6 @@ class Action(ABC):
     @abstractmethod
     def verb(self) -> str:
         """Action vocabulary, e.g. BUY, CLOSE, OPEN, LOG."""
-
-
-@dataclass(frozen=True)
-class ActionCall(Action):
-    """Unresolved action arguments retained as native Python data."""
-
-    name: str
-    target: str | None = None
-    arguments: Mapping[str, Any] = field(default_factory=dict)
-
-    def __post_init__(self) -> None:
-        if not self.name or not self.name.strip():
-            raise ValueError("Action name cannot be empty")
-
-    @property
-    def verb(self) -> str:
-        return self.name.upper()
 
 
 @dataclass(frozen=True)
@@ -123,8 +174,8 @@ class Strategy:
     def __post_init__(self) -> None:
         if not self.name or not self.name.strip():
             raise ValueError("Strategy name cannot be empty")
-        if type(self.version) is not int or self.version < 1:
-            raise ValueError("Strategy version must be a positive integer")
+        if type(self.version) is not int or self.version < 0:
+            raise ValueError("Strategy version must be a nonnegative integer")
         if not self.streams:
             raise ValueError("Strategy must declare at least one stream")
 
@@ -155,6 +206,12 @@ class TradePlan:
     strategy: Strategy
     entry: str
     steps: tuple[PlanStep, ...]
+
+    def __str__(self) -> str:
+        """Readable overview for print(plan); repr remains a diagnostic dataclass repr."""
+        from .formatting import format_trade_plan
+
+        return format_trade_plan(self)
 
 
 class DocumentLoader(ABC):

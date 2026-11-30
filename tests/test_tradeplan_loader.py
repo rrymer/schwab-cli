@@ -12,7 +12,7 @@ from schwab_cli.tradeplans.semantics import TradePlanSemanticError
 VALID = """
 strategy:
   name: put_spread_workflow
-  version: 1
+  version: 0
   symbols:
     spy: {source: "BACKTEST:SPY", timeframe: "1h"}
 plan:

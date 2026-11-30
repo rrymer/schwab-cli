@@ -2,13 +2,34 @@
 import unittest
 from abc import ABC
 from dataclasses import FrozenInstanceError
+from datetime import datetime, timedelta, timezone
+from decimal import Decimal
+
+from schwab_cli.tradeplans.semantics import Buy, SizingSpec
 
 from schwab_cli.tradeplans.contracts import (
-    Action, ActionCall, ActionExecutor, ConditionEvaluator, DocumentLoader,
-    Expression, GraphValidator, Literal, Operation, PlanCompiler, PlanStep,
-    Reference, Rule, SafeguardEvaluator, SemanticInterpreter, Strategy,
+    Action, ActionExecutor, ConditionEvaluator, DocumentLoader,
+    Equity, ExerciseType, Expression, GraphValidator, Literal, Operation, Option,
+    OptionRight, SettlementType, PlanCompiler, PlanStep,
+    Reference, Rule, SafeguardEvaluator, SemanticInterpreter, Strategy, Symbol,
     Stream, TradePlan, Transition,
 )
+
+
+
+def example_option(**overrides):
+    fields = dict(
+        name="SPXW  261218P06000000",
+        underlying=Symbol("SPX"),
+        expiration=datetime(2026, 12, 18, 21, tzinfo=timezone.utc),
+        strike=Decimal("6000"),
+        right=OptionRight.PUT,
+        multiplier=Decimal("100"),
+        settlement_type=SettlementType.CASH,
+        exercise_type=ExerciseType.EUROPEAN,
+    )
+    fields.update(overrides)
+    return Option(**fields)
 
 
 def sample():
@@ -17,7 +38,7 @@ def sample():
         Operation(">", (Reference("asset.close"), Literal(100))),
         Operation("=", (Reference("POSITION.asset"), Literal(0))),
     ))
-    action = ActionCall("BUY", target="asset", arguments={"sizing": 1})
+    action = Buy(target="asset", sizing=SizingSpec(Literal(1)))
     strategy = Strategy("test", 1, (stream,), (Rule(condition, (action,)),))
     plan = TradePlan("plan-1", strategy, "enter", (
         PlanStep("enter", (action,), (Transition("END"),)),
@@ -27,6 +48,20 @@ def sample():
 
 
 class TradePlanContractTests(unittest.TestCase):
+    def test_print_plan_is_readable_and_preserves_repr(self):
+        strategy, plan = sample()
+        rendered = str(plan)
+        self.assertIn("TradePlan: plan-1", rendered)
+        self.assertIn("Strategy: test (v1)", rendered)
+        self.assertIn("asset: BACKTEST:SPY [1h]", rendered)
+        self.assertIn("when:", rendered)
+        self.assertIn("BUY:", rendered)
+        self.assertIn("next: END", rendered)
+        self.assertIn("END [terminal]", rendered)
+        self.assertIn("TradePlan(identifier=", repr(plan))
+        self.assertEqual(str(plan), rendered)
+        self.assertEqual(strategy.name, "test")
+
     def test_abcs_are_not_instantiable(self):
         for cls in (Expression, Action, DocumentLoader, SemanticInterpreter,
                     PlanCompiler, GraphValidator, ConditionEvaluator,
@@ -42,6 +77,52 @@ class TradePlanContractTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             Operation("AND", (Literal(True), "not an expression"))
 
+    def test_symbols_are_typed_references(self):
+        for symbol in (Equity("SPY"), Equity("QQQ"), example_option()):
+            self.assertIsInstance(symbol, Symbol)
+            self.assertIsInstance(symbol, Reference)
+            self.assertIsInstance(symbol, Expression)
+            self.assertEqual(symbol.references(), frozenset({symbol.name}))
+        self.assertNotIsInstance(example_option(), Equity)
+        with self.assertRaises(ValueError):
+            example_option(name=" ")
+        option_order = Buy(target=example_option(),
+                           sizing=SizingSpec(Literal(1)))
+        self.assertIsInstance(option_order.target, Option)
+        self.assertEqual(option_order.target.underlying, Symbol("SPX"))
+        with self.assertRaises(TypeError):
+            Option("SPXW  261218P06000000")
+        with self.assertRaises(TypeError):
+            example_option(underlying="SPX")
+
+    def test_option_contract_terms_and_dte(self):
+        option = example_option()
+        self.assertEqual(option.right, OptionRight.PUT)
+        self.assertEqual(option.exercise_type, ExerciseType.EUROPEAN)
+        self.assertEqual(option.settlement_type, SettlementType.CASH)
+        self.assertEqual(option.strike, Decimal("6000"))
+        self.assertEqual(option.multiplier, Decimal("100"))
+        self.assertEqual(option.dte(option.expiration - timedelta(hours=36)), 1.5)
+        self.assertEqual(option.dte(option.expiration + timedelta(days=1)), -1)
+        self.assertEqual(option.dte(datetime(2026, 12, 18, 16, tzinfo=timezone.utc)), 5 / 24)
+        for attr, invalid in (
+            ("expiration", datetime(2026, 12, 18)),
+            ("strike", Decimal("NaN")),
+            ("strike", Decimal("0")),
+            ("multiplier", Decimal("-1")),
+            ("right", "PUT"),
+            ("settlement_type", "CASH"),
+            ("exercise_type", "EUROPEAN"),
+        ):
+            with self.subTest(attr=attr, invalid=invalid), self.assertRaises((ValueError, TypeError)):
+                example_option(**{attr: invalid})
+        with self.assertRaises(TypeError):
+            example_option().dte("2026-12-18")
+        with self.assertRaises(ValueError):
+            option.dte(datetime(2026, 12, 18))
+        with self.assertRaises(TypeError):
+            Option("SPXW  261218P06000000", underlying=Symbol("SPX"))
+
     def test_strategy_rule_and_action_validation(self):
         strategy, plan = sample()
         self.assertEqual(strategy.rules[0].actions[0].verb, "BUY")
@@ -49,13 +130,13 @@ class TradePlanContractTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             Rule(Literal(True), ())
         with self.assertRaises(ValueError):
-            Strategy("bad", 0, strategy.streams)
+            Strategy("bad", -1, strategy.streams)
         with self.assertRaises(ValueError):
             Strategy("bad", 1, ())
         with self.assertRaises(ValueError):
             Reference(" ")
         with self.assertRaises(ValueError):
-            ActionCall(" ")
+            Buy(target=" ", sizing=SizingSpec(Literal(1)))
 
     def test_models_are_frozen_at_top_level(self):
         strategy, plan = sample()
