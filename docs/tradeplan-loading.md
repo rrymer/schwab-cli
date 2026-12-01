@@ -180,6 +180,112 @@ A `BracketSpec` remains in the semantic model as optional broker-managed protect
 
 **Scope:** These diagrams specify only the loading and semantic model boundary. They intentionally omit `StrategyRunner`, broker adapters, order instructions, runtime state, and database persistence. They also do not define a reverse YAML serializer; *marshalling* here means translating parsed YAML into typed strategy objects.
 
+### Worked target example: short-squeeze escalation and staged profit-taking
+
+This **design example is not valid for the current parser or executable by the current monitor**. It illustrates the agreed target semantics: one active step, ordered **first-true-rule-wins** evaluation, an explicit `Strategy.entry` resolved to a `StrategyStep`, and a single destination on each step. Steps may appear in any declaration order. Prices and share quantities are illustrative, not trading recommendations.
+
+We enter short 100 shares of XYZ at an assumed fill near $100. At each position size, a fast adverse move has the **highest priority**: cancel existing orders and buy to cover the remaining short at market. If the squeeze threshold is not breached, a favorable move buys back 25 shares and advances to the next management step. The remaining position is gradually reduced as the ask falls from $95 to $90 to $85, then fully closed at $80. The first true condition wins; there is no implicit `else`.
+
+```mermaid
+flowchart TD
+    E["entry: short 100 XYZ"] --> S100["manage_100: short ~100"]
+    S100 -->|"ask >= 112: emergency"| X["cancel & reconcile; CLOSE remainder MARKET"]
+    S100 -->|"ask <= 95: cover 25"| S75["manage_75: short ~75"]
+    S75 -->|"ask >= 110: emergency"| X
+    S75 -->|"ask <= 90: cover 25"| S50["manage_50: short ~50"]
+    S50 -->|"ask >= 108: emergency"| X
+    S50 -->|"ask <= 85: cover 25"| S25["manage_25: short ~25"]
+    S25 -->|"ask >= 106: emergency"| X
+    S25 -->|"ask <= 80: cover remainder"| D["done"]
+    X --> D
+```
+
+The diagram shows **logical outcomes**. Because the proposed `StrategyStep` has only one `destination`, an emergency rule must **terminate after confirmed flattening** instead of falling through to the step's normal profit-stage destination. Here that termination is explicitly spelled out with `STOP` as an action-sequence control, whose detailed runtime semantics still need to be designed.
+
+```yaml
+# TARGET SYNTAX ONLY: not accepted by the current parser.
+strategy:
+  id: 90c0b766-3b58-4f84-aa19-0860fc2dfebc
+  name: xyz_short_squeeze_with_scale_out
+  parameters:
+    initial_shares: 100
+  streams:
+    xyz: {source: "SCHWAB:XYZ", timeframe: quote}
+
+  # Resolved by the loader into a StrategyStep instance, not kept as a str.
+  entry: short_entry
+
+  # Deliberately not in execution order: topology, not list position, governs.
+  steps:
+    manage_50:
+      destination: manage_25
+      rules:
+        - when: {op: ">=", args: [{ref: xyz.ask}, 108]}
+          actions:
+            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
+            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
+            - {action: STOP}
+        - when: {op: "<=", args: [{ref: xyz.ask}, 85]}
+          actions:
+            - {action: CLOSE, target: xyz, quantity: 25,
+               order: {type: MARKET, tif: DAY}}
+
+    manage_25:
+      destination: done
+      rules:
+        - when: {op: ">=", args: [{ref: xyz.ask}, 106]}
+          actions:
+            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
+            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
+            - {action: STOP}
+        - when: {op: "<=", args: [{ref: xyz.ask}, 80]}
+          actions:
+            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
+
+    short_entry:
+      destination: manage_100
+      rules:
+        - when: {op: "<=", args: [{ref: xyz.bid}, 100]}
+          actions:
+            - {action: SELL, target: xyz, sizing: 100,
+               order: {type: MARKET, tif: DAY}}
+
+    done:
+      rules: []  # Terminal step; no destination
+
+    manage_100:
+      destination: manage_75
+      rules:
+        - when: {op: ">=", args: [{ref: xyz.ask}, 112]}
+          actions:
+            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
+            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
+            - {action: STOP}
+        - when: {op: "<=", args: [{ref: xyz.ask}, 95]}
+          actions:
+            - {action: CLOSE, target: xyz, quantity: 25,
+               order: {type: MARKET, tif: DAY}}
+
+    manage_75:
+      destination: manage_50
+      rules:
+        - when: {op: ">=", args: [{ref: xyz.ask}, 110]}
+          actions:
+            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
+            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
+            - {action: STOP}
+        - when: {op: "<=", args: [{ref: xyz.ask}, 90]}
+          actions:
+            - {action: CLOSE, target: xyz, quantity: 25,
+               order: {type: MARKET, tif: DAY}}
+```
+
+**Execution semantics still to settle before implementing this syntax:** `CLOSE.quantity` means buying back *up to* the requested quantity of an existing short, not opening a new long. A bare `CLOSE` means flatten the **reconciled remaining** short quantity, never the original 100 shares. This example proposes `CANCEL.scope: PLAN_SYMBOL` (cancel only orders owned by this plan for XYZ), rather than indiscriminately canceling unrelated account orders.
+
+The action list is ordered, **not** a burst of independent API requests. `CANCEL` must wait for confirmed cancellation or other terminal outcomes, then re-read broker orders and positions before `CLOSE`. If the cancel outcome is uncertain, or fills are partial or inconsistent, execution suspends **without** issuing a duplicate cover. The `STOP` after an emergency close is reached only if flattening is confirmed; it suppresses the usual step destination. The normal profit-scale action advances to its destination only after its requested reduction is reconciled. A limit-order replacement escalation would require additional state/outcome handling and is deliberately *not* implied here.
+
+A working runner also needs a durable one-shot reservation for each selected action and exactly one active step per strategy instance. These requirements cannot be inferred from YAML syntax alone. This example is intended to expose those implementation decisions before live order entry.
+
 ---
 
 ## Example `myplan.yaml`
