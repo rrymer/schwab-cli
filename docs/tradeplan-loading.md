@@ -16,6 +16,8 @@ A `StrategyStep` contains an **ordered** list of `Rule` objects and at most one 
 
 `Order` is an ABC for a broker-backed **handle**, and `SchwabOrder` is its concrete implementation. A handle stores the broker/account/order identity, a pointer to the originating `Action`, and a client dependency. `get_state()` fetches an authoritative broker snapshot (status, quantities, fills, child orders) in one call; `cancel()` requests cancellation but never assumes it succeeded. We do **not** keep an independently authoritative mutable `Order.status`. An order handle can be discarded and reconstructed after a restart.
 
+An **order instruction** is distinct from an **order handle**. `OrderInstruction` (ABC) and `SchwabOrderInstruction` (concrete) live in the runner/execution layer, not in the strategy parser. The instruction converts an action and reconciled quantity into an immutable broker submission payload; a `SchwabOrder` exists only once its broker identity is known. `SchwabOrderInstruction` can represent a Schwab `SINGLE`, `OCO`, or `TRIGGER` order tree and validates complex-order capabilities. It is not a status-tracking object, and does not bypass reservation-before-submit.
+
 ### Definition model
 
 ```mermaid
@@ -149,6 +151,14 @@ classDiagram
         +get_state() OrderSnapshot
         +cancel()
     }
+    class OrderInstruction {
+        <<abstract>>
+        +to_payload() Mapping
+    }
+    class SchwabOrderInstruction {
+        +to_payload() Mapping
+        +validate_capabilities()
+    }
     class StrategyEvent {
         +int sequence
         +str kind
@@ -163,6 +173,8 @@ classDiagram
     StrategyRunner o-- Order : reconstructed handles
     StrategyRunner --> StrategyEvent : append / replay
     Order <|-- SchwabOrder
+    OrderInstruction <|-- SchwabOrderInstruction
+    StrategyRunner ..> OrderInstruction : creates before submit
     Order --> Action : source_action
 ```
 
@@ -250,7 +262,7 @@ Every ordinary executable action specifies `repeat` explicitly. This is **invoca
 
 A false observation can rearm `ON_FALSE` while the previous order remains working, but **rearmed is not executable** until its own previous invocation has a resolved outcome. The runner must distinguish "armed" from "broker order has reached terminal status." A working order is not automatically canceled when the price condition turns false.
 
-The runner reserves each action durably **before** any broker call, and records order linkage and terminal outcomes separately. It executes an action list **in order**, allowing each action to resolve before moving to the next; cancellations must be confirmed before replacement orders are submitted. An interrupted rule sequence resumes from its durable action history, never blindly restarts at the first action. A rejected, expired, or canceled order can be terminal without having delivered the intended quantity: do not confuse *invoked*, *accepted*, *filled*, and *completed*.
+The runner builds and validates a broker-specific `OrderInstruction` from the immutable action and its current reconciled position, then reserves each action durably **before** any broker submission/cancellation call, and records order linkage and terminal outcomes separately. It executes an action list **in order**, allowing each action to resolve before moving to the next; cancellations must be confirmed before replacement orders are submitted. An interrupted rule sequence resumes from its durable action history, never blindly restarts at the first action. A rejected, expired, or canceled order can be terminal without having delivered the intended quantity: do not confuse *invoked*, *accepted*, *filled*, and *completed*.
 
 All trading rules affecting the same position are serialized by the runner. A new rule may explicitly cancel a working order from another action, but it must first settle that cancellation and reconcile its fills before submitting overlapping close quantity. There is no automatic cancellation based merely on rule selection.
 
@@ -389,7 +401,7 @@ If any entry, cover, or cancellation is only partially filled or is ambiguous, t
 
 ## 5. Multileg strategy pattern
 
-A multileg position is **one named position with multiple contracts**. Entry and exit actions refer to that position alias. The broker adapter creates one supported complex order tree (including OCO/trigger child instructions where requested); **independent leg submissions are not an acceptable silent fallback**. The position resolver uses authoritative option contract metadata rather than guessing from strings.
+A multileg position is **one named position with multiple contracts**. Entry and exit actions refer to that position alias. The `SchwabOrderInstruction` adapter creates one supported complex order tree (including OCO/trigger child instructions where requested); **independent leg submissions are not an acceptable silent fallback**. The position resolver uses authoritative option contract metadata rather than guessing from strings.
 
 ```yaml
 strategy:
@@ -456,7 +468,7 @@ The runner does not place independent overlapping closing orders that could exce
 
 ## 7. Durable history and restart (minimal contract)
 
-The journal's job is to preserve **decisions and correlation**, not to compete with Schwab as the order-status authority. A single append-only `StrategyEvent` record can hold sequence number, event kind, strategy instance, definition version/hash, path to the action, timestamp, and structured data. The minimum events to support safe recovery are:
+The journal's job is to preserve **decisions and correlation**, not to compete with Schwab as the order-status authority. The journal must persist enough of the validated order instruction (account, instrument/legs, side, quantity, TIF, and price fields or an immutable payload hash plus recoverable payload) to reconcile an unknown submission after a crash; the live `SchwabOrder` object alone cannot supply that information. A single append-only `StrategyEvent` record can hold sequence number, event kind, strategy instance, definition version/hash, path to the action, timestamp, and structured data. The minimum events to support safe recovery are:
 
 | Event | Why it is durable |
 | --- | --- |
