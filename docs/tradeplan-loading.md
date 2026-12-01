@@ -240,7 +240,7 @@ manage:
 
 The marshaller checks that `id`, if supplied, is a genuine integer (not a Boolean or numeric string) and that `name`, if supplied, is a nonempty string. **Rule IDs do not have to exist or be contiguous.** A separate, explicitly callable `strategy.validate_rules()` method performs additional author-facing checks: supplied IDs within a step must be **strictly increasing in declared list order** (ignoring unnumbered rules), and supplied names must be **unique within the step**. Validation reports the step and offending rule. Unlike mandatory semantic/type validation, these ordering and naming conventions can be checked later without affecting evaluation behavior.
 
-For example, IDs `10, 20, 30` pass, while `20, 10` fail the optional ordering check. An unnumbered rule remains valid and retains its position in the stack. Repeated rule names within one step fail the optional uniqueness check, but the same rule name in different steps is allowed.
+For example, IDs `10, 20, 30` pass, while `20, 10` fail the optional ordering check. An unnumbered rule remains valid and retains its position in the stack; its displayed ID defaults to its **zero-based rule-list index**. Repeated rule names within one step fail the optional uniqueness check, but the same rule name in different steps is allowed.
 
 **Runtime identity is separate:** optional numeric IDs and human-readable names help locate a rule or action in a plan, but do not independently guarantee stable execution identity across edited versions. For safe migrations, the runner must retain unambiguous identity for executed actions; missing or renumbered IDs require explicit migration handling rather than silently inheriting the wrong state.
 
@@ -259,21 +259,22 @@ Trading, cancellation, and logging actions may each specify an **optional intege
        order: {type: MARKET, tif: DAY}, repeat: ONCE}
 ```
 
-Marshalling rejects action IDs that are not integers (including Boolean values) and invalid supplied names. An explicitly callable `strategy.validate_rules()` also verifies that **supplied action IDs increase strictly in their declared order** and that **supplied action names are unique within their containing rule**. Missing IDs or names are permitted. The same action name in a different rule is allowed. As with rules, the list order defines actual execution order, never the number.
+Marshalling rejects action IDs that are not integers (including Boolean values) and invalid supplied names. An explicitly callable `strategy.validate_rules()` also verifies that **supplied action IDs increase strictly in their declared order** and that **supplied action names are unique within their containing rule**. Missing IDs or names are permitted. The same action name in a different rule is allowed. As with rules, the list order defines actual execution order, never the number. For display, an omitted ID resolves to the item's **zero-based list position**; omitted names produce no suffix.
 
-`StrategyStep` names are already given by YAML step mapping keys (for example, `manage`); a step may also declare an optional integer `id` as human-facing metadata. Step ID ordering is **not** checked because steps are a graph, not an ordered execution list. Step names remain unique mapping keys.
+`StrategyStep` names are already given by YAML step mapping keys (for example, `manage`); a step may also declare an optional integer `id` as human-facing metadata. If absent, its display ID is the **zero-based declaration position** in the `steps` mapping, not an execution sequence. Step ID ordering is **not** checked because steps are a graph, not an ordered execution list. Step names remain unique mapping keys.
 
 **Exception:** `ADVANCE` remains strictly `{action: ADVANCE}`. It has **no** `id`, `name`, `repeat`, or other modifier keys, despite appearing in the same `actions` sequence. The abstract `Action` diagram shows optional metadata for ordinary executable actions; `Advance` deliberately rejects it.
 
-The event journal should emit a human-readable **provenance path** in each event header:
+The event journal should emit a human-readable **provenance path** in each event header. Each segment is `id` or `id:name`: **omit absent names entirely**, and derive missing IDs from zero-based declaration/list indices, even for argument-free control actions:
 
 ```text
 <strategy id:name>.<strategy step id:name>.<rule id:name>.<action id:name>
 90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.20:squeeze_market.10:cancel_emergency
 90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.20:squeeze_market.20:market_cover
+90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.0.0.0
 ```
 
-This is a readable **locator**, not the sole event identity: the journal separately records strategy version/hash, runner instance, event sequence and action invocation/reservation identifier for idempotency and replay. Missing optional numeric IDs or names are shown explicitly (for example, `-:unnamed` or `10:-`) rather than being silently invented. Events involving `ADVANCE` can use `-:ADVANCE` as their action component without adding fields to the control instruction. If names or IDs change in a new version, the saved definition hash still identifies the historical source document.
+This is a readable **locator**, not the sole event identity: the journal separately records strategy version/hash, runner instance, event sequence and action invocation/reservation identifier for idempotency and replay. No placeholder such as `-:unnamed`, `10:-`, or `-:ADVANCE` appears: an unnamed `ADVANCE` at action index zero is simply `.0`, just like any unnamed action. The final example above shows a minimal strategy whose step, rule, and action IDs all default to index zero. The event payload still states the action type (`ADVANCE`, `BUY`, and so on). Indices are **locators for the exact plan version**, not guaranteed stable across edits: if items are inserted, reordered, or renamed, the saved definition hash identifies the original source document and version migration must reconcile any changed identities explicitly.
 
 ### Declared positions and position references (target design)
 
