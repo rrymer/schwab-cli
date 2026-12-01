@@ -180,111 +180,132 @@ A `BracketSpec` remains in the semantic model as optional broker-managed protect
 
 **Scope:** These diagrams specify only the loading and semantic model boundary. They intentionally omit `StrategyRunner`, broker adapters, order instructions, runtime state, and database persistence. They also do not define a reverse YAML serializer; *marshalling* here means translating parsed YAML into typed strategy objects.
 
-### Worked target example: short-squeeze escalation and staged profit-taking
+### Worked target example: managing a short with a priority rule stack
 
-This **design example is not valid for the current parser or executable by the current monitor**. It illustrates the agreed target semantics: one active step, ordered **first-true-rule-wins** evaluation, an explicit `Strategy.entry` resolved to a `StrategyStep`, and a single destination on each step. Steps may appear in any declaration order. Prices and share quantities are illustrative, not trading recommendations.
+This is **target-design YAML**, not syntax the current parser or monitor can execute. It follows the attached `testplan.yaml` example: **one `manage` step** governs the entire short position, with priority-ordered squeeze exits and incremental profit-taking. Step declarations need not be in execution order.
 
-We enter short 100 shares of XYZ at an assumed fill near $100. At each position size, a fast adverse move has the **highest priority**: cancel existing orders and buy to cover the remaining short at market. If the squeeze threshold is not breached, a favorable move buys back 25 shares and advances to the next management step. The remaining position is gradually reduced as the ask falls from $95 to $90 to $85, then fully closed at $80. The first true condition wins; there is no implicit `else`.
+The example shorts 100 XYZ shares near $100. A squeeze first attempts progressively more aggressive cover orders as the ask rises: a buy-to-cover limit at $102 when ask reaches $106, a limit at $108 when ask reaches $108, and finally a market close if ask reaches $112. If instead the stock declines, it covers 25 shares at $85, another 25 at $80, and closes whatever remains at $75. All quantities and thresholds are illustrative.
 
 ```mermaid
 flowchart TD
-    E["entry: short 100 XYZ"] --> S100["manage_100: short ~100"]
-    S100 -->|"ask >= 112: emergency"| X["cancel & reconcile; CLOSE remainder MARKET"]
-    S100 -->|"ask <= 95: cover 25"| S75["manage_75: short ~75"]
-    S75 -->|"ask >= 110: emergency"| X
-    S75 -->|"ask <= 90: cover 25"| S50["manage_50: short ~50"]
-    S50 -->|"ask >= 108: emergency"| X
-    S50 -->|"ask <= 85: cover 25"| S25["manage_25: short ~25"]
-    S25 -->|"ask >= 106: emergency"| X
-    S25 -->|"ask <= 80: cover remainder"| D["done"]
-    X --> D
+    E["short_entry: SELL 100 XYZ"] --> M["manage: evaluate priority rules each tick"]
+    M -->|"ask >= 112"| X["Cancel / reconcile, then MARKET close"]
+    M -->|"ask >= 108"| L108["Cancel / reconcile, then LIMIT cover 108"]
+    M -->|"ask >= 106"| L102["Cancel / reconcile, then LIMIT cover 102"]
+    M -->|"ask <= 75"| P75["Close remaining short"]
+    M -->|"ask <= 80"| P80["Cover 25 once"]
+    M -->|"ask <= 85"| P85["Cover 25 once"]
+    L102 -->|"order remains working"| M
+    L108 -->|"order remains working"| M
+    P85 -->|"reconciled partial cover"| M
+    P80 -->|"reconciled partial cover"| M
+    X -->|"position flat"| D["done"]
+    P75 -->|"position flat"| D
+    M -->|"position flat"| D
 ```
 
-The diagram shows **logical outcomes**. Because the proposed `StrategyStep` has only one `destination`, an emergency rule must **terminate after confirmed flattening** instead of falling through to the step's normal profit-stage destination. Here that termination is explicitly spelled out with `STOP` as an action-sequence control, whose detailed runtime semantics still need to be designed.
+Rules are evaluated **top to bottom**. The first true rule with eligible actions wins. Disarmed `ONCE` actions do not keep their rule eligible or shadow the lower-priority thresholds. The `manage` step **does not advance simply because a rule fires**; its `destination: done` applies only after the managed position is confirmed flat. The precise completion mechanism belongs to the proposed runner contract, not the implemented YAML parser.
 
 ```yaml
-# TARGET SYNTAX ONLY: not accepted by the current parser.
+# PROPOSED TRADEPLAN SYNTAX: not accepted by the current parser.
 strategy:
   id: 90c0b766-3b58-4f84-aa19-0860fc2dfebc
   name: xyz_short_squeeze_with_scale_out
+  version: 1
   parameters:
     initial_shares: 100
   streams:
     xyz: {source: "SCHWAB:XYZ", timeframe: quote}
 
-  # Resolved by the loader into a StrategyStep instance, not kept as a str.
+  # Resolved during marshalling into a StrategyStep reference.
   entry: short_entry
 
-  # Deliberately not in execution order: topology, not list position, governs.
   steps:
-    manage_50:
-      destination: manage_25
-      rules:
-        - when: {op: ">=", args: [{ref: xyz.ask}, 108]}
-          actions:
-            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
-            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
-            - {action: STOP}
-        - when: {op: "<=", args: [{ref: xyz.ask}, 85]}
-          actions:
-            - {action: CLOSE, target: xyz, quantity: 25,
-               order: {type: MARKET, tif: DAY}}
-
-    manage_25:
+    manage:
       destination: done
+      # First eligible true rule wins. Emergency orders take precedence.
       rules:
-        - when: {op: ">=", args: [{ref: xyz.ask}, 106]}
+        - id: squeeze_market
+          when: {op: ">=", args: [{ref: xyz.ask}, 112]}
           actions:
-            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
-            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
-            - {action: STOP}
-        - when: {op: "<=", args: [{ref: xyz.ask}, 80]}
+            - {id: cancel_emergency, action: CANCEL, target: xyz,
+               scope: PLAN_SYMBOL, repeat: ONCE}
+            - {id: market_cover, action: CLOSE, target: xyz,
+               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+
+        - id: squeeze_limit_108
+          when: {op: ">=", args: [{ref: xyz.ask}, 108]}
           actions:
-            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
+            - {id: cancel_108, action: CANCEL, target: xyz,
+               scope: PLAN_SYMBOL, repeat: ONCE}
+            - {id: limit_cover_108, action: CLOSE, target: xyz,
+               order: {type: LIMIT, tif: DAY, limit_price: 108}, repeat: ONCE}
+
+        - id: squeeze_limit_102
+          when: {op: ">=", args: [{ref: xyz.ask}, 106]}
+          actions:
+            - {id: cancel_102, action: CANCEL, target: xyz,
+               scope: PLAN_SYMBOL, repeat: ONCE}
+            - {id: limit_cover_102, action: CLOSE, target: xyz,
+               order: {type: LIMIT, tif: DAY, limit_price: 102}, repeat: ONCE}
+
+        # Most favorable price first: <=75 also satisfies <=80 and <=85.
+        - id: take_profit_75
+          when: {op: "<=", args: [{ref: xyz.ask}, 75]}
+          actions:
+            - {id: final_cover, action: CLOSE, target: xyz,
+               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+
+        - id: take_profit_80
+          when: {op: "<=", args: [{ref: xyz.ask}, 80]}
+          actions:
+            - {id: cover_80, action: BUY, target: xyz, sizing: 25,
+               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+
+        - id: take_profit_85
+          when: {op: "<=", args: [{ref: xyz.ask}, 85]}
+          actions:
+            - {id: cover_85, action: BUY, target: xyz, sizing: 25,
+               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+
+    # The declaration order is irrelevant to topology.
+    done:
+      rules: []   # Terminal when the short is fully closed.
 
     short_entry:
-      destination: manage_100
+      destination: manage
       rules:
-        - when: {op: "<=", args: [{ref: xyz.bid}, 100]}
+        - id: short_at_100
+          when: {op: "<=", args: [{ref: xyz.bid}, 100]}
           actions:
-            - {action: SELL, target: xyz, sizing: 100,
-               order: {type: MARKET, tif: DAY}}
-
-    done:
-      rules: []  # Terminal step; no destination
-
-    manage_100:
-      destination: manage_75
-      rules:
-        - when: {op: ">=", args: [{ref: xyz.ask}, 112]}
-          actions:
-            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
-            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
-            - {action: STOP}
-        - when: {op: "<=", args: [{ref: xyz.ask}, 95]}
-          actions:
-            - {action: CLOSE, target: xyz, quantity: 25,
-               order: {type: MARKET, tif: DAY}}
-
-    manage_75:
-      destination: manage_50
-      rules:
-        - when: {op: ">=", args: [{ref: xyz.ask}, 110]}
-          actions:
-            - {action: CANCEL, target: xyz, scope: PLAN_SYMBOL}
-            - {action: CLOSE, target: xyz, order: {type: MARKET, tif: DAY}}
-            - {action: STOP}
-        - when: {op: "<=", args: [{ref: xyz.ask}, 90]}
-          actions:
-            - {action: CLOSE, target: xyz, quantity: 25,
-               order: {type: MARKET, tif: DAY}}
+            - {id: initial_short, action: SELL, target: xyz, sizing: 100,
+               order: {type: MARKET, tif: DAY}, repeat: ONCE}
 ```
 
-**Execution semantics still to settle before implementing this syntax:** `CLOSE.quantity` means buying back *up to* the requested quantity of an existing short, not opening a new long. A bare `CLOSE` means flatten the **reconciled remaining** short quantity, never the original 100 shares. This example proposes `CANCEL.scope: PLAN_SYMBOL` (cancel only orders owned by this plan for XYZ), rather than indiscriminately canceling unrelated account orders.
+#### How gradual profit-taking survives repeated evaluations
 
-The action list is ordered, **not** a burst of independent API requests. `CANCEL` must wait for confirmed cancellation or other terminal outcomes, then re-read broker orders and positions before `CLOSE`. If the cancel outcome is uncertain, or fills are partial or inconsistent, execution suspends **without** issuing a duplicate cover. The `STOP` after an emergency close is reached only if flattening is confirmed; it suppresses the usual step destination. The normal profit-scale action advances to its destination only after its requested reduction is reconciled. A limit-order replacement escalation would require additional state/outcome handling and is deliberately *not* implied here.
+The `repeat` attribute belongs to **each action**. `ONCE` means that a durable reservation disarms the action for this plan instance, even if its Boolean condition stays true. The runner must persist the disarming and reservation events **before** submitting any broker order and must reconcile each order before allowing the next decision. Neither an order acknowledgement nor a rejected remainder establishes how many shares filled.
 
-A working runner also needs a durable one-shot reservation for each selected action and exactly one active step per strategy instance. These requirements cannot be inferred from YAML syntax alone. This example is intended to expose those implementation decisions before live order entry.
+| Observation | Selected eligible profit action | Expected short after confirmed fills |
+| --- | --- | --- |
+| Ask $100 | None | 100 |
+| Ask $84 | `cover_85`, buy 25 | 75 |
+| Ask $83 (next poll) | None; `cover_85` is disarmed | 75 |
+| Ask $79 | `cover_80`, buy 25 | 50 |
+| Ask $78 (next poll) | None; both reductions are disarmed | 50 |
+| Ask $74 | `final_cover`, cover remaining short | 0; enter `done` |
+
+If ask gaps straight to $74, `take_profit_75` wins and the runner closes the whole residual short instead of mechanically executing the $85 and $80 reductions. If a limit cover already filled during a squeeze, the runner must reconcile that fill before any later action sizes a cover.
+
+#### Order-state and repeat-policy requirements
+
+The example deliberately uses action-level `repeat: ONCE`. The target architecture also contemplates `ON_FALSE` (rearm only after observing a **fresh false evaluation** followed by true) and `ALWAYS` (allow another distinct invocation once the previous one is resolved). These policies are **not implemented**. Stable rule and action IDs are included for durable event history and future version migrations.
+
+A cancel request does not imply successful cancellation. The runner must confirm terminal states of matching orders, refresh the broker position, then submit a cover only for the reconciled remaining short. Pending or ambiguous submissions suspend trading; there is no automatic retry of a reserved instruction. `PLAN_SYMBOL` is a proposed order ownership scope, not an account-wide `CANCEL_ALL`.
+
+There is a deliberate tension in this example: a `CLOSE` **limit** order can remain working after its one-shot action is disarmed. A higher-priority emergency rule must still be able to cancel that working order, reconcile any partial fills, and replace the residual with a more aggressive order. This is why order/position observation is part of the runner's state, rather than an assumption baked into rule evaluation.
+
+The example does **not** specify when or how an unfilled lower-priority limit cover should be canceled absent a higher-priority trigger, nor does it guarantee a fill at the limit price. Those behaviors must be designed before live trading.
 
 ---
 
