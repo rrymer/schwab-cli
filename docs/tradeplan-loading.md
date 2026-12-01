@@ -276,7 +276,7 @@ This example shorts 100 XYZ shares. Its **single `manage` step** contains compet
 
 ```mermaid
 flowchart TD
-    E["short_entry: SELL 100"] -->|"filled, ADVANCE"| M["manage: evaluate priority rules"]
+    E["short_entry: SELL 100"] -->|"resolved fill, ADVANCE"| M["manage: evaluate priority rules"]
     M -->|"position flat: ADVANCE"| D["done"]
     M -->|"ask >= 112"| X["CANCEL, reconcile, MARKET CLOSE"]
     M -->|"ask >= 108"| H["CANCEL, reconcile, LIMIT 108"]
@@ -382,7 +382,7 @@ strategy:
       rules:
         - id: 10
           name: entry_confirmed
-          when: {op: "=", args: [{ref: positions.short_xyz.quantity}, -100]}
+          when: {op: "<", args: [{ref: positions.short_xyz.quantity}, 0]}
           actions:
             - {action: ADVANCE}
         - id: 20
@@ -392,6 +392,8 @@ strategy:
             - {id: 10, name: initial_short, action: SELL, target: short_xyz,
                sizing: 100, order: {type: MARKET, tif: DAY}, repeat: ONCE}
 ```
+
+The `short_entry` completion rule deliberately accepts **any confirmed short quantity**, not only exactly -100. It may advance only after the entry order has resolved and all working/pending entry instructions are reconciled. A partially filled entry must still reach `manage` rather than becoming an unmanaged short; the profit `CLOSE quantity: 25` actions already cap closure to the actual residual. If the entry action is consumed but leaves **no position** (for example, a rejected market order), the runner reports an unfulfilled/stalled entry rather than assuming completion or submitting again.
 
 The runner stays in `manage` even if XYZ sits at $100 and no rule fires. If ask falls to $84 it covers up to 25 shares **once**, leaving 75; a later $79 observation covers another 25; at $74 the more urgent `<=75` rule covers **the reconciled remainder**. A gap directly to $74 skips the intermediate covers. The next confirmed flat observation selects `position_flat` and performs `ADVANCE`. No step change happens merely because an order was submitted or filled.
 
@@ -528,6 +530,8 @@ These are observable behaviors to implement and test with **broker calls patched
 | `LIMIT + DAY` expires, later false then true | Eligible for a new invocation under `ON_FALSE` |
 | Higher squeeze threshold while lower limit working | Execute explicit `CANCEL`, confirm broker terminal status, reconcile fills, then cover only residual exposure |
 | Partial fill before cancel confirmation | Recalculate remaining position from broker executions; never overcover |
+| Entry resolves with a partial short | Advance into position management after reconciliation; never strand an unmanaged exposure in entry |
+| Entry is rejected or expires without any fill | Notify and mark the strategy/action stalled; no blind retry or silent completion |
 | True higher-priority rule whose actions were consumed | Skip it, allowing a later eligible rule to fire |
 | `ADVANCE` after confirmed flat position | Journal the step change and activate destination; without `ADVANCE`, stay |
 | Crash after durable reservation, before broker ID | Query recent broker activity; **never** blind-retry; suspend if identification is ambiguous |
