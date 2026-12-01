@@ -42,6 +42,146 @@ lower-level interface:
 plan = YamlDocumentLoader().load(yaml_text)
 ```
 
+## Target architecture: loading and marshalling UML
+
+The diagrams below are the **proposed TradePlan architecture**, not a description of the current implementation. The notebook examples and YAML schema later in this document continue to describe the code on `main` until the restructuring PR. In particular, the existing `PlanStep` and `Transition` types have **not** yet been migrated.
+
+### Loading pipeline
+
+A loader owns file parsing, semantic marshalling and structural validation. The output is a `Strategy` whose topology is already resolved. The loader performs no broker I/O, state polling or order execution.
+
+```mermaid
+classDiagram
+    direction LR
+
+    class DocumentLoader {
+        <<abstract>>
+        +load(source) Strategy
+    }
+
+    class YamlDocumentLoader {
+        +load(source) Strategy
+        -parse(source) Mapping
+        -marshal(document) Strategy
+        -validate(strategy) None
+    }
+
+    class Strategy {
+        +str id
+        +str name
+        +Mapping parameters
+        +Stream[] streams
+        +StrategyStep[] steps
+        +str entry
+    }
+
+    DocumentLoader <|-- YamlDocumentLoader
+    YamlDocumentLoader ..> Strategy : returns
+```
+
+`YamlDocumentLoader.load()` conceptually performs `parse → marshal → validate → return`. Validation is enabled by default: step destinations must resolve, the entry must exist, and the selected topology policy (initially acyclic) must be satisfied. The loader can implement these as methods; they do **not** need standalone service classes. An immutable strategy is returned only after successful validation.
+
+### Marshalled strategy model
+
+A strategy is a collection of streams and a graph of steps. **Each step owns an ordered rule stack**, and each rule couples its Boolean condition with an ordered sequence of actions. Rules are evaluated top-to-bottom; the **first true rule wins**. A false rule does not cause an implicit else-branch or progression. A step has at most one active instance per strategy runner.
+
+```mermaid
+classDiagram
+    direction TB
+
+    class Strategy {
+        +str id
+        +Stream[] streams
+        +StrategyStep[] steps
+        +str entry
+    }
+
+    class Stream {
+        +str alias
+        +str source
+        +str timeframe
+    }
+
+    class StrategyStep {
+        +str name
+        +Rule[] rules
+        +str destination
+    }
+
+    class Rule {
+        +Expression condition
+        +Action[] actions
+    }
+
+    class Expression {
+        <<abstract>>
+    }
+    class Literal {
+        +value
+    }
+    class Reference {
+        +str name
+    }
+    class Operation {
+        +str operator
+        +Expression[] operands
+    }
+
+    class Action {
+        <<abstract>>
+    }
+    class Trade {
+        <<abstract>>
+        +Symbol target
+        +OrderType order
+    }
+    class Buy {
+        +SizingSpec sizing
+        +BracketSpec bracket
+    }
+    class Sell {
+        +SizingSpec sizing
+        +BracketSpec bracket
+    }
+    class Close
+    class Cancel {
+        +Symbol target
+    }
+    class BracketSpec {
+        +Expression stop_loss
+        +Expression take_profit
+    }
+
+    Strategy *-- "0..*" Stream
+    Strategy *-- "1..*" StrategyStep
+    Strategy --> StrategyStep : entry reference
+    StrategyStep *-- "1..*" Rule
+    StrategyStep --> StrategyStep : destination reference
+    Rule --> Expression : condition
+    Rule *-- "1..*" Action : ordered actions
+
+    Expression <|-- Literal
+    Expression <|-- Reference
+    Expression <|-- Operation
+    Operation *-- "0..*" Expression : operands
+
+    Action <|-- Trade
+    Trade <|-- Buy
+    Trade <|-- Sell
+    Trade <|-- Close
+    Action <|-- Cancel
+    Buy --> BracketSpec
+    Sell --> BracketSpec
+```
+
+The arrow labeled `destination reference` represents a **step identifier**, not a Python object pointer. A terminal step has no destination. The graph is directed through those identifiers; the loader checks the references and walks the graph during validation. No `Transition` objects, predecessor lists, or NetworkX dependency are required.
+
+A `BracketSpec` remains in the semantic model as optional broker-managed protection. It is **not** an order implementation: mapping a bracket into a Schwab OCO belongs to the future runner/execution module, outside loading and marshalling.
+
+**Scope:** These diagrams specify only the loading and semantic model boundary. They intentionally omit `StrategyRunner`, broker adapters, order instructions, runtime state, and database persistence. They also do not define a reverse YAML serializer; *marshalling* here means translating parsed YAML into typed strategy objects.
+
+---
+
 ## Example `myplan.yaml`
 
 This is the **currently implemented qkt-inspired YAML subset**, not literal
