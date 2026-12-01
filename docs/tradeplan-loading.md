@@ -72,18 +72,17 @@ classDiagram
         +Mapping parameters
         +Stream[] streams
         +StrategyStep[] steps
-        +str entry
     }
 
     DocumentLoader <|-- YamlDocumentLoader
     YamlDocumentLoader ..> Strategy : returns
 ```
 
-`YamlDocumentLoader.load()` conceptually performs `parse → marshal → validate → return`. Validation is enabled by default: step destinations must resolve, the entry must exist, and the selected topology policy (initially acyclic) must be satisfied. The loader can implement these as methods; they do **not** need standalone service classes. An immutable strategy is returned only after successful validation.
+`YamlDocumentLoader.load()` conceptually performs `parse → marshal → validate → return`. Validation is enabled by default: the step sequence must be nonempty, step destinations must resolve, and the selected topology policy (initially acyclic) must be satisfied. The loader can implement these as methods; they do **not** need standalone service classes. An immutable strategy is returned only after successful validation.
 
 ### Marshalled strategy model
 
-A strategy is a collection of streams and a graph of steps. **Each step owns an ordered rule stack**, and each rule couples its Boolean condition with an ordered sequence of actions. Rules are evaluated top-to-bottom; the **first true rule wins**. A false rule does not cause an implicit else-branch or progression. A step has at most one active instance per strategy runner.
+A strategy is a collection of streams and an **ordered** graph of steps. The first element, `strategy.steps[0]`, is the initial `StrategyStep`; there is no separate `entry` field or string lookup. Any convenient `strategy.entry` property would be derived from `steps[0]`, not stored. **Each step owns an ordered rule stack**, and each rule couples its Boolean condition with an ordered sequence of actions. Rules are evaluated top-to-bottom; the **first true rule wins**. A false rule does not cause an implicit else-branch or progression. A step has at most one active instance per strategy runner.
 
 ```mermaid
 classDiagram
@@ -93,7 +92,6 @@ classDiagram
         +str id
         +Stream[] streams
         +StrategyStep[] steps
-        +str entry
     }
 
     class Stream {
@@ -154,7 +152,7 @@ classDiagram
 
     Strategy *-- "0..*" Stream
     Strategy *-- "1..*" StrategyStep
-    Strategy --> StrategyStep : entry reference
+    note for Strategy "steps[0] is the entry step"
     StrategyStep *-- "1..*" Rule
     StrategyStep --> StrategyStep : destination reference
     Rule --> Expression : condition
@@ -174,7 +172,7 @@ classDiagram
     Sell --> BracketSpec
 ```
 
-The arrow labeled `destination reference` represents a **step identifier**, not a Python object pointer. A terminal step has no destination. The graph is directed through those identifiers; the loader checks the references and walks the graph during validation. No `Transition` objects, predecessor lists, or NetworkX dependency are required.
+The arrow labeled `destination reference` represents a **step identifier**, not a Python object pointer. Unlike that successor lookup, entering a strategy requires no lookup: execution starts at the actual `StrategyStep` instance in `strategy.steps[0]`. A terminal step has no destination. The graph is directed through those identifiers; the loader checks the references and walks the graph during validation. No `Transition` objects, predecessor lists, or NetworkX dependency are required.
 
 A `BracketSpec` remains in the semantic model as optional broker-managed protection. It is **not** an order implementation: mapping a bracket into a Schwab OCO belongs to the future runner/execution module, outside loading and marshalling.
 
