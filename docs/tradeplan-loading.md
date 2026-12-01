@@ -188,7 +188,7 @@ The example shorts 100 XYZ shares near $100. A squeeze first attempts progressiv
 
 ```mermaid
 flowchart TD
-    E["short_entry: SELL 100 XYZ"] --> M["manage: evaluate priority rules each tick"]
+    E["short_entry: SELL 100 XYZ"] -->|"confirmed short = -100; ADVANCE"| M["manage: evaluate priority rules each tick"]
     M -->|"ask >= 112"| X["Cancel / reconcile, then MARKET close"]
     M -->|"ask >= 108"| L108["Cancel / reconcile, then LIMIT cover 108"]
     M -->|"ask >= 106"| L102["Cancel / reconcile, then LIMIT cover 102"]
@@ -199,12 +199,12 @@ flowchart TD
     L108 -->|"order remains working"| M
     P85 -->|"reconciled partial cover"| M
     P80 -->|"reconciled partial cover"| M
-    X -->|"position flat"| D["done"]
-    P75 -->|"position flat"| D
-    M -->|"position flat"| D
+    X -->|"reconcile"| M
+    P75 -->|"reconcile"| M
+    M -->|"PLAN.POSITION.xyz = 0; ADVANCE"| D["done"]
 ```
 
-Rules are evaluated **top to bottom**. The first true rule with eligible actions wins. Disarmed `ONCE` actions do not keep their rule eligible or shadow the lower-priority thresholds. The `manage` step **does not advance simply because a rule fires**; its `destination: done` applies only after the managed position is confirmed flat. The precise completion mechanism belongs to the proposed runner contract, not the implemented YAML parser.
+Rules are evaluated **top to bottom**. The first true rule with eligible actions wins. Disarmed `ONCE` actions do not keep their rule eligible or shadow the lower-priority thresholds. The `manage` step **does not advance simply because a rule fires**. Its highest-priority rule explicitly checks `PLAN.POSITION.xyz = 0` and performs `ADVANCE` to `done`. Otherwise the runner stays in `manage`, including when no rules match. Similarly, `short_entry` advances only when the broker-confirmed plan-owned short reaches the entry quantity. `ADVANCE` is the **only** way to leave a step; `destination` identifies where it goes, not when.
 
 ```yaml
 # PROPOSED TRADEPLAN SYNTAX: not accepted by the current parser.
@@ -223,8 +223,13 @@ strategy:
   steps:
     manage:
       destination: done
-      # First eligible true rule wins. Emergency orders take precedence.
+      # First eligible true rule wins. Completion precedes exit orders.
       rules:
+        - id: position_flat
+          when: {op: "=", args: [{ref: PLAN.POSITION.xyz}, 0]}
+          actions:
+            - {action: ADVANCE}
+
         - id: squeeze_market
           when: {op: ">=", args: [{ref: xyz.ask}, 112]}
           actions:
@@ -275,6 +280,11 @@ strategy:
     short_entry:
       destination: manage
       rules:
+        - id: entry_confirmed
+          when: {op: "=", args: [{ref: PLAN.POSITION.xyz}, -100]}
+          actions:
+            - {action: ADVANCE}
+
         - id: short_at_100
           when: {op: "<=", args: [{ref: xyz.bid}, 100]}
           actions:
@@ -293,13 +303,37 @@ The `repeat` attribute belongs to **each action**. `ONCE` means that a durable r
 | Ask $83 (next poll) | None; `cover_85` is disarmed | 75 |
 | Ask $79 | `cover_80`, buy 25 | 50 |
 | Ask $78 (next poll) | None; both reductions are disarmed | 50 |
-| Ask $74 | `final_cover`, cover remaining short | 0; enter `done` |
+| Ask $74 | `final_cover`, cover remaining short | 0; remain in `manage` until next confirmed state check |
+| Subsequent poll: plan position = 0 | `position_flat` → `ADVANCE` | 0; enter `done` |
 
 If ask gaps straight to $74, `take_profit_75` wins and the runner closes the whole residual short instead of mechanically executing the $85 and $80 reductions. If a limit cover already filled during a squeeze, the runner must reconcile that fill before any later action sizes a cover.
 
+#### ADVANCE: argument-free explicit progression
+
+`ADVANCE` is a structural control-flow action, not a broker order, repeatable trade, or implicit consequence of a true condition. It has **no arguments whatsoever**, including `id`, `repeat`, `target`, or `message`. The parser must reject any extra keys, and the action must be the **last** action in its rule. Logging requires a separate `LOG` action placed before it:
+
+```yaml
+- id: position_flat
+  when: {op: "=", args: [{ref: PLAN.POSITION.xyz}, 0]}
+  actions:
+    - {action: LOG, message: "Managed short is flat", repeat: ONCE}
+    - {action: ADVANCE}
+```
+
+These are invalid and must fail parsing/validation:
+
+```yaml
+- {action: ADVANCE, repeat: ONCE}
+- {action: ADVANCE, target: xyz}
+- {action: ADVANCE, message: "done"}
+- {action: ADVANCE, id: next_step}
+```
+
+Executing `ADVANCE` requires a declared destination and a reconciled, nonambiguous broker/action state. The runner durably records a `STEP_ADVANCED` event before activating the destination. The rule stack itself is re-evaluated on future ticks if no `ADVANCE` occurs. For the `done` terminal step, there is no destination and no `ADVANCE` rule.
+
 #### Order-state and repeat-policy requirements
 
-The example deliberately uses action-level `repeat: ONCE`. The target architecture also contemplates `ON_FALSE` (rearm only after observing a **fresh false evaluation** followed by true) and `ALWAYS` (allow another distinct invocation once the previous one is resolved). These policies are **not implemented**. Stable rule and action IDs are included for durable event history and future version migrations.
+The example deliberately uses action-level `repeat: ONCE` for trade and cancellation actions; `ADVANCE` is expressly exempt and rejects `repeat`. The target architecture also contemplates `ON_FALSE` (rearm only after observing a **fresh false evaluation** followed by true) and `ALWAYS` (allow another distinct invocation once the previous one is resolved). These policies are **not implemented**. Stable rule and action IDs are included for durable event history and future version migrations.
 
 A cancel request does not imply successful cancellation. The runner must confirm terminal states of matching orders, refresh the broker position, then submit a cover only for the reconciled remaining short. Pending or ambiguous submissions suspend trading; there is no automatic retry of a reserved instruction. `PLAN_SYMBOL` is a proposed order ownership scope, not an account-wide `CANCEL_ALL`.
 
