@@ -83,13 +83,14 @@ classDiagram
         +PositionDefinition target
         +OrderType order
     }
+    class Open
     class Buy
     class Sell
     class Close
     class Cancel
     class Log
     class Advance {
-        <<control: no metadata>>
+        <<control>>
     }
     class Expression {
         <<abstract>>
@@ -108,6 +109,7 @@ classDiagram
     Rule --> Expression : when
     Rule *-- Action : ordered
     Action <|-- Trade
+    Trade <|-- Open
     Trade <|-- Buy
     Trade <|-- Sell
     Trade <|-- Close
@@ -208,7 +210,7 @@ The preferred reference syntax is `{ref: positions.<alias>.<attribute>}`. The ba
 
 `quantity == 0` for a spread **does not** prove flatness: one leg could remain. Use `is_flat` as the closing condition. Before acting on any flat condition, the runner must also reconcile outstanding plan-owned orders and ambiguous submissions that could change the exposure.
 
-For consistency, `target` on a managed trading action names a declared **position alias**. `BUY` and `SELL` on an equity position resolve to that equity; `CLOSE` reduces that position up to its reconciled residual, never opens the reverse position. `CLOSE quantity: 25` closes **up to** 25 shares of a short; `CLOSE` without quantity closes its remaining exposure. On an options position, `CLOSE` refers to a broker-supported multileg closing order, with `quantity` counted in **complete spread units**. The runner does not independently leg into or out of a spread unless the strategy explicitly specifies such risk.
+For consistency, `target` on a managed trading action names a declared **position alias**. `BUY` and `SELL` on an equity position resolve to that equity; `OPEN` on a multileg options position opens the structure with the declared long/short leg directions, independent of whether its net premium is a credit or debit. `CLOSE` reduces the position up to its reconciled residual, never opens the reverse position. `CLOSE quantity: 25` closes **up to** 25 shares of a short; `CLOSE` without quantity closes its remaining exposure. On an options position, `CLOSE` refers to a broker-supported multileg closing order, with `quantity` counted in **complete spread units**. The runner does not independently leg into or out of a spread unless the strategy explicitly specifies such risk.
 
 Broker account net positions alone cannot always identify ownership if other strategies or manual trades share the exact contracts. The runner therefore reconciles order executions linked to its strategy and account positions. If those sources disagree or allocation is ambiguous, it **suspends** rather than guesses.
 
@@ -408,8 +410,9 @@ strategy:
       rules:
         - when: {ref: positions.credit_spread.is_flat}
           actions:
-            - {action: BUY, target: credit_spread, sizing: 1,
-               order: {type: LIMIT, tif: GTC, limit_price: 5.00}, repeat: ONCE}
+            - {action: OPEN, target: credit_spread, sizing: 1,
+               order: {type: LIMIT, tif: GTC, limit_price: 5.00,
+                       price_effect: CREDIT}, repeat: ONCE}
         - when: {op: ">", args: [{ref: positions.credit_spread.quantity}, 0]}
           actions: [{action: ADVANCE}]
     manage:
@@ -419,22 +422,29 @@ strategy:
           when: {ref: positions.credit_spread.is_flat}
           actions: [{action: ADVANCE}]
         - name: risk_exit
-          when: {op: ">=", args: [{ref: spx.close}, 6100]}
+          when: {op: "<=", args: [{ref: spx.close}, 5950]}
           actions:
             - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, repeat: ONCE}
             - {action: CLOSE, target: credit_spread,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
         - name: profit_exit
-          when: {op: "<=", args: [{ref: spx.close}, 5950]}
+          when: {op: ">=", args: [{ref: spx.close}, 6100]}
           actions:
             - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, repeat: ONCE}
             - {action: CLOSE, target: credit_spread,
-               order: {type: LIMIT, tif: GTC, limit_price: 1.00}, repeat: ONCE}
+               order: {type: LIMIT, tif: GTC, limit_price: 1.00,
+                       price_effect: DEBIT}, repeat: ONCE}
     done:
       rules: []
 ```
 
-The example is a **shape of a strategy**, not a promise that every broker accepts every order combination. `BUY` of an options position is interpreted as opening the declared structure, and the concrete broker adapter determines buy/sell-to-open instructions for each leg. A realistic entry expression must prevent repeating it after it fills and must handle the opening order still working; the action reservation supplies the former and the runner supplies the latter. Different exit rules can close the same position, but an unresolved exit blocks another close until a higher-priority rule explicitly cancels and reconciles the earlier order. A flat completion rule must check **all legs** and all outstanding related orders before advancing.
+The example is a **shape of a strategy**, not a promise that every broker accepts every order combination. `OPEN` of an options position opens the declared long/short structure; the concrete broker adapter constructs the appropriate buy/sell-to-open instructions for each leg. The explicit `price_effect: CREDIT` or `DEBIT` disambiguates net limit prices (broker-specific signs are an adapter responsibility), and this field is part of the new design rather than currently implemented syntax. An entry order still working must not be submitted again; the action reservation and broker reconciliation enforce that. Different exit rules can close the same position, but an unresolved exit blocks another close until a higher-priority rule explicitly cancels and reconciles the earlier order. A flat completion rule must check **all legs** and all outstanding related orders before advancing.
+
+### Unmatched legs and degraded positions
+
+A complete-spread quantity is **not** a complete exposure inventory. If an externally changed position, corporate action, failed broker combination, or partial settlement leaves a residual single option leg, `positions.credit_spread.quantity` may be zero while `positions.credit_spread.is_flat` is false. At that point a whole-spread `CLOSE` may be invalid, and mechanically retrying it could increase rather than reduce risk.
+
+The runner detects per-leg mismatches from the broker and its linked fills, records a notification, and **suspends automatic trading** for that position unless the document contains an explicitly validated leg-specific recovery instruction. We do not silently replace an atomic spread exit with independent leg orders. How to express manual/explicit leg cleanup is a separate supported workflow, not an implicit meaning of `CLOSE`.
 
 ## 6. Order lifetime, broker authority, and reconciliation
 
