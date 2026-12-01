@@ -122,6 +122,7 @@ classDiagram
     }
 
     class StrategyStep {
+        +int id (optional)
         +str name
         +Rule[] rules
         +str destination
@@ -150,6 +151,12 @@ classDiagram
 
     class Action {
         <<abstract>>
+        +int id (optional)
+        +str name (optional)
+        +Repeat repeat
+    }
+    class Advance {
+        <<control action>>
     }
     class Trade {
         <<abstract>>
@@ -190,6 +197,7 @@ classDiagram
     Expression <|-- Operation
     Operation *-- "0..*" Expression : operands
 
+    Action <|-- Advance
     Action <|-- Trade
     Trade <|-- Buy
     Trade <|-- Sell
@@ -221,12 +229,12 @@ manage:
       name: squeeze_market
       when: {op: ">=", args: [{ref: xyz.ask}, 112]}
       actions:
-        - {id: market_cover, action: CLOSE, target: xyz,
+        - {id: 10, name: market_cover, action: CLOSE, target: xyz,
            order: {type: MARKET, tif: DAY}, repeat: ONCE}
     - name: optional_unumbered_rule
       when: {op: "<=", args: [{ref: xyz.ask}, 85]}
       actions:
-        - {id: cover_85, action: BUY, target: xyz, sizing: 25,
+        - {id: 10, name: cover_85, action: BUY, target: xyz, sizing: 25,
            order: {type: MARKET, tif: DAY}, repeat: ONCE}
 ```
 
@@ -234,7 +242,38 @@ The marshaller checks that `id`, if supplied, is a genuine integer (not a Boolea
 
 For example, IDs `10, 20, 30` pass, while `20, 10` fail the optional ordering check. An unnumbered rule remains valid and retains its position in the stack. Repeated rule names within one step fail the optional uniqueness check, but the same rule name in different steps is allowed.
 
-**Runtime identity is separate:** a rule's optional `id` or `name` is not automatically a durable execution key. Action-level IDs in the examples remain strings and are unchanged. For safe migrations, the runner must retain an unambiguous stable identity for any rule/action carrying execution history; unnamed or renumbered rules require explicit migration handling rather than silently inheriting the wrong state.
+**Runtime identity is separate:** optional numeric IDs and human-readable names help locate a rule or action in a plan, but do not independently guarantee stable execution identity across edited versions. For safe migrations, the runner must retain unambiguous identity for executed actions; missing or renumbered IDs require explicit migration handling rather than silently inheriting the wrong state.
+
+### Action identifiers and event provenance (target design)
+
+Trading, cancellation, and logging actions may each specify an **optional integer `id`** and an **optional string `name`**, just like rules. The actual action type remains the mandatory `action` key. For example, `name: cover_85` labels the `action: BUY`; it does not change its trading semantics. Numeric IDs are for visually checking the **order of actions within a rule**, while names are intended for readable tracing and need not sort lexically.
+
+```yaml
+- id: 20
+  name: squeeze_market
+  when: {op: ">=", args: [{ref: xyz.ask}, 112]}
+  actions:
+    - {id: 10, name: cancel_emergency, action: CANCEL, target: xyz,
+       scope: PLAN_SYMBOL, repeat: ONCE}
+    - {id: 20, name: market_cover, action: CLOSE, target: xyz,
+       order: {type: MARKET, tif: DAY}, repeat: ONCE}
+```
+
+Marshalling rejects action IDs that are not integers (including Boolean values) and invalid supplied names. An explicitly callable `strategy.validate_rules()` also verifies that **supplied action IDs increase strictly in their declared order** and that **supplied action names are unique within their containing rule**. Missing IDs or names are permitted. The same action name in a different rule is allowed. As with rules, the list order defines actual execution order, never the number.
+
+`StrategyStep` names are already given by YAML step mapping keys (for example, `manage`); a step may also declare an optional integer `id` as human-facing metadata. Step ID ordering is **not** checked because steps are a graph, not an ordered execution list. Step names remain unique mapping keys.
+
+**Exception:** `ADVANCE` remains strictly `{action: ADVANCE}`. It has **no** `id`, `name`, `repeat`, or other modifier keys, despite appearing in the same `actions` sequence. The abstract `Action` diagram shows optional metadata for ordinary executable actions; `Advance` deliberately rejects it.
+
+The event journal should emit a human-readable **provenance path** in each event header:
+
+```text
+<strategy id:name>.<strategy step id:name>.<rule id:name>.<action id:name>
+90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.20:squeeze_market.10:cancel_emergency
+90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.20:squeeze_market.20:market_cover
+```
+
+This is a readable **locator**, not the sole event identity: the journal separately records strategy version/hash, runner instance, event sequence and action invocation/reservation identifier for idempotency and replay. Missing optional numeric IDs or names are shown explicitly (for example, `-:unnamed` or `10:-`) rather than being silently invented. Events involving `ADVANCE` can use `-:ADVANCE` as their action component without adding fields to the control instruction. If names or IDs change in a new version, the saved definition hash still identifies the historical source document.
 
 ### Declared positions and position references (target design)
 
@@ -339,6 +378,7 @@ strategy:
 
   steps:
     manage:
+      id: 20
       destination: done
       # First eligible true rule wins. Completion precedes exit orders.
       rules:
@@ -352,27 +392,27 @@ strategy:
           name: squeeze_market
           when: {op: ">=", args: [{ref: xyz.ask}, 112]}
           actions:
-            - {id: cancel_emergency, action: CANCEL, target: xyz,
+            - {id: 10, name: cancel_emergency, action: CANCEL, target: xyz,
                scope: PLAN_SYMBOL, repeat: ONCE}
-            - {id: market_cover, action: CLOSE, target: xyz,
+            - {id: 20, name: market_cover, action: CLOSE, target: xyz,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
         - id: 30
           name: squeeze_limit_108
           when: {op: ">=", args: [{ref: xyz.ask}, 108]}
           actions:
-            - {id: cancel_108, action: CANCEL, target: xyz,
+            - {id: 10, name: cancel_108, action: CANCEL, target: xyz,
                scope: PLAN_SYMBOL, repeat: ONCE}
-            - {id: limit_cover_108, action: CLOSE, target: xyz,
+            - {id: 20, name: limit_cover_108, action: CLOSE, target: xyz,
                order: {type: LIMIT, tif: DAY, limit_price: 108}, repeat: ONCE}
 
         - id: 40
           name: squeeze_limit_102
           when: {op: ">=", args: [{ref: xyz.ask}, 106]}
           actions:
-            - {id: cancel_102, action: CANCEL, target: xyz,
+            - {id: 10, name: cancel_102, action: CANCEL, target: xyz,
                scope: PLAN_SYMBOL, repeat: ONCE}
-            - {id: limit_cover_102, action: CLOSE, target: xyz,
+            - {id: 20, name: limit_cover_102, action: CLOSE, target: xyz,
                order: {type: LIMIT, tif: DAY, limit_price: 102}, repeat: ONCE}
 
         # Most favorable price first: <=75 also satisfies <=80 and <=85.
@@ -380,28 +420,30 @@ strategy:
           name: take_profit_75
           when: {op: "<=", args: [{ref: xyz.ask}, 75]}
           actions:
-            - {id: final_cover, action: CLOSE, target: xyz,
+            - {id: 10, name: final_cover, action: CLOSE, target: xyz,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
         - id: 60
           name: take_profit_80
           when: {op: "<=", args: [{ref: xyz.ask}, 80]}
           actions:
-            - {id: cover_80, action: BUY, target: xyz, sizing: 25,
+            - {id: 10, name: cover_80, action: BUY, target: xyz, sizing: 25,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
         - id: 70
           name: take_profit_85
           when: {op: "<=", args: [{ref: xyz.ask}, 85]}
           actions:
-            - {id: cover_85, action: BUY, target: xyz, sizing: 25,
+            - {id: 10, name: cover_85, action: BUY, target: xyz, sizing: 25,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
     # The declaration order is irrelevant to topology.
     done:
+      id: 30
       rules: []   # Terminal when the short is fully closed.
 
     short_entry:
+      id: 10
       destination: manage
       rules:
         - id: 10
@@ -414,7 +456,7 @@ strategy:
           name: short_at_100
           when: {op: "<=", args: [{ref: xyz.bid}, 100]}
           actions:
-            - {id: initial_short, action: SELL, target: xyz, sizing: 100,
+            - {id: 10, name: initial_short, action: SELL, target: xyz, sizing: 100,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 ```
 
@@ -460,7 +502,7 @@ Executing `ADVANCE` requires a declared destination and a reconciled, nonambiguo
 
 #### Order-state and repeat-policy requirements
 
-The example deliberately uses action-level `repeat: ONCE` for trade and cancellation actions; `ADVANCE` is expressly exempt and rejects `repeat`. The target architecture also contemplates `ON_FALSE` (rearm only after observing a **fresh false evaluation** followed by true) and `ALWAYS` (allow another distinct invocation once the previous one is resolved). These policies are **not implemented**. Optional integer rule IDs and readable names support diagnostics; the string action IDs support durable event history. A future version migration must explicitly reconcile identity when IDs or names change.
+The example deliberately uses action-level `repeat: ONCE` for trade and cancellation actions; `ADVANCE` is expressly exempt and rejects all metadata including `id`, `name`, and `repeat`. The target architecture also contemplates `ON_FALSE` (rearm only after observing a **fresh false evaluation** followed by true) and `ALWAYS` (allow another distinct invocation once the previous one is resolved). These policies are **not implemented**. Optional integer rule/action IDs and readable names support diagnostics and event provenance. Durable execution identity also depends on the immutable definition hash, rule/action locator and invocation ledger; a future version migration must explicitly reconcile identity when IDs or names change.
 
 A cancel request does not imply successful cancellation. The runner must confirm terminal states of matching orders, refresh the broker position, then submit a cover only for the reconciled remaining short. Pending or ambiguous submissions suspend trading; there is no automatic retry of a reserved instruction. `PLAN_SYMBOL` is a proposed order ownership scope, not an account-wide `CANCEL_ALL`.
 
