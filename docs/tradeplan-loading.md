@@ -48,7 +48,7 @@ The diagrams below are the **proposed TradePlan architecture**, not a descriptio
 
 ### Loading pipeline
 
-A loader owns file parsing, semantic marshalling and structural validation. The output is a `Strategy` whose topology is already resolved. The loader performs no broker I/O, state polling or order execution.
+A loader owns file parsing, semantic marshalling and structural validation. The output is a `Strategy` whose topology is already resolved, with a required, nonempty set of named position definitions for trading strategies. The loader performs no broker I/O, state polling or order execution.
 
 ```mermaid
 classDiagram
@@ -71,6 +71,7 @@ classDiagram
         +str name
         +Mapping parameters
         +Stream[] streams
+        +PositionDefinition[] positions
         +StrategyStep[] steps
         +StrategyStep entry
     }
@@ -79,7 +80,7 @@ classDiagram
     YamlDocumentLoader ..> Strategy : returns
 ```
 
-`YamlDocumentLoader.load()` conceptually performs `parse → marshal → validate → return`. Validation is enabled by default: the entry must refer to a declared StrategyStep, all declared destination references must resolve, and the selected topology policy (initially acyclic) must be satisfied for the reachable graph. Unreachable steps are permitted intentionally and are not traversed as part of the active topology. The loader can implement these as methods; they do **not** need standalone service classes. An immutable strategy is returned only after successful validation.
+`YamlDocumentLoader.load()` conceptually performs `parse → marshal → validate → return`. Validation is enabled by default: all position references must resolve to declared positions and supported attributes, the entry must refer to a declared StrategyStep, all declared destination references must resolve, and the selected topology policy (initially acyclic) must be satisfied for the reachable graph. Unreachable steps are permitted intentionally and are not traversed as part of the active topology. The loader can implement these as methods; they do **not** need standalone service classes. An immutable strategy is returned only after successful validation.
 
 ### Marshalled strategy model
 
@@ -92,6 +93,7 @@ classDiagram
     class Strategy {
         +str id
         +Stream[] streams
+        +PositionDefinition[] positions
         +StrategyStep[] steps
         +StrategyStep entry
     }
@@ -100,6 +102,22 @@ classDiagram
         +str alias
         +str source
         +str timeframe
+    }
+
+    class PositionDefinition {
+        <<abstract>>
+        +str name
+    }
+    class EquityPosition {
+        +Equity symbol
+    }
+    class OptionsPosition {
+        +OptionLeg[] legs
+    }
+    class OptionLeg {
+        +Option contract
+        +str side
+        +int ratio
     }
 
     class StrategyStep {
@@ -153,6 +171,10 @@ classDiagram
     }
 
     Strategy *-- "0..*" Stream
+    Strategy *-- "1..*" PositionDefinition
+    PositionDefinition <|-- EquityPosition
+    PositionDefinition <|-- OptionsPosition
+    OptionsPosition *-- "1..*" OptionLeg
     Strategy *-- "1..*" StrategyStep
     Strategy --> "1" StrategyStep : entry
     StrategyStep *-- "1..*" Rule
@@ -180,6 +202,63 @@ A `BracketSpec` remains in the semantic model as optional broker-managed protect
 
 **Scope:** These diagrams specify only the loading and semantic model boundary. They intentionally omit `StrategyRunner`, broker adapters, order instructions, runtime state, and database persistence. They also do not define a reverse YAML serializer; *marshalling* here means translating parsed YAML into typed strategy objects.
 
+### Declared positions and position references (target design)
+
+A trading strategy must declare a nonempty `positions` mapping under `strategy`. This declares **what the strategy manages**, not what the broker currently holds. The runner determines actual signed quantities, P&L, and flat status from reconciled broker holdings and the strategy's execution history. Streams provide prices; positions provide named exposure, including composite instruments.
+
+An equity example:
+
+```yaml
+strategy:
+  name: xyz_short
+  streams:
+    xyz: {source: "SCHWAB:XYZ", timeframe: quote}
+  positions:
+    short_xyz:
+      type: EQUITY
+      symbol: XYZ
+```
+
+An options spread example (contract metadata must be validated by the option resolver):
+
+```yaml
+strategy:
+  name: spx_put_spread
+  streams:
+    spx: {source: "SCHWAB:$SPX", timeframe: quote}
+  positions:
+    put_spread:
+      type: OPTIONS
+      legs:
+        - {side: SELL, symbol: "SPXW  261218P06000000", ratio: 1}
+        - {side: BUY, symbol: "SPXW  261218P05950000", ratio: 1}
+```
+
+Use the **preferred, readable** `positions.<name>.<attribute>` reference path:
+
+```yaml
+- when: {op: "=", args: [{ref: positions.short_xyz.quantity}, -100]}
+  actions: [{action: ADVANCE}]
+
+- when: {ref: positions.put_spread.is_flat}
+  actions: [{action: ADVANCE}]
+```
+
+Backwards compatibility is preserved by normalizing the legacy uppercase `POSITION` namespace to the same canonical reference:
+
+| Preferred | Legacy alias | Meaning |
+| --- | --- | --- |
+| `positions.short_xyz.quantity` | `POSITION.short_xyz.quantity` | Signed shares: negative means short |
+| `positions.put_spread.is_flat` | `POSITION.put_spread.is_flat` | No managed legs remain open |
+| `positions.put_spread.quantity` | `POSITION.put_spread.quantity` | Number of complete spread units |
+| `positions.short_xyz.quantity` | `POSITION.short_xyz` | Legacy equity shorthand, resolved to quantity |
+
+The legacy shorthand `POSITION.<name>` is accepted only for a declared **equity** position and resolves to `positions.<name>.quantity`. It is **not** inferred for spreads. Unknown names, unsupported attributes, or ambiguous shorthand fail semantic validation. Normalization happens once during marshalling; there are not two separate runtime evaluation engines.
+
+For a spread, `quantity` counts **complete spread units**, and can be zero even if one unmatched option leg remains. Prefer `positions.put_spread.is_flat` for completion; it requires **every owned leg** to be flat. Even `is_flat: true` cannot permit `ADVANCE` while plan-owned live orders or ambiguous submissions could recreate exposure. Neither `positions` nor its runtime attributes are an alternative broker position ledger.
+
+These declarations and expression paths are **proposed syntax**; existing `POSITION.xyz` behavior on `main` remains unchanged until the implementation PR.
+
 ### Worked target example: managing a short with a priority rule stack
 
 This is **target-design YAML**, not syntax the current parser or monitor can execute. It follows the attached `testplan.yaml` example: **one `manage` step** governs the entire short position, with priority-ordered squeeze exits and incremental profit-taking. Step declarations need not be in execution order.
@@ -201,10 +280,10 @@ flowchart TD
     P80 -->|"reconciled partial cover"| M
     X -->|"reconcile"| M
     P75 -->|"reconcile"| M
-    M -->|"PLAN.POSITION.xyz = 0; ADVANCE"| D["done"]
+    M -->|"positions.short_xyz.quantity = 0; ADVANCE"| D["done"]
 ```
 
-Rules are evaluated **top to bottom**. The first true rule with eligible actions wins. Disarmed `ONCE` actions do not keep their rule eligible or shadow the lower-priority thresholds. The `manage` step **does not advance simply because a rule fires**. Its highest-priority rule explicitly checks `PLAN.POSITION.xyz = 0` and performs `ADVANCE` to `done`. Otherwise the runner stays in `manage`, including when no rules match. Similarly, `short_entry` advances only when the broker-confirmed plan-owned short reaches the entry quantity. `ADVANCE` is the **only** way to leave a step; `destination` identifies where it goes, not when.
+Rules are evaluated **top to bottom**. The first true rule with eligible actions wins. Disarmed `ONCE` actions do not keep their rule eligible or shadow the lower-priority thresholds. The `manage` step **does not advance simply because a rule fires**. Its highest-priority rule explicitly checks `positions.short_xyz.quantity = 0` and performs `ADVANCE` to `done`. Otherwise the runner stays in `manage`, including when no rules match. Similarly, `short_entry` advances only when the broker-confirmed plan-owned short reaches the entry quantity. `ADVANCE` is the **only** way to leave a step; `destination` identifies where it goes, not when.
 
 ```yaml
 # PROPOSED TRADEPLAN SYNTAX: not accepted by the current parser.
@@ -216,6 +295,10 @@ strategy:
     initial_shares: 100
   streams:
     xyz: {source: "SCHWAB:XYZ", timeframe: quote}
+  positions:
+    short_xyz:
+      type: EQUITY
+      symbol: XYZ
 
   # Resolved during marshalling into a StrategyStep reference.
   entry: short_entry
@@ -226,7 +309,7 @@ strategy:
       # First eligible true rule wins. Completion precedes exit orders.
       rules:
         - id: position_flat
-          when: {op: "=", args: [{ref: PLAN.POSITION.xyz}, 0]}
+          when: {op: "=", args: [{ref: positions.short_xyz.quantity}, 0]}
           actions:
             - {action: ADVANCE}
 
@@ -281,7 +364,7 @@ strategy:
       destination: manage
       rules:
         - id: entry_confirmed
-          when: {op: "=", args: [{ref: PLAN.POSITION.xyz}, -100]}
+          when: {op: "=", args: [{ref: positions.short_xyz.quantity}, -100]}
           actions:
             - {action: ADVANCE}
 
@@ -304,7 +387,7 @@ The `repeat` attribute belongs to **each action**. `ONCE` means that a durable r
 | Ask $79 | `cover_80`, buy 25 | 50 |
 | Ask $78 (next poll) | None; both reductions are disarmed | 50 |
 | Ask $74 | `final_cover`, cover remaining short | 0; remain in `manage` until next confirmed state check |
-| Subsequent poll: plan position = 0 | `position_flat` → `ADVANCE` | 0; enter `done` |
+| Subsequent poll: positions.short_xyz.quantity = 0 | `position_flat` → `ADVANCE` | 0; enter `done` |
 
 If ask gaps straight to $74, `take_profit_75` wins and the runner closes the whole residual short instead of mechanically executing the $85 and $80 reductions. If a limit cover already filled during a squeeze, the runner must reconcile that fill before any later action sizes a cover.
 
@@ -314,7 +397,7 @@ If ask gaps straight to $74, `take_profit_75` wins and the runner closes the who
 
 ```yaml
 - id: position_flat
-  when: {op: "=", args: [{ref: PLAN.POSITION.xyz}, 0]}
+  when: {op: "=", args: [{ref: positions.short_xyz.quantity}, 0]}
   actions:
     - {action: LOG, message: "Managed short is flat", repeat: ONCE}
     - {action: ADVANCE}
