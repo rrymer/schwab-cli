@@ -492,11 +492,43 @@ Mandatory load-time validation covers parse/semantic types, declared references,
 
 `Rule.id`, `Rule.name`, `Action.id`, and `Action.name` are optional. An explicit `id` must be an integer (not `bool` or numeric string); a `name` must be a nonempty string. `StrategyStep.id` and `StrategyStep.name` are likewise optional; its mapping key is the mandatory structural identifier.
 
-An explicit, later `strategy.validate_rules()` method checks author-facing correctness: provided **rule IDs** strictly increase in rule-list order, supplied **action IDs** strictly increase within each rule's action list, and supplied names are unique **within their respective step or rule**. IDs can have gaps or be omitted. These checks do **not** reorder execution. `ADVANCE` accepts no metadata and cannot be followed by another action.
+An explicit, later `strategy.validate_rules()` method checks author-facing correctness. An item's **effective ID** is its supplied integer or, if omitted, its zero-based declaration index. Within each step, effective rule IDs must be **strictly increasing** in evaluation order; within each rule, effective action IDs must be **strictly increasing** in execution order. This includes the positional ID of argument-free `ADVANCE`. Effective IDs must therefore also be unique in their respective scopes. Step IDs need not increase (steps form a graph), but their effective IDs must be unique within the strategy. Supplied rule names must be unique within their step, action names within their rule, and optional step display names within the strategy. IDs may have gaps or be omitted entirely. These checks do **not** reorder execution.
+
+For example, rule IDs `0, 1, 2` (all implicit) pass, as do explicit `10, 20, 30`. A rule with `id: 10` followed by an unnumbered rule at index one has effective IDs `10, 1` and **fails** the optional ordering check; choose consistent explicit numbering or omit the IDs throughout. An explicit action ID `1` followed by an unnumbered `ADVANCE` at action index one also fails because the two actions would share the event path. `ADVANCE` accepts no metadata and cannot be followed by another action.
 
 The strategy validator also flags unsafe repeat/TIF combinations such as `LIMIT + DAY + ONCE`, unknown position fields, contradictory/overlapping order definitions, and unresolved symbols. Runtime activation additionally verifies broker-supported complex order shapes, current orders/positions, quote freshness, and ownership. Unknown or stale price data is an **error**, never a false condition used to rearm `ON_FALSE`.
 
 For a modest strategy, the delivery boundary is deliberately narrow: one underlying, one active step, serial action execution, one runner, broker-authoritative order snapshots, and a durable event stream. Do not add concurrent state machines, a mutable state subclass per action, hidden transitions, automatic repricing, or silent duplicate submissions.
+
+---
+
+## 9. Acceptance cases for the runner
+
+These are observable behaviors to implement and test with **broker calls patched out**. Tests should run against an immutable plan, deterministic snapshots, an append-only in-memory/test journal, and a fake broker whose orders can move through working, partial, filled, canceled, expired, and unknown states.
+
+| Given | Required behavior |
+| --- | --- |
+| Position open, no `when` true | Keep the current step; submit nothing |
+| `ONCE` condition true on ten successive ticks | Exactly one reservation and at most one broker submission |
+| `ON_FALSE` condition true, then false, then true | Rearm after an observed false; submit again **only** when the previous invocation is resolved |
+| Earlier `ON_FALSE` order still working | A newly true condition does not create a second overlapping order |
+| `LIMIT + DAY` expires, condition remains true | Do not retry merely because of expiry; report expiration |
+| `LIMIT + DAY` expires, later false then true | Eligible for a new invocation under `ON_FALSE` |
+| Higher squeeze threshold while lower limit working | Execute explicit `CANCEL`, confirm broker terminal status, reconcile fills, then cover only residual exposure |
+| Partial fill before cancel confirmation | Recalculate remaining position from broker executions; never overcover |
+| True higher-priority rule whose actions were consumed | Skip it, allowing a later eligible rule to fire |
+| `ADVANCE` after confirmed flat position | Journal the step change and activate destination; without `ADVANCE`, stay |
+| Crash after durable reservation, before broker ID | Query recent broker activity; **never** blind-retry; suspend if identification is ambiguous |
+| Crash after broker ID recorded | Reconstruct a fresh `SchwabOrder` handle, retrieve its current state, resume only after reconciliation |
+| Strategy YAML reordered/changed after execution | Demand explicit migration; never inherit action eligibility by coincidental array index |
+| Option spread with unmatched residual leg | Do not declare flat, submit an implicit leg order, or advance; notify/suspend |
+| Duplicate effective event IDs, unordered IDs, duplicate names | Report exact step/rule/action locations in `validate_rules()` |
+
+A single runner owns the order-submission path for a strategy instance; if two processes can run the same instance, enforce an exclusive process/lease lock before starting either. The journal is only useful if simultaneous runners cannot both replay the same state and submit independently.
+
+### Practical implementation order
+
+First implement the typed immutable definition + loader/validation, then the simple runner with **no broker side effects** and deterministic snapshots. Add the durable reservation journal and one-runner locking **before** turning on Schwab submissions. Next add `Order` / `SchwabOrder` with recovery by broker ID and ambiguity suspension. Then implement repeated-action policies, cancel-and-replace, partial fills, and multileg snapshots with explicit validation of broker capabilities. Finally add operator-approved plan version migration. The CLI remains a thin interface to the same callable Python runner methods; it must not implement a separate execution state machine.
 
 ---
 
