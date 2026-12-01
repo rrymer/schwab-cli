@@ -1,113 +1,52 @@
-# Loading a TradePlan from a notebook
+# TradePlan: strategy definitions, execution, and recovery
 
-The public entry point is `get_loader(path).load()`. It returns a validated
-`TradePlan` object, **not** a YAML mapping, and it never submits orders.
+TradePlan is a small, explicit state machine for automated trades. The normal scope is **one strategy instance managing one underlying**, possibly with multiple option legs, multiple orders, and different exit rules. Its purpose is reliable execution rather than orchestration of a portfolio of independent strategies. The public loader, current YAML subset, and read-only monitor are described under [Current implementation and usage](#current-implementation-and-usage).
 
-```python
-from pathlib import Path
-from schwab_cli.tradeplans import get_loader, TradePlan
+This document is the **design contract** for the TradePlan architecture. Some of it is not yet implemented. The strategy definition is declarative; the runner owns evaluation and execution; Schwab is authoritative for broker orders and fills; a durable journal is authoritative for *our decisions and submissions*. A market observation alone never submits an order outside this lifecycle.
 
-plan: TradePlan = get_loader("myplan.yaml").load()
-# or
-plan = get_loader(Path("myplan.yml")).load()
+## 1. Objects and ownership
 
-print(plan.identifier)
-print(plan.strategy.name)
-print([step.identifier for step in plan.steps])
-```
+`DocumentLoader` parses a document and marshals it into an immutable `Strategy`, resolving declared references and rejecting malformed expressions. Loading performs **no broker requests** and never executes an action. `YamlDocumentLoader` can implement `parse()`, `marshal()`, and `validate()` itself; we do not need a class per transformation.
 
-`get_loader()` selects `YamlDocumentLoader` for `.yaml` and `.yml`
-case-insensitively. Override automatic selection when the extension is unusual:
+A `Strategy` holds an ID, name, parameters, named streams, named position definitions, declared steps, and a reference to its entry step. The YAML `steps` mapping is **not an execution sequence**. Its values are `StrategyStep` objects, and `entry` is resolved to the actual `StrategyStep` by the loader. Unreachable steps may exist. Every active strategy instance has exactly **one active step**.
 
-```python
-from schwab_cli.tradeplans import YamlDocumentLoader, get_loader
+A `StrategyStep` contains an **ordered** list of `Rule` objects and at most one `destination` step identifier. A `Rule` contains a Boolean `Expression` and an **ordered** list of `Action` definitions. `Action` is an immutable abstract instruction, with `Trade(Action)` covering `BUY`, `SELL`, and `CLOSE`; other actions include `CANCEL`, `LOG`, and the special control instruction `ADVANCE`. A `BracketSpec` is an optional broker-managed order specification, not a separate execution engine.
 
-plan = get_loader("myplan.plan", loader="yaml").load()
-plan = get_loader("myplan.plan", loader=YamlDocumentLoader).load()
-plan = get_loader(
-    "myplan.plan",
-    loader=YamlDocumentLoader(max_bytes=256_000),
-).load()
-```
+`StrategyRunner` is the main runtime class. It owns the evaluation clock, active-step pointer, broker snapshot, order handles, action repetition bookkeeping, reconciliation, and journal append operations. The strategy object itself has **no changing order, rule, or action state**. A runner can derive `get_action_state(action)` from journal events and current broker order observations; there is **no `ActionState` class**.
 
-A `DocumentLoader` subclass can also be supplied as an explicit override.
-The factory binds a filesystem path to that loader without opening the file.
-Calling `.load()` opens and reads the file as bounded UTF-8 text and delegates
-to the supplied `DocumentLoader`.
+`Order` is an ABC for a broker-backed **handle**, and `SchwabOrder` is its concrete implementation. A handle stores the broker/account/order identity, a pointer to the originating `Action`, and a client dependency. `get_state()` fetches an authoritative broker snapshot (status, quantities, fills, child orders) in one call; `cancel()` requests cancellation but never assumes it succeeded. We do **not** keep an independently authoritative mutable `Order.status`. An order handle can be discarded and reconstructed after a restart.
 
-For cases involving YAML **source text** already in memory, retain the
-lower-level interface:
-
-```python
-plan = YamlDocumentLoader().load(yaml_text)
-```
-
-## Target architecture: loading and marshalling UML
-
-The diagrams below are the **proposed TradePlan architecture**, not a description of the current implementation. The notebook examples and YAML schema later in this document continue to describe the code on `main` until the restructuring PR. In particular, the existing `PlanStep` and `Transition` types have **not** yet been migrated.
-
-### Loading pipeline
-
-A loader owns file parsing, semantic marshalling and structural validation. The output is a `Strategy` whose topology is already resolved, with a required, nonempty set of named position definitions for trading strategies. The loader performs no broker I/O, state polling or order execution.
-
-```mermaid
-classDiagram
-    direction LR
-
-    class DocumentLoader {
-        <<abstract>>
-        +load(source) Strategy
-    }
-
-    class YamlDocumentLoader {
-        +load(source) Strategy
-        -parse(source) Mapping
-        -marshal(document) Strategy
-        -validate(strategy) None
-    }
-
-    class Strategy {
-        +str id
-        +str name
-        +Mapping parameters
-        +Stream[] streams
-        +PositionDefinition[] positions
-        +StrategyStep[] steps
-        +StrategyStep entry
-    }
-
-    DocumentLoader <|-- YamlDocumentLoader
-    YamlDocumentLoader ..> Strategy : returns
-```
-
-`YamlDocumentLoader.load()` conceptually performs `parse → marshal → validate → return`. Validation is enabled by default: all position references must resolve to declared positions and supported attributes, the entry must refer to a declared StrategyStep, all declared destination references must resolve, and the selected topology policy (initially acyclic) must be satisfied for the reachable graph. Unreachable steps are permitted intentionally and are not traversed as part of the active topology. The loader can implement these as methods; they do **not** need standalone service classes. An immutable strategy is returned only after successful validation.
-
-### Marshalled strategy model
-
-A strategy holds streams, a **non-ordered collection** of declared steps, and an explicit `entry: StrategyStep` pointing to the starting node. The declaration order has no execution meaning. Steps can be intentionally present in the document without belonging to the reachable execution topology. The YAML loader resolves an entry identifier into the actual `StrategyStep` object during marshalling. **Each step owns an ordered rule stack**, and each rule couples its Boolean condition with an ordered sequence of actions. Rules are evaluated top-to-bottom; the **first true rule wins**. A false rule does not cause an implicit else-branch or progression. A step has at most one active instance per strategy runner.
+### Definition model
 
 ```mermaid
 classDiagram
     direction TB
-
+    class DocumentLoader {
+        <<abstract>>
+        +load(source) Strategy
+    }
+    class YamlDocumentLoader {
+        -parse(source) Mapping
+        -marshal(document) Strategy
+        -validate(strategy) None
+    }
     class Strategy {
         +str id
+        +str name
         +Stream[] streams
         +PositionDefinition[] positions
         +StrategyStep[] steps
         +StrategyStep entry
-        +validate_rules() None
+        +validate_rules() Report
     }
-
     class Stream {
         +str alias
         +str source
         +str timeframe
     }
-
     class PositionDefinition {
         <<abstract>>
-        +str name
+        +str alias
     }
     class EquityPosition {
         +Equity symbol
@@ -120,167 +59,118 @@ classDiagram
         +str side
         +int ratio
     }
-
     class StrategyStep {
-        +int id (optional)
-        +str name
+        +str key
+        +int id?
+        +str name?
         +Rule[] rules
-        +str destination
+        +str destination?
     }
-
     class Rule {
-        +int id (optional)
-        +str name (optional)
+        +int id?
+        +str name?
         +Expression condition
         +Action[] actions
     }
-
-    class Expression {
-        <<abstract>>
-    }
-    class Literal {
-        +value
-    }
-    class Reference {
-        +str name
-    }
-    class Operation {
-        +str operator
-        +Expression[] operands
-    }
-
     class Action {
         <<abstract>>
-        +int id (optional)
-        +str name (optional)
+        +int id?
+        +str name?
         +Repeat repeat
-    }
-    class Advance {
-        <<control action>>
     }
     class Trade {
         <<abstract>>
-        +Symbol target
+        +PositionDefinition target
         +OrderType order
     }
-    class Buy {
-        +SizingSpec sizing
-        +BracketSpec bracket
-    }
-    class Sell {
-        +SizingSpec sizing
-        +BracketSpec bracket
-    }
+    class Buy
+    class Sell
     class Close
-    class Cancel {
-        +Symbol target
+    class Cancel
+    class Log
+    class Advance {
+        <<control: no metadata>>
     }
-    class BracketSpec {
-        +Expression stop_loss
-        +Expression take_profit
+    class Expression {
+        <<abstract>>
     }
-
-    Strategy *-- "0..*" Stream
-    Strategy *-- "1..*" PositionDefinition
+    DocumentLoader <|-- YamlDocumentLoader
+    YamlDocumentLoader ..> Strategy : marshals
+    Strategy *-- Stream
+    Strategy *-- PositionDefinition
     PositionDefinition <|-- EquityPosition
     PositionDefinition <|-- OptionsPosition
-    OptionsPosition *-- "1..*" OptionLeg
-    Strategy *-- "1..*" StrategyStep
-    Strategy --> "1" StrategyStep : entry
-    StrategyStep *-- "1..*" Rule
-    StrategyStep --> StrategyStep : destination reference
-    Rule --> Expression : condition
-    Rule *-- "1..*" Action : ordered actions
-
-    Expression <|-- Literal
-    Expression <|-- Reference
-    Expression <|-- Operation
-    Operation *-- "0..*" Expression : operands
-
-    Action <|-- Advance
+    OptionsPosition *-- OptionLeg
+    Strategy *-- StrategyStep
+    Strategy --> StrategyStep : entry
+    StrategyStep *-- Rule
+    StrategyStep --> StrategyStep : destination key
+    Rule --> Expression : when
+    Rule *-- Action : ordered
     Action <|-- Trade
     Trade <|-- Buy
     Trade <|-- Sell
     Trade <|-- Close
     Action <|-- Cancel
-    Buy --> BracketSpec
-    Sell --> BracketSpec
+    Action <|-- Log
+    Action <|-- Advance
 ```
 
-The arrow labeled `destination reference` represents a **step identifier**, not a Python object pointer. In contrast, `Strategy.entry` holds an actual `StrategyStep` reference, resolved during marshalling. Graph traversal starts from `strategy.entry` and follows destinations, not declaration order. Unreachable steps can be retained in the strategy without automatically failing reachability checks. A terminal step has no destination. The graph is directed through those identifiers; the loader checks the references and walks the graph during validation. No `Transition` objects, predecessor lists, or NetworkX dependency are required.
+`Advance` inherits the *role* of an action but explicitly forbids the metadata shown on ordinary actions. Likewise, a `StrategyStep.destination` is a string identifier, while `Strategy.entry` is a resolved object reference. No `Transition` class, predecessor list, or implicit graph progression is required.
 
-A `BracketSpec` remains in the semantic model as optional broker-managed protection. It is **not** an order implementation: mapping a bracket into a Schwab OCO belongs to the future runner/execution module, outside loading and marshalling.
+### Execution model
 
-**Scope:** These diagrams specify only the loading and semantic model boundary. They intentionally omit `StrategyRunner`, broker adapters, order instructions, runtime state, and database persistence. They also do not define a reverse YAML serializer; *marshalling* here means translating parsed YAML into typed strategy objects.
-
-### Rule identifiers, optional names, and explicit validation (target design)
-
-A `Rule` may specify an **optional integer `id`** and an **optional string `name`**. Rules execute in **their YAML list order**, not numeric-ID order. `name` is a human-readable label; its uniqueness is scoped to a single `StrategyStep`, not the whole strategy. `id` is for documentation and diagnostics, and does not alter priority.
-
-```yaml
-manage:
-  destination: done
-  rules:
-    - id: 10
-      name: position_flat
-      when: {op: "=", args: [{ref: positions.short_xyz.quantity}, 0]}
-      actions: [{action: ADVANCE}]
-    - id: 20
-      name: squeeze_market
-      when: {op: ">=", args: [{ref: xyz.ask}, 112]}
-      actions:
-        - {id: 10, name: market_cover, action: CLOSE, target: xyz,
-           order: {type: MARKET, tif: DAY}, repeat: ONCE}
-    - name: optional_unumbered_rule
-      when: {op: "<=", args: [{ref: xyz.ask}, 85]}
-      actions:
-        - {id: 10, name: cover_85, action: BUY, target: xyz, sizing: 25,
-           order: {type: MARKET, tif: DAY}, repeat: ONCE}
+```mermaid
+classDiagram
+    direction LR
+    class StrategyRunner {
+        +Strategy strategy
+        +Order[] orders
+        +dict action_marks
+        +StrategyStep active_step
+        +evaluate()
+        +execute(action)
+        +get_action_state(action)
+        +reconcile()
+        +restore()
+    }
+    class Order {
+        <<abstract>>
+        +Action source_action
+        +get_state() OrderSnapshot
+        +cancel()
+    }
+    class SchwabOrder {
+        +str account_id
+        +str broker_order_id
+        -SchwabClient client
+        +get_state() OrderSnapshot
+        +cancel()
+    }
+    class StrategyEvent {
+        +int sequence
+        +str kind
+        +str strategy_instance
+        +str plan_hash
+        +str action_path
+        +dict data
+    }
+    class Strategy
+    class Action
+    StrategyRunner --> Strategy
+    StrategyRunner o-- Order : reconstructed handles
+    StrategyRunner --> StrategyEvent : append / replay
+    Order <|-- SchwabOrder
+    Order --> Action : source_action
 ```
 
-The marshaller checks that `id`, if supplied, is a genuine integer (not a Boolean or numeric string) and that `name`, if supplied, is a nonempty string. **Rule IDs do not have to exist or be contiguous.** A separate, explicitly callable `strategy.validate_rules()` method performs additional author-facing checks: supplied IDs within a step must be **strictly increasing in declared list order** (ignoring unnumbered rules), and supplied names must be **unique within the step**. Validation reports the step and offending rule. Unlike mandatory semantic/type validation, these ordering and naming conventions can be checked later without affecting evaluation behavior.
+`OrderSnapshot` above means a single immutable result of a broker fetch, **not another durable domain class that we must build**; a structured mapping is sufficient. Schwab's complex orders may contain child orders and per-leg execution activity. The broker adapter translates Schwab's native order tree without requiring one Python class for every nested shape.
 
-For example, IDs `10, 20, 30` pass, while `20, 10` fail the optional ordering check. An unnumbered rule remains valid and retains its position in the stack; its displayed ID defaults to its **zero-based rule-list index**. Repeated rule names within one step fail the optional uniqueness check, but the same rule name in different steps is allowed.
+## 2. Market streams, positions, and instrument identity
 
-**Runtime identity is separate:** optional numeric IDs and human-readable names help locate a rule or action in a plan, but do not independently guarantee stable execution identity across edited versions. For safe migrations, the runner must retain unambiguous identity for executed actions; missing or renumbered IDs require explicit migration handling rather than silently inheriting the wrong state.
+A trading strategy declares a **nonempty `strategy.positions` mapping**. This is the contract for exposure *belonging to this strategy*, not a second source of truth about account holdings. Streams supply market observations. A position declaration supplies instrument membership and a name by which rules and actions can find exposure. Normally one underlying is used, but an options position can have multiple legs.
 
-### Action identifiers and event provenance (target design)
-
-Trading, cancellation, and logging actions may each specify an **optional integer `id`** and an **optional string `name`**, just like rules. The actual action type remains the mandatory `action` key. For example, `name: cover_85` labels the `action: BUY`; it does not change its trading semantics. Numeric IDs are for visually checking the **order of actions within a rule**, while names are intended for readable tracing and need not sort lexically.
-
-```yaml
-- id: 20
-  name: squeeze_market
-  when: {op: ">=", args: [{ref: xyz.ask}, 112]}
-  actions:
-    - {id: 10, name: cancel_emergency, action: CANCEL, target: xyz,
-       scope: PLAN_SYMBOL, repeat: ONCE}
-    - {id: 20, name: market_cover, action: CLOSE, target: xyz,
-       order: {type: MARKET, tif: DAY}, repeat: ONCE}
-```
-
-Marshalling rejects action IDs that are not integers (including Boolean values) and invalid supplied names. An explicitly callable `strategy.validate_rules()` also verifies that **supplied action IDs increase strictly in their declared order** and that **supplied action names are unique within their containing rule**. Missing IDs or names are permitted. The same action name in a different rule is allowed. As with rules, the list order defines actual execution order, never the number. For display, an omitted ID resolves to the item's **zero-based list position**; omitted names produce no suffix.
-
-`StrategyStep` names are already given by YAML step mapping keys (for example, `manage`); a step may also declare an optional integer `id` as human-facing metadata. If absent, its display ID is the **zero-based declaration position** in the `steps` mapping, not an execution sequence. Step ID ordering is **not** checked because steps are a graph, not an ordered execution list. Step names remain unique mapping keys.
-
-**Exception:** `ADVANCE` remains strictly `{action: ADVANCE}`. It has **no** `id`, `name`, `repeat`, or other modifier keys, despite appearing in the same `actions` sequence. The abstract `Action` diagram shows optional metadata for ordinary executable actions; `Advance` deliberately rejects it.
-
-The event journal should emit a human-readable **provenance path** in each event header. Each segment is `id` or `id:name`: **omit absent names entirely**, and derive missing IDs from zero-based declaration/list indices, even for argument-free control actions:
-
-```text
-<strategy id:name>.<strategy step id:name>.<rule id:name>.<action id:name>
-90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.20:squeeze_market.10:cancel_emergency
-90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.20:squeeze_market.20:market_cover
-90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.0.0.0
-```
-
-This is a readable **locator**, not the sole event identity: the journal separately records strategy version/hash, runner instance, event sequence and action invocation/reservation identifier for idempotency and replay. No placeholder such as `-:unnamed`, `10:-`, or `-:ADVANCE` appears: an unnamed `ADVANCE` at action index zero is simply `.0`, just like any unnamed action. The final example above shows a minimal strategy whose step, rule, and action IDs all default to index zero. The event payload still states the action type (`ADVANCE`, `BUY`, and so on). Indices are **locators for the exact plan version**, not guaranteed stable across edits: if items are inserted, reordered, or renamed, the saved definition hash identifies the original source document and version migration must reconcile any changed identities explicitly.
-
-### Declared positions and position references (target design)
-
-A trading strategy must declare a nonempty `positions` mapping under `strategy`. This declares **what the strategy manages**, not what the broker currently holds. The runner determines actual signed quantities, P&L, and flat status from reconciled broker holdings and the strategy's execution history. Streams provide prices; positions provide named exposure, including composite instruments.
-
-An equity example:
+Single equity:
 
 ```yaml
 strategy:
@@ -288,104 +178,127 @@ strategy:
   streams:
     xyz: {source: "SCHWAB:XYZ", timeframe: quote}
   positions:
-    short_xyz:
-      type: EQUITY
-      symbol: XYZ
+    short_xyz: {type: EQUITY, symbol: XYZ}
 ```
 
-An options spread example (contract metadata must be validated by the option resolver):
+Two-leg put-credit spread (illustrative symbols; the contract resolver validates them):
 
 ```yaml
 strategy:
-  name: spx_put_spread
+  name: spx_put_credit
   streams:
     spx: {source: "SCHWAB:$SPX", timeframe: quote}
   positions:
-    put_spread:
+    credit_spread:
       type: OPTIONS
       legs:
         - {side: SELL, symbol: "SPXW  261218P06000000", ratio: 1}
         - {side: BUY, symbol: "SPXW  261218P05950000", ratio: 1}
 ```
 
-Use the **preferred, readable** `positions.<name>.<attribute>` reference path:
+The preferred reference syntax is `{ref: positions.<alias>.<attribute>}`. The backwards-compatible `POSITION.<alias>.<attribute>` normalizes to the same reference. For a declared equity position only, legacy `POSITION.<alias>` means `positions.<alias>.quantity`; the shorthand is **not** supported for a spread.
+
+| Reference | Meaning |
+| --- | --- |
+| `positions.short_xyz.quantity` | Signed equity shares, negative for short |
+| `positions.short_xyz.is_flat` | No shares owned by the strategy |
+| `positions.credit_spread.quantity` | Number of complete spread units |
+| `positions.credit_spread.is_flat` | **Every** managed option leg is flat |
+| `positions.credit_spread.pnl` | Aggregate P&L of the managed legs, once supported |
+
+`quantity == 0` for a spread **does not** prove flatness: one leg could remain. Use `is_flat` as the closing condition. Before acting on any flat condition, the runner must also reconcile outstanding plan-owned orders and ambiguous submissions that could change the exposure.
+
+For consistency, `target` on a managed trading action names a declared **position alias**. `BUY` and `SELL` on an equity position resolve to that equity; `CLOSE` reduces that position up to its reconciled residual, never opens the reverse position. `CLOSE quantity: 25` closes **up to** 25 shares of a short; `CLOSE` without quantity closes its remaining exposure. On an options position, `CLOSE` refers to a broker-supported multileg closing order, with `quantity` counted in **complete spread units**. The runner does not independently leg into or out of a spread unless the strategy explicitly specifies such risk.
+
+Broker account net positions alone cannot always identify ownership if other strategies or manual trades share the exact contracts. The runner therefore reconciles order executions linked to its strategy and account positions. If those sources disagree or allocation is ambiguous, it **suspends** rather than guesses.
+
+## 3. Steps, rules, actions, and progression
+
+The runner evaluates the one active step using a fresh, internally consistent market/account/order snapshot. **Rules are checked in YAML order; the first eligible true rule wins.** A condition that is false simply permits examination of the next rule. A true rule with all of its ordinary actions already disarmed cannot permanently shadow lower rules. A rule with no eligible work is skipped.
+
+An evaluation with **no selected rule** does nothing. The runner remains on the same step and evaluates again at the next tick. A trade firing also does **not** advance the step.
+
+Only `{action: ADVANCE}` changes the active step, to its single declared `destination`. It must be the **last action in its rule** and takes **zero arguments**: no `id`, `name`, `repeat`, `target`, or `message`. All extras fail parsing/validation. To log something first, use a separate `LOG` action. Advancing is blocked while related executions/orders have unresolved outcomes; record `STEP_ADVANCED` durably before switching the active step. Entering a terminal step with no destination ends that strategy instance.
+
+One example of explicit progression:
 
 ```yaml
-- when: {op: "=", args: [{ref: positions.short_xyz.quantity}, -100]}
-  actions: [{action: ADVANCE}]
-
-- when: {ref: positions.put_spread.is_flat}
-  actions: [{action: ADVANCE}]
+manage:
+  destination: done
+  rules:
+    - id: 10
+      name: flat
+      when: {ref: positions.short_xyz.is_flat}
+      actions:
+        - {action: LOG, message: "Position is flat", repeat: ONCE}
+        - {action: ADVANCE}
 ```
 
-Backwards compatibility is preserved by normalizing the legacy uppercase `POSITION` namespace to the same canonical reference:
+`ADVANCE` gets an automatically derived event-path index but is never mutated to hold an `id`. Evaluation checks for false observations across **all rule predicates** where needed for `ON_FALSE` rearming, even if a higher-priority rule wins. Only the first eligible true rule executes actions.
 
-| Preferred | Legacy alias | Meaning |
-| --- | --- | --- |
-| `positions.short_xyz.quantity` | `POSITION.short_xyz.quantity` | Signed shares: negative means short |
-| `positions.put_spread.is_flat` | `POSITION.put_spread.is_flat` | No managed legs remain open |
-| `positions.put_spread.quantity` | `POSITION.put_spread.quantity` | Number of complete spread units |
-| `positions.short_xyz.quantity` | `POSITION.short_xyz` | Legacy equity shorthand, resolved to quantity |
+### Action repeat policies
 
-The legacy shorthand `POSITION.<name>` is accepted only for a declared **equity** position and resolves to `positions.<name>.quantity`. It is **not** inferred for spreads. Unknown names, unsupported attributes, or ambiguous shorthand fail semantic validation. Normalization happens once during marshalling; there are not two separate runtime evaluation engines.
+Every ordinary executable action specifies `repeat` explicitly. This is **invocation policy**, not proof of an order fill.
 
-For a spread, `quantity` counts **complete spread units**, and can be zero even if one unmatched option leg remains. Prefer `positions.put_spread.is_flat` for completion; it requires **every owned leg** to be flat. Even `is_flat: true` cannot permit `ADVANCE` while plan-owned live orders or ambiguous submissions could recreate exposure. Neither `positions` nor its runtime attributes are an alternative broker position ledger.
+| Policy | When it may initiate another invocation |
+| --- | --- |
+| `ONCE` | Only one durable invocation reservation per strategy instance; never automatically retry |
+| `ON_FALSE` | Initially eligible; after invoking, require a **new observed false** evaluation of its containing rule followed by true |
+| `ALWAYS` | Eligible on each true evaluation, after its previous invocation has resolved |
 
-These declarations and expression paths are **proposed syntax**; existing `POSITION.xyz` behavior on `main` remains unchanged until the implementation PR.
+A false observation can rearm `ON_FALSE` while the previous order remains working, but **rearmed is not executable** until its own previous invocation has a resolved outcome. The runner must distinguish "armed" from "broker order has reached terminal status." A working order is not automatically canceled when the price condition turns false.
 
-### Worked target example: managing a short with a priority rule stack
+The runner reserves each action durably **before** any broker call, and records order linkage and terminal outcomes separately. It executes an action list **in order**, allowing each action to resolve before moving to the next; cancellations must be confirmed before replacement orders are submitted. An interrupted rule sequence resumes from its durable action history, never blindly restarts at the first action. A rejected, expired, or canceled order can be terminal without having delivered the intended quantity: do not confuse *invoked*, *accepted*, *filled*, and *completed*.
 
-This is **target-design YAML**, not syntax the current parser or monitor can execute. It follows the attached `testplan.yaml` example: **one `manage` step** governs the entire short position, with priority-ordered squeeze exits and incremental profit-taking. Step declarations need not be in execution order.
+All trading rules affecting the same position are serialized by the runner. A new rule may explicitly cancel a working order from another action, but it must first settle that cancellation and reconcile its fills before submitting overlapping close quantity. There is no automatic cancellation based merely on rule selection.
 
-The example shorts 100 XYZ shares near $100. A squeeze first attempts progressively more aggressive cover orders as the ask rises: a buy-to-cover limit at $102 when ask reaches $106, a limit at $108 when ask reaches $108, and finally a market close if ask reaches $112. If instead the stock declines, it covers 25 shares at $85, another 25 at $80, and closes whatever remains at $75. All quantities and thresholds are illustrative.
+A `LIMIT + DAY + ONCE` trade is a **validation error**, because the limit can expire unfilled while the action stays permanently disarmed. Use `LIMIT + DAY + ON_FALSE` for a price-triggered retry *after* a false-to-true cycle, or `LIMIT + GTC + ONCE` when a persistent working order is wanted. `ON_FALSE` is **not** `ON_EXPIRE`: if the condition stays continuously true across an expiry, the action does not automatically retry. `MARKET + DAY + ONCE` is allowed; an unusual rejection or failure is logged and notified, not silently resubmitted. An ambiguous broker response always suspends the affected execution.
+
+For a `when: ask >= 106` threshold, a new false observation means **ask < 106**, not `<= 106`. The next rise to `>= 106` can execute again if the previous order has reached a safe terminal state.
+
+## 4. Worked example: one equity, competing squeeze and profit exits
+
+This example shorts 100 XYZ shares. Its **single `manage` step** contains competing squeeze escalation and favorable-price exit rules. Price thresholds and share counts are illustrative, not trading advice. The step declaration order is deliberately different from execution order. All explicit metadata is optional except the strategy identity, position definition, rule conditions, actions, and mandatory repetition for ordinary actions.
 
 ```mermaid
 flowchart TD
-    E["short_entry: SELL 100 XYZ"] -->|"confirmed short = -100; ADVANCE"| M["manage: evaluate priority rules each tick"]
-    M -->|"ask >= 112"| X["Cancel / reconcile, then MARKET close"]
-    M -->|"ask >= 108"| L108["Cancel / reconcile, then LIMIT cover 108"]
-    M -->|"ask >= 106"| L102["Cancel / reconcile, then LIMIT cover 102"]
-    M -->|"ask <= 75"| P75["Close remaining short"]
-    M -->|"ask <= 80"| P80["Cover 25 once"]
-    M -->|"ask <= 85"| P85["Cover 25 once"]
-    L102 -->|"order remains working"| M
-    L108 -->|"order remains working"| M
-    P85 -->|"reconciled partial cover"| M
-    P80 -->|"reconciled partial cover"| M
+    E["short_entry: SELL 100"] -->|"filled, ADVANCE"| M["manage: evaluate priority rules"]
+    M -->|"position flat: ADVANCE"| D["done"]
+    M -->|"ask >= 112"| X["CANCEL, reconcile, MARKET CLOSE"]
+    M -->|"ask >= 108"| H["CANCEL, reconcile, LIMIT 108"]
+    M -->|"ask >= 106"| L["CANCEL, reconcile, LIMIT 102"]
+    M -->|"ask <= 75"| P["CLOSE residual"]
+    M -->|"ask <= 80"| P80["CLOSE up to 25"]
+    M -->|"ask <= 85"| P85["CLOSE up to 25"]
     X -->|"reconcile"| M
-    P75 -->|"reconcile"| M
-    M -->|"positions.short_xyz.quantity = 0; ADVANCE"| D["done"]
+    H -->|"order may remain working"| M
+    L -->|"order may remain working"| M
+    P -->|"reconcile"| M
+    P80 -->|"reconcile"| M
+    P85 -->|"reconcile"| M
 ```
 
-Rules are evaluated **top to bottom**. The first true rule with eligible actions wins. Disarmed `ONCE` actions do not keep their rule eligible or shadow the lower-priority thresholds. The `manage` step **does not advance simply because a rule fires**. Its highest-priority rule explicitly checks `positions.short_xyz.quantity = 0` and performs `ADVANCE` to `done`. Otherwise the runner stays in `manage`, including when no rules match. Similarly, `short_entry` advances only when the broker-confirmed plan-owned short reaches the entry quantity. `ADVANCE` is the **only** way to leave a step; `destination` identifies where it goes, not when.
-
 ```yaml
-# PROPOSED TRADEPLAN SYNTAX: not accepted by the current parser.
 strategy:
   id: 90c0b766-3b58-4f84-aa19-0860fc2dfebc
   name: xyz_short_squeeze_with_scale_out
   version: 1
-  parameters:
-    initial_shares: 100
   streams:
     xyz: {source: "SCHWAB:XYZ", timeframe: quote}
   positions:
-    short_xyz:
-      type: EQUITY
-      symbol: XYZ
+    short_xyz: {type: EQUITY, symbol: XYZ}
 
-  # Resolved during marshalling into a StrategyStep reference.
   entry: short_entry
 
   steps:
     manage:
       id: 20
+      name: manage
       destination: done
-      # First eligible true rule wins. Completion precedes exit orders.
       rules:
         - id: 10
           name: position_flat
-          when: {op: "=", args: [{ref: positions.short_xyz.quantity}, 0]}
+          when: {ref: positions.short_xyz.is_flat}
           actions:
             - {action: ADVANCE}
 
@@ -393,58 +306,64 @@ strategy:
           name: squeeze_market
           when: {op: ">=", args: [{ref: xyz.ask}, 112]}
           actions:
-            - {id: 10, name: cancel_emergency, action: CANCEL, target: xyz,
-               scope: PLAN_SYMBOL, repeat: ONCE}
-            - {id: 20, name: market_cover, action: CLOSE, target: xyz,
+            - {id: 10, name: cancel_emergency, action: CANCEL, target: short_xyz,
+               scope: PLAN_POSITION, repeat: ONCE}
+            - {id: 20, name: market_cover, action: CLOSE, target: short_xyz,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
         - id: 30
           name: squeeze_limit_108
           when: {op: ">=", args: [{ref: xyz.ask}, 108]}
           actions:
-            - {id: 10, name: cancel_108, action: CANCEL, target: xyz,
-               scope: PLAN_SYMBOL, repeat: ONCE}
-            - {id: 20, name: limit_cover_108, action: CLOSE, target: xyz,
-               order: {type: LIMIT, tif: DAY, limit_price: 108}, repeat: ONCE}
+            - {id: 10, name: cancel_108, action: CANCEL, target: short_xyz,
+               scope: PLAN_POSITION, repeat: ON_FALSE}
+            - {id: 20, name: limit_cover_108, action: CLOSE, target: short_xyz,
+               order: {type: LIMIT, tif: DAY, limit_price: 108}, repeat: ON_FALSE}
 
         - id: 40
           name: squeeze_limit_102
           when: {op: ">=", args: [{ref: xyz.ask}, 106]}
           actions:
-            - {id: 10, name: cancel_102, action: CANCEL, target: xyz,
-               scope: PLAN_SYMBOL, repeat: ONCE}
-            - {id: 20, name: limit_cover_102, action: CLOSE, target: xyz,
-               order: {type: LIMIT, tif: DAY, limit_price: 102}, repeat: ONCE}
+            - {id: 10, name: cancel_102, action: CANCEL, target: short_xyz,
+               scope: PLAN_POSITION, repeat: ON_FALSE}
+            - {id: 20, name: limit_cover_102, action: CLOSE, target: short_xyz,
+               order: {type: LIMIT, tif: DAY, limit_price: 102}, repeat: ON_FALSE}
 
-        # Most favorable price first: <=75 also satisfies <=80 and <=85.
+        # Deepest profit threshold goes first: <=75 also meets <=80 and <=85.
         - id: 50
           name: take_profit_75
           when: {op: "<=", args: [{ref: xyz.ask}, 75]}
           actions:
-            - {id: 10, name: final_cover, action: CLOSE, target: xyz,
+            - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
+               scope: PLAN_POSITION, repeat: ONCE}
+            - {id: 20, name: final_cover, action: CLOSE, target: short_xyz,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
         - id: 60
           name: take_profit_80
           when: {op: "<=", args: [{ref: xyz.ask}, 80]}
           actions:
-            - {id: 10, name: cover_80, action: BUY, target: xyz, sizing: 25,
+            - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
+               scope: PLAN_POSITION, repeat: ONCE}
+            - {id: 20, name: cover_80, action: CLOSE, target: short_xyz, quantity: 25,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
         - id: 70
           name: take_profit_85
           when: {op: "<=", args: [{ref: xyz.ask}, 85]}
           actions:
-            - {id: 10, name: cover_85, action: BUY, target: xyz, sizing: 25,
+            - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
+               scope: PLAN_POSITION, repeat: ONCE}
+            - {id: 20, name: cover_85, action: CLOSE, target: short_xyz, quantity: 25,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
 
-    # The declaration order is irrelevant to topology.
+    # The steps form a graph; declaration order is irrelevant.
     done:
-      id: 30
-      rules: []   # Terminal when the short is fully closed.
+      rules: []
 
     short_entry:
       id: 10
+      name: short_entry
       destination: manage
       rules:
         - id: 10
@@ -452,66 +371,128 @@ strategy:
           when: {op: "=", args: [{ref: positions.short_xyz.quantity}, -100]}
           actions:
             - {action: ADVANCE}
-
         - id: 20
-          name: short_at_100
+          name: open_short
           when: {op: "<=", args: [{ref: xyz.bid}, 100]}
           actions:
-            - {id: 10, name: initial_short, action: SELL, target: xyz, sizing: 100,
+            - {id: 10, name: initial_short, action: SELL, target: short_xyz,
+               sizing: 100, order: {type: MARKET, tif: DAY}, repeat: ONCE}
+```
+
+The runner stays in `manage` even if XYZ sits at $100 and no rule fires. If ask falls to $84 it covers up to 25 shares **once**, leaving 75; a later $79 observation covers another 25; at $74 the more urgent `<=75` rule covers **the reconciled remainder**. A gap directly to $74 skips the intermediate covers. The next confirmed flat observation selects `position_flat` and performs `ADVANCE`. No step change happens merely because an order was submitted or filled.
+
+The working squeeze limit order **stays open** until filled, explicitly canceled, or expired according to its TIF. Higher squeeze thresholds replace it through ordered `CANCEL → reconcile → CLOSE`. Profit-taking rules explicitly cancel any still-working conflicting cover first, so their market closes cannot stack with prior limit covers. A `DAY` squeeze order that expires unfilled may fire on a later false-to-true price cycle because it uses `ON_FALSE`; it does **not** auto-retry solely because it expired.
+
+If any entry, cover, or cancellation is only partially filled or is ambiguous, the runner reconciles broker order and position state before permitting subsequent quantity-dependent actions. It must never overcover an equity short or turn it long. More than one active rule or independent timer cannot trade this strategy simultaneously.
+
+## 5. Multileg strategy pattern
+
+A multileg position is **one named position with multiple contracts**. Entry and exit actions refer to that position alias. The broker adapter creates one supported complex order tree (including OCO/trigger child instructions where requested); **independent leg submissions are not an acceptable silent fallback**. The position resolver uses authoritative option contract metadata rather than guessing from strings.
+
+```yaml
+strategy:
+  id: 90c0b766-3b58-4f84-aa19-0860fc2dfebd
+  name: spx_put_credit_example
+  streams:
+    spx: {source: "SCHWAB:$SPX", timeframe: quote}
+  positions:
+    credit_spread:
+      type: OPTIONS
+      legs:
+        - {side: SELL, symbol: "SPXW  261218P06000000", ratio: 1}
+        - {side: BUY, symbol: "SPXW  261218P05950000", ratio: 1}
+  entry: enter
+  steps:
+    enter:
+      destination: manage
+      rules:
+        - when: {ref: positions.credit_spread.is_flat}
+          actions:
+            - {action: BUY, target: credit_spread, sizing: 1,
+               order: {type: LIMIT, tif: GTC, limit_price: 5.00}, repeat: ONCE}
+        - when: {op: ">", args: [{ref: positions.credit_spread.quantity}, 0]}
+          actions: [{action: ADVANCE}]
+    manage:
+      destination: done
+      rules:
+        - name: flat
+          when: {ref: positions.credit_spread.is_flat}
+          actions: [{action: ADVANCE}]
+        - name: risk_exit
+          when: {op: ">=", args: [{ref: spx.close}, 6100]}
+          actions:
+            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, repeat: ONCE}
+            - {action: CLOSE, target: credit_spread,
                order: {type: MARKET, tif: DAY}, repeat: ONCE}
+        - name: profit_exit
+          when: {op: "<=", args: [{ref: spx.close}, 5950]}
+          actions:
+            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, repeat: ONCE}
+            - {action: CLOSE, target: credit_spread,
+               order: {type: LIMIT, tif: GTC, limit_price: 1.00}, repeat: ONCE}
+    done:
+      rules: []
 ```
 
-#### How gradual profit-taking survives repeated evaluations
+The example is a **shape of a strategy**, not a promise that every broker accepts every order combination. `BUY` of an options position is interpreted as opening the declared structure, and the concrete broker adapter determines buy/sell-to-open instructions for each leg. A realistic entry expression must prevent repeating it after it fills and must handle the opening order still working; the action reservation supplies the former and the runner supplies the latter. Different exit rules can close the same position, but an unresolved exit blocks another close until a higher-priority rule explicitly cancels and reconciles the earlier order. A flat completion rule must check **all legs** and all outstanding related orders before advancing.
 
-The `repeat` attribute belongs to **each action**. `ONCE` means that a durable reservation disarms the action for this plan instance, even if its Boolean condition stays true. The runner must persist the disarming and reservation events **before** submitting any broker order and must reconcile each order before allowing the next decision. Neither an order acknowledgement nor a rejected remainder establishes how many shares filled.
+## 6. Order lifetime, broker authority, and reconciliation
 
-| Observation | Selected eligible profit action | Expected short after confirmed fills |
-| --- | --- | --- |
-| Ask $100 | None | 100 |
-| Ask $84 | `cover_85`, buy 25 | 75 |
-| Ask $83 (next poll) | None; `cover_85` is disarmed | 75 |
-| Ask $79 | `cover_80`, buy 25 | 50 |
-| Ask $78 (next poll) | None; both reductions are disarmed | 50 |
-| Ask $74 | `final_cover`, cover remaining short | 0; remain in `manage` until next confirmed state check |
-| Subsequent poll: positions.short_xyz.quantity = 0 | `position_flat` → `ADVANCE` | 0; enter `done` |
+`SchwabOrder.get_state()` retrieves current broker state for one account/order ID, including fill quantities, execution history, and child-order information when applicable. The runner can also fetch account orders and positions to reconcile orders without an ID. Native broker status (working, filled, canceled, expired, rejected, pending cancel, partial, etc.) is authoritative; a submitted cancellation is **not** a completed cancellation.
 
-If ask gaps straight to $74, `take_profit_75` wins and the runner closes the whole residual short instead of mechanically executing the $85 and $80 reductions. If a limit cover already filled during a squeeze, the runner must reconcile that fill before any later action sizes a cover.
+Orders should remain working after the triggering condition becomes false. **No cancellation without an explicit `CANCEL` action** or the order's own broker lifetime. Higher priority rules can execute a cancel/replace sequence, but it must wait for confirmed terminal status and refreshed fills before calculating the replacement size. An expired `DAY` order counts as terminal, not filled.
 
-#### ADVANCE: argument-free explicit progression
+The runner does not place independent overlapping closing orders that could exceed remaining exposure. With partial fills it calculates residual against current strategy-owned fills and any still-working close reservations. Before `CLOSE` or `ADVANCE` it confirms position ownership and pending-order effects are unambiguous. A broker-side protective OCO/bracket may stay managed by Schwab, but its child-order state must also be reconciled.
 
-`ADVANCE` is a structural control-flow action, not a broker order, repeatable trade, or implicit consequence of a true condition. It has **no arguments whatsoever**, including `id`, `repeat`, `target`, or `message`. The parser must reject any extra keys, and the action must be the **last** action in its rule. Logging requires a separate `LOG` action placed before it:
+## 7. Durable history and restart (minimal contract)
 
-```yaml
-- id: 10
-  name: position_flat
-  when: {op: "=", args: [{ref: positions.short_xyz.quantity}, 0]}
-  actions:
-    - {action: LOG, message: "Managed short is flat", repeat: ONCE}
-    - {action: ADVANCE}
+The journal's job is to preserve **decisions and correlation**, not to compete with Schwab as the order-status authority. A single append-only `StrategyEvent` record can hold sequence number, event kind, strategy instance, definition version/hash, path to the action, timestamp, and structured data. The minimum events to support safe recovery are:
+
+| Event | Why it is durable |
+| --- | --- |
+| `ACTION_RESERVED` | Establishes that an external instruction **might** have been issued |
+| `ORDER_LINKED` | Maps our invocation to broker, account, and order ID |
+| `ORDER_OBSERVED` | Optional audit snapshot of broker outcomes/fills |
+| `CONDITION_FALSE_OBSERVED` / `ACTION_REARMED` | Restores `ON_FALSE` eligibility across restarts |
+| `STEP_ADVANCED` | Restores the active step unambiguously |
+| `RUN_SUSPENDED` / `PLAN_VERSION_ACTIVATED` | Documents a safety stop or explicit version migration |
+
+The critical ordering is **durably commit `ACTION_RESERVED` before sending a broker request** (for example, a committed append in SQLite or a file append with appropriate durability guarantees), then link the broker order ID as soon as known. A crash after reservation but before receiving the ID leaves an **ambiguous submission**, not permission to retry. Reconciliation searches account orders/executions with instrument, parameters, account, and submission time, but an ambiguous match leads to suspension and notification.
+
+On restart, the runner loads the **exact saved strategy version**, replays its events to find the active step, reservations, and last false observations, reconstructs each known `SchwabOrder` from the recorded broker identifiers and its immutable source `Action`, and fetches fresh Schwab order and position state. It also investigates reservations without a linked broker ID. **Only after reconciliation succeeds** does rule evaluation resume. Nothing automatically reruns simply because an in-memory object was lost.
+
+This avoids relying on a broker-provided *idempotency key* or an elaborate transactional order database. It **does not** magically guarantee exactly-once external side effects across an unknowable network failure: when the result cannot be proven, the runner fails closed instead of resubmitting. Journal writes, broker HTTP posts, and Git synchronization are not one atomic transaction. Git can receive asynchronous backups, but the primary reservation journal must be durably available **locally before submission**.
+
+### Readable event locators
+
+Event headers use `<strategy id:name>.<step id:name>.<rule id:name>.<action id:name>`. Each optional name is omitted if absent. Rule/action IDs are optional integers; if omitted, the journal derives the **zero-based list index**. A step ID defaults to its zero-based declaration index in the `steps` mapping. Step mapping keys resolve topology; an optional step `name` is for display.
+
+```text
+90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.20:manage.30:squeeze_limit_108.20:limit_cover_108
+90c0b766-3b58-4f84-aa19-0860fc2dfebc:xyz_short_squeeze_with_scale_out.0.0.0
 ```
 
-These are invalid and must fail parsing/validation:
+Even `{action: ADVANCE}` receives a *derived* action-index locator, without gaining any metadata fields. These are human navigation aids, **not stable identities across modified plan versions**. The journal additionally retains the plan hash, instance identity, invocation/reservation key, broker IDs, and event sequence; unnumbered items that move in YAML cannot silently inherit an older action's one-shot state.
 
-```yaml
-- {action: ADVANCE, repeat: ONCE}
-- {action: ADVANCE, target: xyz}
-- {action: ADVANCE, message: "done"}
-- {action: ADVANCE, id: next_step}
-```
+When a strategy that has already executed is edited, its new definition hash **requires an explicit operator-approved migration**: compare the definitions and broker state, review current step and action eligibility, preserve or intentionally rearm prior actions, and record `PLAN_VERSION_ACTIVATED`. Reordering or renumbering is not silently interpreted as new opportunities to trade.
 
-Executing `ADVANCE` requires a declared destination and a reconciled, nonambiguous broker/action state. The runner durably records a `STEP_ADVANCED` event before activating the destination. The rule stack itself is re-evaluated on future ticks if no `ADVANCE` occurs. For the `done` terminal step, there is no destination and no `ADVANCE` rule.
+## 8. Validation and implementation boundaries
 
-#### Order-state and repeat-policy requirements
+Mandatory load-time validation covers parse/semantic types, declared references, destination and entry resolution, leg ratios and contract metadata, supported action/order fields, one terminal destination policy, and an acyclic initial step topology. Terminal steps have no destination. The loader should not pretend the broker supports an order type without broker-capability validation at activation.
 
-The example deliberately uses action-level `repeat: ONCE` for trade and cancellation actions; `ADVANCE` is expressly exempt and rejects all metadata including `id`, `name`, and `repeat`. The target architecture also contemplates `ON_FALSE` (rearm only after observing a **fresh false evaluation** followed by true) and `ALWAYS` (allow another distinct invocation once the previous one is resolved). These policies are **not implemented**. Optional integer rule/action IDs and readable names support diagnostics and event provenance. Durable execution identity also depends on the immutable definition hash, rule/action locator and invocation ledger; a future version migration must explicitly reconcile identity when IDs or names change.
+`Rule.id`, `Rule.name`, `Action.id`, and `Action.name` are optional. An explicit `id` must be an integer (not `bool` or numeric string); a `name` must be a nonempty string. `StrategyStep.id` and `StrategyStep.name` are likewise optional; its mapping key is the mandatory structural identifier.
 
-A cancel request does not imply successful cancellation. The runner must confirm terminal states of matching orders, refresh the broker position, then submit a cover only for the reconciled remaining short. Pending or ambiguous submissions suspend trading; there is no automatic retry of a reserved instruction. `PLAN_SYMBOL` is a proposed order ownership scope, not an account-wide `CANCEL_ALL`.
+An explicit, later `strategy.validate_rules()` method checks author-facing correctness: provided **rule IDs** strictly increase in rule-list order, supplied **action IDs** strictly increase within each rule's action list, and supplied names are unique **within their respective step or rule**. IDs can have gaps or be omitted. These checks do **not** reorder execution. `ADVANCE` accepts no metadata and cannot be followed by another action.
 
-There is a deliberate tension in this example: a `CLOSE` **limit** order can remain working after its one-shot action is disarmed. A higher-priority emergency rule must still be able to cancel that working order, reconcile any partial fills, and replace the residual with a more aggressive order. This is why order/position observation is part of the runner's state, rather than an assumption baked into rule evaluation.
+The strategy validator also flags unsafe repeat/TIF combinations such as `LIMIT + DAY + ONCE`, unknown position fields, contradictory/overlapping order definitions, and unresolved symbols. Runtime activation additionally verifies broker-supported complex order shapes, current orders/positions, quote freshness, and ownership. Unknown or stale price data is an **error**, never a false condition used to rearm `ON_FALSE`.
 
-The example does **not** specify when or how an unfilled lower-priority limit cover should be canceled absent a higher-priority trigger, nor does it guarantee a fill at the limit price. Those behaviors must be designed before live trading.
+For a modest strategy, the delivery boundary is deliberately narrow: one underlying, one active step, serial action execution, one runner, broker-authoritative order snapshots, and a durable event stream. Do not add concurrent state machines, a mutable state subclass per action, hidden transitions, automatic repricing, or silent duplicate submissions.
 
 ---
+
+## Current implementation and usage
+
+The commands and API examples below describe what is implemented today. They are retained here as migration guidance; the strategy schema above is the architectural design and is not yet accepted by the current parser.
 
 ## Example `myplan.yaml`
 
@@ -698,3 +679,48 @@ The monitor merged in #50 remains read-only. This PR **does not enable
 `positions add --plan --submit`**; PR #51 is superseded. Runtime capabilities,
 fill progression and order risk checks require
 separate implementation.
+
+### Loading a TradePlan from a notebook
+
+The public entry point is `get_loader(path).load()`. It returns a validated
+`TradePlan` object, **not** a YAML mapping, and it never submits orders.
+
+```python
+from pathlib import Path
+from schwab_cli.tradeplans import get_loader, TradePlan
+
+plan: TradePlan = get_loader("myplan.yaml").load()
+# or
+plan = get_loader(Path("myplan.yml")).load()
+
+print(plan.identifier)
+print(plan.strategy.name)
+print([step.identifier for step in plan.steps])
+```
+
+`get_loader()` selects `YamlDocumentLoader` for `.yaml` and `.yml`
+case-insensitively. Override automatic selection when the extension is unusual:
+
+```python
+from schwab_cli.tradeplans import YamlDocumentLoader, get_loader
+
+plan = get_loader("myplan.plan", loader="yaml").load()
+plan = get_loader("myplan.plan", loader=YamlDocumentLoader).load()
+plan = get_loader(
+    "myplan.plan",
+    loader=YamlDocumentLoader(max_bytes=256_000),
+).load()
+```
+
+A `DocumentLoader` subclass can also be supplied as an explicit override.
+The factory binds a filesystem path to that loader without opening the file.
+Calling `.load()` opens and reads the file as bounded UTF-8 text and delegates
+to the supplied `DocumentLoader`.
+
+For cases involving YAML **source text** already in memory, retain the
+lower-level interface:
+
+```python
+plan = YamlDocumentLoader().load(yaml_text)
+```
+
