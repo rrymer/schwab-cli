@@ -1,0 +1,124 @@
+"""End-to-end loading, observation, and formatting for the nested hierarchy."""
+import pytest
+
+from schwab_cli.tradeplans import Strategy, YamlDocumentLoader
+from schwab_cli.tradeplans.core import Advance, Close, Repeat
+from schwab_cli.tradeplans.monitor import observe_step
+from schwab_cli.tradeplans.semantics import TradePlanSemanticError
+
+
+SHORT = """
+strategy:
+  id: demo
+  name: short_xyz
+  version: 1
+  streams:
+    xyz: {source: 'SCHWAB:XYZ', timeframe: quote}
+  positions:
+    short_xyz: {type: EQUITY, symbol: XYZ}
+  entry: entry
+  steps:
+    manage:
+      destination: done
+      rules:
+        - id: 10
+          name: flat
+          when: {ref: positions.short_xyz.is_flat}
+          actions: [{action: ADVANCE}]
+        - id: 20
+          name: take_profit
+          when: {op: '<=', args: [{ref: xyz.ask}, 80]}
+          actions:
+            - {action: CLOSE, target: short_xyz, quantity: 25, repeat: ONCE,
+               order: {type: MARKET, tif: DAY}}
+    done:
+      rules: []
+    entry:
+      destination: manage
+      rules:
+        - when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
+          actions: [{action: ADVANCE}]
+        - when: {op: '<=', args: [{ref: xyz.bid}, 100]}
+          actions:
+            - {action: SELL, target: short_xyz, sizing: 100, repeat: ONCE,
+               order: {type: MARKET, tif: DAY}}
+"""
+
+
+def test_loader_returns_nested_strategy_and_resolved_entry():
+    result = YamlDocumentLoader().load(SHORT)
+    assert isinstance(result, Strategy)
+    assert result.entry is result.steps["entry"]
+    assert list(result.steps) == ["manage", "done", "entry"]
+    assert len(result.steps["manage"].rules) == 2
+    assert isinstance(result.steps["manage"].rules[0].actions[0], Advance)
+    assert isinstance(result.steps["manage"].rules[1].actions[0], Close)
+    assert result.steps["manage"].rules[1].actions[0].repeat is Repeat.ONCE
+    assert "take_profit" in str(result)
+
+
+def test_read_only_monitor_uses_priority_stack_without_advancing():
+    plan = YamlDocumentLoader().load(SHORT)
+    value = observe_step(plan, {
+        "positions.short_xyz.is_flat": False, "xyz.ask": 75,
+        "positions.short_xyz.quantity": -100, "xyz.bid": 99,
+    }, step_name="manage")
+    assert value.triggered and value.action == "CLOSE"
+    assert value.next_step is None
+
+    flat = observe_step(plan, {
+        "positions.short_xyz.is_flat": True, "xyz.ask": 75,
+    }, step_name="manage")
+    assert flat.action == "ADVANCE" and flat.next_step == "done"
+
+    quiet = observe_step(plan, {
+        "positions.short_xyz.is_flat": False, "xyz.ask": 100,
+    }, step_name="manage")
+    assert quiet.triggered is False and quiet.next_step is None
+
+
+def test_loader_rejects_old_graph_explicitly():
+    with pytest.raises(TradePlanSemanticError, match="Legacy plan.blocks"):
+        YamlDocumentLoader().load("""
+strategy: {name: legacy, version: 1}
+plan: {id: legacy, entry: enter, blocks: {}}
+""")
+
+
+def test_loader_rejects_missing_destination_and_cycle():
+    with pytest.raises(TradePlanSemanticError, match="unknown destination"):
+        YamlDocumentLoader().load(SHORT.replace("destination: done", "destination: gone"))
+    with pytest.raises(TradePlanSemanticError, match="cycle"):
+        YamlDocumentLoader().load(SHORT.replace("    done:\n      rules: []",
+                                                   "    done:\n      destination: manage\n      rules: []"))
+
+
+def test_loader_rejects_repeating_day_limit_once():
+    source = SHORT.replace(
+        "order: {type: MARKET, tif: DAY}}",
+        "order: {type: LIMIT, tif: DAY, limit_price: 95}}",
+    )
+    with pytest.raises(TradePlanSemanticError, match="LIMIT \\+ DAY \\+ ONCE"):
+        YamlDocumentLoader().load(source)
+
+
+def test_loader_rejects_advance_metadata():
+    with pytest.raises(TradePlanSemanticError, match="unsupported fields"):
+        YamlDocumentLoader().load(
+            SHORT.replace("{action: ADVANCE}", "{action: ADVANCE, repeat: ONCE}")
+        )
+
+
+def test_loader_canonicalizes_legacy_position_refs():
+    plan = YamlDocumentLoader().load(
+        SHORT.replace("positions.short_xyz.quantity", "POSITION.short_xyz")
+    )
+    rule = plan.steps["entry"].rules[0]
+    assert rule.condition.references() == frozenset({"positions.short_xyz.quantity"})
+
+
+def test_loader_rejects_undeclared_position_reference():
+    with pytest.raises(TradePlanSemanticError, match="unknown position reference"):
+        YamlDocumentLoader().load(SHORT.replace(
+            "positions.short_xyz.is_flat", "positions.ghost.is_flat"
+        ))
