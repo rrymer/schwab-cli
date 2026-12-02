@@ -139,7 +139,7 @@ class JournalTests(unittest.TestCase):
 
     def test_emit_requires_journal(self):
         runner = StrategyRunner(self.strategy)
-        with self.assertRaisesRegex(RuntimeError, "No durable execution journal"):
+        with self.assertRaisesRegex(RuntimeError, "No execution journal"):
             runner.emit_event(event())
 
     def test_emit_calls_journal_exactly_once(self):
