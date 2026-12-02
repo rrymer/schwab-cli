@@ -2,7 +2,7 @@
 import json
 import os
 from pathlib import Path
-from .contracts import DocumentLoader
+from .core import DocumentLoader
 from .loader import YamlDocumentLoader, FileDocumentLoader
 
 
@@ -12,18 +12,18 @@ def preview_trade_plan(path: str | os.PathLike[str], *, submit: bool = False,
     if submit:
         raise ValueError(
             "--submit with --plan is disabled: TradePlans execution, "
-            "safeguards and idempotency are not implemented"
+            "safeguards and recovery are not implemented"
         )
     if gmail_notify:
         raise ValueError("--gmail-notify requires a submitted order; plans are preview-only")
     plan = get_loader(path).load()
     print(json.dumps({
         "source": str(Path(path).expanduser()),
-        "plan_id": plan.identifier,
-        "strategy": plan.strategy.name,
-        "entry": plan.entry,
-        "steps": [step.identifier for step in plan.steps],
-        "status": "compiled and graph-validated; not executable",
+        "plan_id": plan.id,
+        "strategy": plan.name,
+        "entry": plan.entry.key,
+        "steps": list(plan.steps),
+        "status": "validated strategy hierarchy; not executable",
     }, indent=2))
     print("DRY RUN: no order submitted. TradePlan execution is not implemented.")
 
