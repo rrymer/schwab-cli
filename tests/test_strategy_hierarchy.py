@@ -142,12 +142,7 @@ def test_parser_reports_nested_location_for_malformed_action():
 
 
 def test_action_order_is_not_derived_from_numeric_ids():
-    source = SHORT.replace(
-        "    done:\n      rules: []",
-        """    done:
-      rules: []""",
-    )
-    plan = YamlDocumentLoader().load(source)
+    plan = YamlDocumentLoader().load(SHORT)
     actions = plan.steps["manage"].rules[1].actions
     assert [action.verb for action in actions] == ["CLOSE"]
     assert plan.steps["manage"].destination == "done"
