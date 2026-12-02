@@ -47,11 +47,6 @@ class StrategyRunner:
         """Return the active step, restored by startup or explicitly selected."""
         return self.strategy.steps[self.active_step_key]
 
-    @property
-    def step(self) -> StrategyStep:
-        """Current step, including its terminal status."""
-        return self.get_step()
-
     def evaluate_rules(self, step: StrategyStep) -> Rule | None:
         """Find first true rule, but evaluate all predicates for ON_FALSE later.
 
@@ -104,9 +99,6 @@ class StrategyRunner:
 
     def update(self, context: Mapping[str, Any] | None = None) -> bool:
         """Perform one linear pass; True means the strategy has completed."""
-        if self.step.is_terminal:
-            return True
-
         if context is None:
             if self.observations is None:
                 raise ValueError("update requires context or an observation provider")
@@ -116,6 +108,8 @@ class StrategyRunner:
         self._context = context
         try:
             step = self.get_step()
+            if step.is_terminal:
+                return True
             rule = self.evaluate_rules(step)
             if rule is not None:
                 actions = self.get_actions(rule)
@@ -124,6 +118,6 @@ class StrategyRunner:
                         self.advance_step()
                     else:
                         self.act(action)
-            return self.step.is_terminal
         finally:
             self._context = None
+        return False
