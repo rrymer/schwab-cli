@@ -11,20 +11,24 @@ from schwab_cli.tradeplans.monitor import (
 
 PLAN = """
 strategy:
+  id: demo_plan
   name: demo
   version: 1
-  symbols:
-    spy: {source: "SCHWAB:SPY", timeframe: "quote"}
-plan:
-  id: demo_plan
+  streams:
+    spy: {source: "SCHWAB:SPY", timeframe: quote}
+  positions:
+    shares: {type: EQUITY, symbol: SPY}
   entry: enter
-  blocks:
+  steps:
     enter:
-      when: {op: ">", args: [{ref: spy.close}, 500]}
-      then: {action: BUY, target: spy, sizing: 1, next: stop}
+      destination: stop
+      rules:
+        - when: {op: ">", args: [{ref: spy.close}, 500]}
+          actions:
+            - {action: BUY, target: shares, sizing: 1, repeat: ONCE,
+               order: {type: MARKET, tif: DAY}}
     stop:
-      when: {op: "*"}
-      then: {action: STOP}
+      rules: []
 """
 
 
@@ -37,12 +41,12 @@ class ConditionTests(unittest.TestCase):
         self.assertFalse(observe_step(self.plan, {"spy.close": 499}).triggered)
         decision = observe_step(self.plan, {"spy.close": 501})
         self.assertTrue(decision.triggered)
-        self.assertEqual((decision.action, decision.next_step), ("BUY", "stop"))
+        self.assertEqual((decision.action, decision.next_step), ("BUY", None))
 
-    def test_terminal_wildcard_is_true(self):
+    def test_terminal_step_has_no_implicit_event(self):
         result = observe_step(self.plan, {}, step_name="stop")
-        self.assertTrue(result.triggered)
-        self.assertEqual((result.action, result.next_step), ("STOP", None))
+        self.assertFalse(result.triggered)
+        self.assertIsNone(result.next_step)
 
     def test_operators(self):
         self.assertEqual(self.evaluate(Operation("+", (Literal(2), Literal(3))), {}), 5)
@@ -80,8 +84,8 @@ class ConditionTests(unittest.TestCase):
         positions.return_value = [{"securitiesAccount": {"positions": [
             {"instrument": {"symbol": "SPY"}, "longQuantity": 7, "shortQuantity": 2}
         ]}}]
-        plan = YamlDocumentLoader().load(PLAN.replace("{ref: spy.close}", "{ref: POSITION.spy}"))
-        self.assertEqual(schwab_snapshot(plan), {"POSITION.spy": 5})
+        plan = YamlDocumentLoader().load(PLAN.replace("{ref: spy.close}", "{ref: positions.shares.quantity}"))
+        self.assertEqual(schwab_snapshot(plan), {"positions.shares.quantity": 5})
 
     def test_candle_timeframe_is_not_silently_treated_as_quote(self):
         plan = YamlDocumentLoader().load(PLAN.replace('timeframe: "quote"',
