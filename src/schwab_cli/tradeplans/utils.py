@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 from .core import DocumentLoader
 from .loader import YamlDocumentLoader, FileDocumentLoader
+from .resolver import ContractResolver
 
 
 def preview_trade_plan(path: str | os.PathLike[str], *, submit: bool = False,
@@ -31,6 +32,8 @@ def preview_trade_plan(path: str | os.PathLike[str], *, submit: bool = False,
 def get_loader(
     path: str | os.PathLike[str],
     loader: DocumentLoader | type[DocumentLoader] | str | None = None,
+    *,
+    resolver: ContractResolver | None = None,
 ) -> FileDocumentLoader:
     """Select and bind a TradePlan loader by file extension or explicit override.
 
@@ -40,6 +43,7 @@ def get_loader(
         plan = get_loader("custom.plan", loader="yaml").load()
         plan = get_loader("custom.plan", loader=YamlDocumentLoader).load()
         plan = get_loader("custom.plan", loader=YamlDocumentLoader()).load()
+        plan = get_loader("spread.yaml", resolver=ContractResolver(metadata.get)).load()
 
     The function never interprets the path string as YAML source text.
     """
@@ -52,19 +56,27 @@ def get_loader(
         raise ValueError("TradePlan path cannot be empty")
     file_path = Path(raw_path)
 
+    if resolver is not None and not isinstance(resolver, ContractResolver):
+        raise TypeError("resolver must be a ContractResolver")
     if loader is None:
         selected = file_path.suffix.lower().removeprefix(".")
     elif isinstance(loader, str):
         selected = loader.lower().removeprefix(".")
     elif isinstance(loader, DocumentLoader):
+        if resolver is not None:
+            raise ValueError("resolver cannot be combined with a loader instance")
         return FileDocumentLoader(file_path, loader)
     elif isinstance(loader, type) and issubclass(loader, DocumentLoader):
+        if resolver is not None:
+            if not issubclass(loader, YamlDocumentLoader):
+                raise ValueError("resolver requires a YAML loader")
+            return FileDocumentLoader(file_path, loader(resolver=resolver))
         return FileDocumentLoader(file_path, loader())
     else:
         raise TypeError("loader must be a format name, DocumentLoader class or instance")
 
     if selected in ("yaml", "yml"):
-        return FileDocumentLoader(file_path, YamlDocumentLoader())
+        return FileDocumentLoader(file_path, YamlDocumentLoader(resolver=resolver))
     raise ValueError(
         f"Unsupported TradePlan format {selected!r}; "
         "specify loader='yaml' or provide a DocumentLoader"
