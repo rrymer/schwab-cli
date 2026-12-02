@@ -16,6 +16,7 @@ from typing import Any
 from ..tradeplans.contracts import ConditionEvaluator
 from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OrderInstruction, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
+from .state import Journal, StrategyEvent
 
 
 class StrategyRunner:
@@ -35,6 +36,7 @@ class StrategyRunner:
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
         order_factory: Callable[[OrderInstruction], Any] | None = None,
+        journal: Journal | None = None,
         poll_seconds: float = 5.0,
     ) -> None:
         if not isinstance(strategy, Strategy):
@@ -48,6 +50,7 @@ class StrategyRunner:
         self._observation_source = observations or (lambda: schwab_snapshot(self.strategy))
         self.evaluator = evaluator or SnapshotConditionEvaluator()
         self.order_factory = order_factory
+        self.journal = journal
         if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
             raise ValueError("poll_seconds must be between 0 and 3600")
         self.poll_seconds = float(poll_seconds)
@@ -58,6 +61,31 @@ class StrategyRunner:
         self._invoked_rules: set[tuple[str, int]] = set()
         self._rearmed_rules: set[tuple[str, int]] = set()
         self._context: Mapping[str, Any] | None = None
+
+    def emit_event(self, event: StrategyEvent) -> StrategyEvent:
+        """Append one event and return the committed, sequenced version.
+
+        The journal is a safety boundary. Without a durable implementation,
+        refuse to acknowledge the event rather than pretending it was logged.
+        """
+        if not isinstance(event, StrategyEvent):
+            raise TypeError("emit_event requires a StrategyEvent")
+        if self.journal is None:
+            raise RuntimeError("No durable execution journal configured")
+        committed = self.journal.append(event)
+        if (
+            not isinstance(committed, StrategyEvent)
+            or committed.sequence is None
+            or committed.instance_id != event.instance_id
+            or committed.definition_hash != event.definition_hash
+            or committed.kind is not event.kind
+            or committed.action_path != event.action_path
+            or committed.invocation_id != event.invocation_id
+            or committed.step_key != event.step_key
+            or dict(committed.data) != dict(event.data)
+        ):
+            raise RuntimeError("Journal did not acknowledge the expected durable event")
+        return committed
 
     def update_stream(self) -> None:
         """Refresh this runner's observation context before rule evaluation.
