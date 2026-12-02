@@ -111,7 +111,7 @@ class StrategyHierarchyTests(unittest.TestCase):
     def test_loader_rejects_advance_metadata(self):
         with self.assertRaisesRegex(TradePlanSemanticError, "unsupported fields"):
             YamlDocumentLoader().load(
-                SHORT.replace("{action: ADVANCE}", "{action: ADVANCE}")
+                SHORT.replace("{action: ADVANCE}", "{action: ADVANCE, repeat: ONCE}")
             )
 
 
@@ -166,12 +166,12 @@ class StrategyHierarchyTests(unittest.TestCase):
 
 
     def test_parser_rejects_missing_repeat_without_inference(self):
-        source = SHORT.replace("          repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
+        source = SHORT.replace("        - repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
         with self.assertRaisesRegex(TradePlanSemanticError, "rule requires explicit repeat"):
             YamlDocumentLoader().load(source)
 
     def test_parse_rejects_explicit_null_repeat_and_bad_order_enum(self):
-        source = SHORT.replace("          repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "          repeat: null\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
+        source = SHORT.replace("        - repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "        - repeat: null\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
         with self.assertRaisesRegex(TradePlanSemanticError, "repeat"):
             YamlDocumentLoader().load(source)
 
