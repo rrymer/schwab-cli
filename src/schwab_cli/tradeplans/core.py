@@ -179,14 +179,18 @@ class Trade(RepeatableAction, ABC):
     target: str
     order: OrderSpec
     quantity: int | None = None
+    sizing: int | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
         _nonempty(self.target, "trade target")
         if not isinstance(self.order, OrderSpec):
             raise TypeError("Trade order must be an OrderSpec")
-        if self.quantity is not None and (type(self.quantity) is not int or self.quantity <= 0):
-            raise ValueError("quantity must be a positive integer")
+        for name, value in (("quantity", self.quantity), ("sizing", self.sizing)):
+            if value is not None and (type(value) is not int or value <= 0):
+                raise ValueError(f"{name} must be a positive integer")
+        if self.quantity is not None and self.sizing is not None:
+            raise ValueError("Specify sizing for entry or quantity for closing, not both")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -368,6 +372,10 @@ class Strategy:
                             errors.append(f"{path}: LIMIT + DAY + ONCE cannot safely rearm")
                     if isinstance(action, Open) and not isinstance(self.positions.get(action.target), OptionsPosition):
                         errors.append(f"{path}: OPEN requires an options position")
+                    if isinstance(action, (Buy, Sell, Open)) and action.sizing is None:
+                        errors.append(f"{path}: entry action requires sizing")
+                    if isinstance(action, Close) and action.sizing is not None:
+                        errors.append(f"{path}: CLOSE uses quantity, not sizing")
         return ValidationReport(tuple(errors))
 
 class DocumentLoader(ABC):
