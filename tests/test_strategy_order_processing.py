@@ -1,8 +1,9 @@
 """Network-free lifecycle tests for the blocking process_order method."""
 
 import unittest
+from unittest.mock import Mock
 
-from schwab_cli.execution import StrategyRunner
+from schwab_cli.execution import Journal, StrategyRunner
 from schwab_cli.tradeplans.core import Cancel, Order, OrderStatus
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 
@@ -30,6 +31,9 @@ strategy:
 
 class FakeOrder(Order):
     def __init__(self, statuses, *, fail_reserve=False, fail_submit=False):
+        journal = Mock(spec=Journal)
+        journal.durable = True  # Fake committed journal for isolated offline order tests.
+        super().__init__(journal=journal)
         self.statuses = iter(statuses)
         self.events = []
         self.fail_reserve = fail_reserve
@@ -79,7 +83,8 @@ class OrderProcessingTests(unittest.TestCase):
 
     def runner(self, order):
         order._action = self.action
-        runner = StrategyRunner(self.strategy, order_factory=lambda _: order)
+        runner = StrategyRunner(self.strategy, order_factory=lambda _, journal: order,
+                                journal=order.journal)
         runner.wait = lambda: order.events.append("wait")
         return runner
 
