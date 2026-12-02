@@ -12,6 +12,7 @@ from typing import Any, Protocol
 
 from ..tradeplans.contracts import ConditionEvaluator
 from ..tradeplans.core import Strategy
+from .order_request import OrderRequest
 from .runner import StrategyRunner
 
 
@@ -75,6 +76,7 @@ class StrategyRunnerStartup:
         definition_hash: str,
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
+        order_factory: Callable[[OrderRequest], Any] | None = None,
     ) -> StrategyRunner:
         """Recover an existing instance; never implicitly create one.
 
@@ -113,5 +115,6 @@ class StrategyRunnerStartup:
             strategy,
             observations=observations,
             evaluator=evaluator,
+            order_factory=order_factory,
             active_step_key=recovered.active_step_key,
         )
