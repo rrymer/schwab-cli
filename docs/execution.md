@@ -1,0 +1,446 @@
+# Strategy runner: execution lifecycle and persistence
+
+**Design proposal, not implemented.** This document supplements [the existing TradePlan contract](tradeplan-loading.md). The immutable Strategy / StrategyStep / Rule / Action hierarchy is implemented. The runner, SQLite journal, broker adapter, instance lease and schema below are proposed. **V1 is one long-lived, monolithic, synchronous Python process with a linear event loop**: no asyncio, cron/launchd scheduling, message queue, thread pool, or concurrent rule execution. The initial runner owns one strategy instance, one underlying (possibly several option legs), and one active step. A future event-driven implementation may reuse the same contracts.
+
+An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
+
+## Implementation status: linear StrategyRunner
+
+`src/schwab_cli/execution/runner.py` implements the first synchronous orchestration slice. `StrategyRunner.update(context=None) -> bool` refreshes its own observation stream with `update_stream()` and then follows the strategy's hierarchy, with no `RunnerDecision` wrapper or separately maintained decision object. It returns **True** when the step is already terminal at the beginning of a pass; **False** for an ordinary active pass, including a pass that advances into a terminal step. Completion is reported on the following `update()`:
+
+~~~python
+step = self.get_step()
+if step.is_terminal:
+    return True
+self.update_stream()  # Refreshes self._context using the observation source.
+rule = self.evaluate_rules(step)
+if rule is not None:
+    actions = self.get_actions(rule)
+    for action in actions:
+        if isinstance(action, Advance):
+            self.advance_step()
+        else:
+            self.act(action)
+~~~
+
+`get_step()` returns the restored active `StrategyStep`; `runner.step` exposes that same step and `StrategyStep.is_terminal` identifies a step with no destination. The runner checks terminal status before fetching observations, preserving the current implementation's next-pass completion signal after ADVANCE. A terminal step returns `True` without market or broker calls and does not execute its own rules. A nonterminal step with no matching rule returns `False`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. `update_stream()` owns the observation refresh and writes the in-progress `self._context`, defaulting to Monitor's `schwab_snapshot(strategy)` for the currently supported read-only quote/equity snapshot. A custom observation provider can be injected at construction, and `update(context=...)` remains a test override that skips the fetch. This preview adapter does **not** establish broker/plan ownership and cannot authorize live trading. The context is scoped to one update and cleared after failures; missing/invalid observations fail closed.
+
+**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` to `process_order(action)`, and `Log` to `process_log(action)`. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
+
+**Blocking order lifecycle implemented:** `process_order()` now calls `build_order(action)`, requires `order.reserve()` to succeed before broker submission, calls `order.submit()`, and repeatedly reads and records normalized broker status. `FILLED` returns `True`; `REJECTED`, `CANCELED`, or `EXPIRED` return `False` after recording resolution. Working/partially filled statuses wait and poll. An exception or unknown status suspends the runner and propagates the error; there is no blind retry. The order handle, provided through an injected `order_factory`, is responsible for SQLite event commits, exact Schwab status normalization, order correlation, and cumulative fill accounting. There is **no production factory** yet: absent a factory, `build_order()` raises `NotImplementedError` before broker I/O. The runner's suspension flag is in-memory only until SQLite recovery is implemented, so this is **not live trading ready**.
+
+**Rule-owned repeat:** `Rule.repeat` now defines `ONCE`, `ON_FALSE` or `ALWAYS` for the **whole ordered action list**. Actions have no repeat property. `evaluate_rules()` observes all predicates and selects the first eligible true rule; a consumed true rule does not hide later eligible rules. After invocation, `ONCE` disarms; `ON_FALSE` rearms only after a later observed false; `ALWAYS` can run again once the previous blocking pass is resolved. These eligibility flags currently exist in memory and **must be restored from the durable journal** before live submission. The runner marks a rule consumed before its first action so an exception does not immediately cause an in-process replay.
+
+**Progression still in memory:** `advance_step()` follows `StrategyStep.destination` and changes `active_step_key` without persistence. Before live execution it must reconcile pending broker effects and durably commit `STEP_ADVANCED` before moving the pointer. The existing monitor remains read-only.
+
+Eventually `main` may retain active command objects and invoke each object's `update()` sequentially. The dispatcher and later task-runner conversion remain deferred; the runner itself does not require cron, an event queue or asyncio.
+## Startup and recovery: construct a coherent runner
+
+Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/schwab_cli/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
+
+~~~mermaid
+flowchart TD
+    A["StrategyRunnerStartup.resume(instance_id)"] --> B["RecoveryJournal.recover()"]
+    B --> C{"Exists, exact definition and valid step?"}
+    C -- No --> X["StartupReconciliationError"]
+    C -- Yes --> D{"Any unresolved invocations?"}
+    D -- Yes --> X
+    D -- No --> E["BrokerReconciler.reconcile()"]
+    E --> F{"No discrepancies?"}
+    F -- No --> X
+    F -- Yes --> G["Return StrategyRunner at saved step"]
+~~~
+
+**Current status:** the startup class and dependency protocols are implemented; the concrete SQLite `RecoveryJournal` and Schwab `BrokerReconciler` are **not**. The current factory conservatively refuses any unresolved invocation rather than attempting broker discovery. Later recovery logic must explicitly reconcile such cases and persist its conclusions before constructing a live runner. Even when startup succeeds using injected fakes, the resulting runner remains **read-only**: it cannot submit an order or claim live trading readiness.
+
+Explicit activation of a **new** strategy instance must be a separate API with its own durable creation event. Calling `resume()` against an empty database must raise, never infer a new strategy at its entry step. This prevents journal loss or an incorrect database path from silently restarting trading.
+
+Future startup will hold a single-instance lock/lease throughout replay, broker reconciliation and the transfer to the runner. The returned runner should ultimately retain reconciled action eligibility, working-order references and the journal handle, not just its active step. The current slice restores the active step only; the other projections remain implementation work.
+
+## 1. Idealized event loop
+
+A tick means **one complete, synchronous pass** through reconciliation, fresh observation, rule selection, and (when eligible) a single ordered decision/dispatch sequence. The process remains running and calls `tick()` itself inside a plain `while` loop. It sleeps between passes to limit polling and API requests; it does not depend on an external scheduler, an event queue, callbacks, or background tasks. In v1, a later event-driven source can replace the simple polling/wait policy without changing `tick()`. Startup recovery is a distinct phase and must complete before any active tick.
+
+~~~mermaid
+flowchart TD
+    A["Start / restart"] --> B["Acquire exclusive instance lock"]
+    B --> C["Load pinned definition; replay journal"]
+    C --> D["Reconcile broker orders, fills, positions, unknown submissions"]
+    D --> E{"Reconciliation complete?"}
+    E -- No --> S["Journal RUN_SUSPENDED; notify; block trading"]
+    E -- Yes --> F["Synchronous wait / poll interval"]
+    F --> G["Run next linear tick: fetch market + broker snapshot"]
+    G --> H{"Fresh, complete, consistent?"}
+    H -- No --> X["No decision; do not infer FALSE"]
+    X --> F
+    H -- Yes --> I["Apply fills; calculate owned and reserved exposure"]
+    I --> J{"State safe?"}
+    J -- No --> S
+    J -- Yes --> K["Evaluate all predicates for ON_FALSE rearming"]
+    K --> L["Scan rules of active step in YAML order"]
+    L --> M{"First true rule with eligible actions?"}
+    M -- No --> F
+    M -- Yes --> N["Resume ordered action sequence"]
+    N --> O{"Action is ADVANCE?"}
+    O -- Yes --> P{"Orders settled; transition safe?"}
+    P -- No --> S
+    P -- Yes --> Q["Commit STEP_ADVANCED; switch step"]
+    Q --> F
+    O -- No --> T["Validate action, residual quantity and broker capability"]
+    T --> U["Commit ACTION_RESERVED + recoverable instruction"]
+    U --> V["Send one broker instruction"]
+    V --> W{"Submission result unambiguous?"}
+    W -- No --> Y["Search broker activity; suspend if unresolved"]
+    Y --> D
+    W -- Yes --> Z["Commit ORDER_LINKED / invocation result"]
+    Z --> AA{"Prior action safely resolved?"}
+    AA -- No --> F
+    AA -- Yes --> AB{"More actions in selected rule?"}
+    AB -- Yes --> N
+    AB -- No --> F
+~~~
+
+### V1 application skeleton (illustrative)
+
+The entire program is a normal blocking application. **One function owns control flow.** No worker scheduler, actor system, subscription bus, or task framework is needed.
+
+~~~python
+import time
+
+
+def run_forever(runner, *, poll_seconds: float = 5.0):
+    runner.acquire_lock()
+    try:
+        runner.restore()
+        runner.reconcile()  # May suspend instead of authorizing new orders.
+
+        while not runner.should_stop:
+            runner.tick()    # One finite, synchronous decision pass.
+            time.sleep(poll_seconds)
+    finally:
+        runner.close()
+~~~
+
+The example illustrates **control flow**, not production-ready exception handling. Real code should use an interruptible monotonic-time wait, classify read errors separately from ambiguous submissions, honor Schwab API throttling, and ensure `close()` never substitutes for **durable reservation-before-submit**. Shutdown closes the SQLite connection cleanly, but trading safety depends on completed SQLite commits during the loop, not on shutdown.
+
+**A broker order may live longer than a tick.** `tick()` submits at most an authorized instruction, journals its correlation, and returns. A later tick observes the still-working order. It must not wait inside an action for a fill or resubmit while unresolved.
+
+**Sequential means one decision owner, not one blocking transaction lasting until fill.** Each new decision uses a fresh observation. A failed quote/broker fetch produces no new trading action, and an ambiguous submission is never retried blindly.
+### Loop contract
+
+1. **Lock and restore.** One runner may own an instance's submission path. Load the exact saved strategy definition and version/hash; replay durable events to recover the active step, action eligibility, ongoing selected-rule sequence, outstanding reservations and broker order IDs. Reconstruct handles, not mutable order status.
+2. **Reconcile before trading.** Fetch Schwab orders, fills and account positions. A reservation without a known broker order ID requires careful order discovery. An ambiguous submission cannot be blindly retried. An unmatched option leg is not a flat spread.
+3. **Observe.** Build a coherent snapshot for all required rule references and order/position checks. Invalid/stale/missing observations are **unknown**, never Boolean false and never rearm ON_FALSE.
+4. **Update repeat policy.** Read every relevant rule predicate even if an earlier rule wins, to capture false observations. ONCE may reserve one invocation of a rule per instance/version; ON_FALSE requires a new observed false after invocation and then true; ALWAYS may initiate again only after the previous rule invocation resolves. A rearmed action with a working earlier order is **not executable**.
+5. **Select a rule.** Check the current step's rules in authored order. Choose the first true rule with eligible work. A true rule with all actions consumed cannot shadow later eligible rules. No selected rule means remain on the same step.
+6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. **Do not block the loop until a working order fills.** Record its linkage, then return to another synchronous tick to poll broker state; resume dependent actions only after their prerequisites are reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized.
+7. **Advance explicitly.** Only argument-free ADVANCE, last in its rule, can select the declared destination. Persist STEP_ADVANCED before changing the active pointer. A working order or unknown submission may block progression. Trade actions never auto-advance. A terminal step ends the instance.
+8. **Wait or suspend.** Working orders remain working even if a predicate turns false. No automatic cancel, retry, order splitting, or recovery trade. Suspended instances require reconciliation and potentially an operator decision.
+
+**Invariant:** The journal is authoritative for *our reservations and causal ordering*; Schwab is authoritative for *external side effects*. There is no distributed transaction between the two. Exactly-once broker execution cannot be promised. No-blind-replay is the achievable safety guarantee.
+
+### Decision cases
+
+| Situation | Required behavior |
+| --- | --- |
+| ONCE true on many ticks | One durable reservation and at most one attempted broker submission |
+| ON_FALSE true → false → true | Rearm only on observed false; next invocation waits for prior resolution |
+| ALWAYS continually true | Fresh safety check and prior terminal reconciliation each time |
+| Limit DAY expires | Terminal does not mean filled; does not rearm ON_FALSE on its own |
+| Higher-priority true rule is exhausted | Evaluate lower rules normally |
+| Snapshot missing, invalid or stale | No invocation, no false observation |
+| Predicate becomes false with order working | Leave working until explicit CANCEL or broker expiry |
+| CANCEL followed by CLOSE | Confirm cancellation and reconcile fills before submitting residual close |
+| Still-working close plus proposed new close | Do not overclose owned exposure |
+| Spread left with an unmatched leg | Suspend, never automatically close one leg |
+| Crash after reservation / lost HTTP response | Discover broker order or suspend; never blind retry |
+| Edited or reordered YAML | Explicit migration; no accidental new action identity |
+| Two processes request same instance | Exclusive lease/lock, single dispatcher |
+
+## Monitor compatibility (required for v1)
+
+The existing `schwab_cli.tradeplans.monitor` module is **read-only** and must remain so. Its public interfaces are `SnapshotConditionEvaluator.evaluate(expression, context)`, `observe_step(strategy, context, *, step_name=None, evaluator=None) -> PlanObservation`, and `schwab_snapshot(strategy)`. The runner and monitor must accept the **same immutable `Strategy`, `StrategyStep`, `Rule`, `Action`, and `Expression` contracts**; no conversion to a second runtime AST or divergent interpretation of operators.
+
+**Reuse predicate semantics:** The runner uses the same `ConditionEvaluator` contract and should reuse `SnapshotConditionEvaluator` (or a shared pure evaluator extracted from the monitor) to interpret rule expressions. No separate implementation of `AND`, comparisons, references, or wildcard predicates. Evaluation errors / missing references must fail closed, and a non-Boolean WHEN is invalid. Both paths preserve authored rule ordering and explicit `ADVANCE` destinations.
+
+**Do not confuse preview with execution:** `observe_step()` selects the *first true rule* for a given step and context, without knowing repeat eligibility, journal history, selected-rule continuation or broker state. The live runner selects the first **true and eligible** rule and must additionally enforce reservations, ownership, current exposure, broker capability and active-step identity. Consequently, their *predicates and rule order* must agree, but their chosen action can differ when the previewed action has already been consumed. A monitor preview must never be interpreted as authorization to trade.
+
+**Do not reuse `schwab_snapshot()` as an execution safety check:** It currently fetches supported quote fields and account-level **equity** quantities. Its docstring explicitly says account totals are **not strategy-owned positions**. Production `ObservationSource` may build a richer, freshness-validated snapshot for those same reference names, but must reconcile strategy-owned fills, working orders and option legs before executing. For an identical supplied context, the pure evaluator should produce the same Boolean results in both monitor and runner.
+
+**One application, two modes:** The linear application can present a monitor/preview mode that only reads and reports using the existing API, and a runner mode that also loads SQLite history and may execute authorized actions. Monitor mode must not create action reservations, mutate the journal, or submit/cancel orders. It can optionally display a *read-only* status projection from SQLite if that is added as a separate reporting API; no dependency on SQLite is imposed on the existing `observe_step()`.
+
+**Compatibility tests (stdlib `unittest`):** For the same strategy and deterministic context, assert identical predicate outcomes and authored rule priority; verify the runner skips a consumed first true rule while monitor still previews it; verify malformed/stale input blocks execution; ensure monitor never calls journal writes or broker submit/cancel; ensure monitoring continues to work with no journal configured.
+
+## 2. UML class diagram
+
+**Existing:** Strategy, StrategyStep, Rule, Action, ConditionEvaluator, Order and OrderInstruction (last two currently live in tradeplans.core). **Proposed:** a synchronous StrategyRunner, journal, broker gateway, observation source, instance lock, Schwab concrete types and event record. The Order and OrderInstruction abstract interfaces should **move** to the execution module rather than be duplicated there. OrderSpec remains in declarative strategy definitions.
+
+~~~mermaid
+classDiagram
+    direction LR
+    class Strategy {
+        <<existing immutable>>
+        +str id
+        +int version
+        +StrategyStep entry
+        +Mapping steps
+        +Mapping positions
+    }
+    class StrategyStep {
+        <<existing immutable>>
+        +str key
+        +str destination
+        +Rule[] rules
+    }
+    class Rule {
+        <<existing immutable>>
+        +Expression condition
+        +Action[] actions
+    }
+    class Action {
+        <<existing abstract>>
+        +str verb
+    }
+    class OrderSpec {
+        <<existing immutable>>
+        +OrderKind kind
+        +TimeInForce tif
+    }
+    class StrategyRunner {
+        <<proposed>>
+        +start(instance_id)
+        +restore()
+        +tick()
+        +reconcile()
+        +suspend(reason)
+    }
+    class ConditionEvaluator {
+        <<existing abstract>>
+        +evaluate(expression, snapshot)
+    }
+    class ObservationSource {
+        <<proposed interface>>
+        +snapshot(requirements)
+    }
+    class BrokerGateway {
+        <<proposed interface>>
+        +submit(instruction)
+        +cancel(order_id)
+        +get_orders(account_id)
+        +get_fills(account_id)
+        +get_positions(account_id)
+    }
+    class OrderInstruction {
+        <<existing abstract; relocate>>
+        +to_payload()
+    }
+    class SchwabOrderInstruction {
+        <<proposed>>
+        +validate_capabilities()
+        +to_payload()
+    }
+    class Order {
+        <<existing abstract; relocate>>
+        +source_action
+        +get_state()
+        +cancel()
+    }
+    class SchwabOrder {
+        <<proposed>>
+        +account_id
+        +broker_order_id
+        +get_state()
+        +cancel()
+    }
+    class Journal {
+        <<proposed abstract interface>>
+        +append(event)
+        +reserve(invocation, payload)
+        +load(instance_id)
+    }
+    class SQLiteJournal {
+        <<proposed sole v1 backend>>
+        +transaction()
+    }
+    class InstanceLease {
+        <<proposed interface>>
+        +acquire(instance_id)
+        +renew()
+        +release()
+    }
+    class StrategyEvent {
+        <<proposed immutable>>
+        +int sequence
+        +str kind
+        +datetime occurred_at
+        +str instance_id
+        +str definition_hash
+        +str action_path
+        +dict data
+    }
+    Strategy *-- StrategyStep
+    StrategyStep *-- Rule
+    Rule *-- Action
+    Action ..> OrderSpec : trades use
+    StrategyRunner --> Strategy : pinned definition
+    StrategyRunner --> ConditionEvaluator
+    StrategyRunner --> ObservationSource
+    StrategyRunner --> BrokerGateway
+    StrategyRunner --> Journal
+    StrategyRunner --> InstanceLease
+    StrategyRunner ..> OrderInstruction : constructs
+    StrategyRunner o-- Order : reconstructed handles
+    Journal --> StrategyEvent : persists
+    Journal <|.. SQLiteJournal
+    OrderInstruction <|-- SchwabOrderInstruction
+    Order <|-- SchwabOrder
+    SchwabOrder --> BrokerGateway : broker reads
+    SchwabOrder --> Action : source
+~~~
+
+The runner owns *coordination*, not a second mutable status class for each action or order. Order.get_state() retrieves broker authority; a handle is reconstructible from account, broker ID and source action. The broker adapter validates single, OCO and trigger order trees without silently converting an atomic spread into independent legs. SnapshotConditionEvaluator currently supports read-only preview; production snapshots require an explicit freshness and completeness contract.
+
+### Suggested module layout
+
+~~~text
+src/schwab_cli/
+    tradeplans/      # immutable contracts, semantics, loader and validation
+    execution/
+        runner.py     # one serialized instance event loop
+        journal.py    # journal ABC + SQLite implementation, projection and reservations
+        broker.py     # gateway protocol + Order / OrderInstruction ABCs
+        schwab.py     # Schwab-specific payloads, order handles and gateway
+        observations.py
+        locking.py
+~~~
+
+Module names are proposed, not an indication that these implementations exist.
+
+## 3. Database schema ERD
+
+**Chosen journal backend: SQLite only for v1**, through Python's standard-library `sqlite3`, behind a small `Journal` ABC. No Git-backed journal, no optional production backend, and no extra event-sourcing framework. Use foreign keys, explicit transactions and an appropriately durable journal mode/settings. The database records definition identity, durable decisions and broker correlation; broker order state is **not** a locally writable authority. A materialized projection may be rebuilt from events, but must never discard an unresolved reservation.
+
+~~~mermaid
+erDiagram
+    STRATEGY_DEFINITION ||--o{ STRATEGY_INSTANCE : pinned_by
+    STRATEGY_INSTANCE ||--o{ STRATEGY_EVENT : records
+    STRATEGY_INSTANCE ||--o{ ACTION_INVOCATION : reserves
+    ACTION_INVOCATION ||--o{ BROKER_ORDER_LINK : identifies
+    BROKER_ORDER_LINK ||--o{ BROKER_OBSERVATION : snapshots
+    STRATEGY_EVENT ||--o| ACTION_INVOCATION : reserves
+    STRATEGY_EVENT ||--o| BROKER_ORDER_LINK : links
+    STRATEGY_INSTANCE ||--o| INSTANCE_LEASE : protected_by
+
+    STRATEGY_DEFINITION {
+        string definition_hash PK
+        string strategy_id
+        int version
+        text canonical_source
+        datetime created_at
+    }
+    STRATEGY_INSTANCE {
+        string instance_id PK
+        string definition_hash FK
+        string account_id
+        datetime activated_at
+        datetime ended_at
+    }
+    STRATEGY_EVENT {
+        string instance_id PK,FK
+        int sequence PK
+        string kind
+        datetime occurred_at
+        string definition_hash FK
+        string action_path
+        string invocation_id
+        json event_data
+    }
+    ACTION_INVOCATION {
+        string invocation_id PK
+        string instance_id FK
+        string definition_hash FK
+        string action_path
+        int invocation_number
+        string reservation_key UK
+        int reserved_sequence
+        string broker_account_id
+        string instruction_hash
+        json instruction_payload
+    }
+    BROKER_ORDER_LINK {
+        string link_id PK
+        string invocation_id FK
+        string broker_name
+        string broker_account_id
+        string broker_order_id
+        string parent_link_id FK
+        int linked_sequence
+    }
+    BROKER_OBSERVATION {
+        string observation_id PK
+        string link_id FK
+        datetime observed_at
+        string broker_status
+        json broker_snapshot
+        string snapshot_hash
+    }
+    INSTANCE_LEASE {
+        string instance_id PK,FK
+        string owner_token
+        datetime lease_expires_at
+        int generation
+    }
+~~~
+
+The STRATEGY_EVENT key is composite (instance_id, sequence). Mermaid PK,FK labels are diagram annotations; the implementation must express composite primary and foreign keys explicitly. JSON means validated TEXT in SQLite; timestamps are stored in a documented UTC format.
+
+### Table responsibilities
+
+| Table | Invariants / constraints |
+| --- | --- |
+| STRATEGY_DEFINITION | Canonical immutable serialized strategy; hash pins exact content and metadata. Do not silently reload edited files. |
+| STRATEGY_INSTANCE | Runtime activation identifier (UUID), account, pinned definition; distinct from authored Strategy.id. |
+| STRATEGY_EVENT | Append-only (instance_id, sequence), durable causal history; kinds include ACTION_RESERVED, ORDER_LINKED, ORDER_OBSERVED, CONDITION_FALSE_OBSERVED, ACTION_REARMED, STEP_ADVANCED, RUN_SUSPENDED, PLAN_VERSION_ACTIVATED. |
+| ACTION_INVOCATION | Durable unique reservation: UNIQUE(instance_id, definition_hash, action_path, invocation_number), UNIQUE(reservation_key). Includes recoverable frozen instruction, account and hash. ONCE additionally enforces no second invocation by eligibility checks and a constraint covering its action identity. |
+| BROKER_ORDER_LINK | Links invocation to broker/account/order ID; UNIQUE(broker_name, broker_account_id, broker_order_id); nullable parent_link_id for broker OCO/TRIGGER trees. Never infer plan ownership solely from ticker. |
+| BROKER_OBSERVATION | Optional immutable snapshots/fill evidence. Auditable, not authoritative for future status; always refresh broker state on restart. |
+| INSTANCE_LEASE | Exclusive dispatcher identity, expiry and fencing generation. A lock cannot cancel a request already in flight. |
+
+### SQLite implementation policy
+
+Use `sqlite3` from the Python standard library with one writer connection owned by the linear runner. Enable `PRAGMA foreign_keys=ON` on each connection; set an explicit lock wait (`busy_timeout`) and fail closed if a write cannot be committed. Use WAL for normal single-host operation where supported, and choose a durability policy (for example `PRAGMA synchronous=FULL`) that is tested against the deployment filesystem. No transaction may remain open while making a network request to Schwab.
+
+A SQLite `database is locked` error is **not** permission to proceed without journaling. SQLite's file locks are generally released when a process exits; unexpected contention calls for diagnosing live connections, long-lived transactions or filesystem problems, not deleting an imagined stale lock. Keep write transactions short and serialize reservation and state-transition writes. A clean shutdown closes the connection; a crash is handled by SQLite recovery and the runner's broker reconciliation protocol.
+
+Use SQLite indexes on `strategy_event(instance_id, sequence)`, `action_invocation(instance_id, action_path)` and `broker_order_link(broker_name, broker_account_id, broker_order_id)`; the primary keys and uniqueness rules defined below must be enforced by the database. Optional materialized active-strategy checkpoints are recoverable projections updated in the same transaction as the event boundary they represent. Do not introduce file byte offsets or a second, separately committed journal.
+**Transactional reservation boundary:** acquire instance ownership; generate an invocation key; validate position and broker capability against a fresh snapshot; atomically append ACTION_RESERVED and insert ACTION_INVOCATION with full recoverable payload and account; **commit durably before any external request**. On broker acknowledgement, atomically append ORDER_LINKED and write BROKER_ORDER_LINK. A crash between the commits leaves an *ambiguous reservation*, not an invitation to repeat submission.
+
+For ACTION_REARMED, CONDITION_FALSE_OBSERVED, STEP_ADVANCED and RUN_SUSPENDED, the journal event suffices as the durable decision. Do not create an independent writable action_state table. The selected-rule continuation is projected from action reservation and resolution events, so restarting mid-list does not repeat prior actions.
+
+**No Git design:** SQLite is the durable local event journal, not an intermediate cache before a Git commit. Remote backup/export, if added later, is a separate operational concern and never required for safe order submission. The `Journal` ABC exists for test doubles, not because v1 needs multiple production storage implementations.
+
+**Schema simplification for first delivery:** STRATEGY_DEFINITION, STRATEGY_INSTANCE, STRATEGY_EVENT, ACTION_INVOCATION and BROKER_ORDER_LINK are core. BROKER_OBSERVATION is optional if live broker queries and durable summary events suffice. INSTANCE_LEASE may be realized as a single-host process lock for v1, but dual-process dispatch must be impossible before enabling live submissions.
+
+## 4. Recovery matrix
+
+| Failure boundary | Safe continuation |
+| --- | --- |
+| Before ACTION_RESERVED commit | No broker call authorized; reevaluate from new snapshot |
+| After reservation commit but before request | Could have been sent; discover or suspend |
+| Response lost / timeout | Search broker orders and executions, or suspend |
+| Broker accepted before ORDER_LINKED commit | Discover uniquely and link, else suspend |
+| After link commit, before final fill observed | Rebuild handle and fetch fresh broker state |
+| CANCEL requested but not confirmed | Wait/reconcile; no replacement yet |
+| STEP_ADVANCED committed but pointer not updated | Replay restores destination exactly once |
+| Definition altered or reordered | Keep pinned version; require approved migration |
+| Lease lost during dispatch | Stop writes and dispatch; new owner reconciles first |
+
+A matching order is not automatically an unambiguous order: account, full legs, side, quantity, time and price may still coincide with an unrelated manual trade. If attribution cannot be proven, suspend rather than guessing.
+
+## 5. Implementation and verification order
+
+Implement the single-process synchronous `run_forever()` loop and a deterministic, **finite** `tick()` with fixed snapshots and a fake broker, without live side effects. Add a durable journal, exact-version replay and exclusive instance ownership next. Then enable reservation-before-submit and build Schwab order instructions/handles, followed by cancellation, partial fills, repeat eligibility, multi-leg mismatch handling and explicit version migration. A later asyncio or event-driven adapter is optional, not a v1 prerequisite. Monitor compatibility and SQLite reservation/replay tests are required before broker submission is enabled.
+
+Tests use **unittest** and unittest.mock with broker, clock and persistence dependencies injected or patched; no pytest, no live account actions. In particular, test each crash boundary, idempotency of journal replay, strict priority/eligibility behavior and suspension on ambiguous submissions.
+
+Open choices to resolve during implementation: exact SQLite durability settings for the host filesystem, broker-specific order-tree identifiers and fill deduplication, coherent quote timestamps, verified correlation support, handling of operator-approved recovery, and whether cross-host fencing is required. None should weaken the durable-reservation-before-submit rule.
