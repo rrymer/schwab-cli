@@ -115,14 +115,11 @@ class Action(ABC):
 
 
 @dataclass(frozen=True, kw_only=True)
-class RepeatableAction(Action):
-    repeat: Repeat
+class NamedAction(Action):
     id: int | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.repeat, Repeat):
-            raise TypeError("repeat must be Repeat.ONCE, ON_FALSE, or ALWAYS")
         _metadata(self.id, self.name)
 
 
@@ -175,7 +172,7 @@ class OrderSpec:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Trade(RepeatableAction, ABC):
+class Trade(NamedAction, ABC):
     target: str
     order: OrderSpec
     quantity: int | None = None
@@ -219,7 +216,7 @@ class CancelScope(str, Enum):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Cancel(RepeatableAction):
+class Cancel(NamedAction):
     target: str
     scope: CancelScope = CancelScope.PLAN_POSITION
     verb: ClassVar[str] = "CANCEL"
@@ -232,7 +229,7 @@ class Cancel(RepeatableAction):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Log(RepeatableAction):
+class Log(NamedAction):
     message: str
     verb: ClassVar[str] = "LOG"
 
@@ -245,11 +242,14 @@ class Log(RepeatableAction):
 class Rule:
     condition: Expression
     actions: tuple[Action, ...]
+    repeat: Repeat
     id: int | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
         _metadata(self.id, self.name)
+        if not isinstance(self.repeat, Repeat):
+            raise TypeError("rule repeat must be Repeat.ONCE, ON_FALSE, or ALWAYS")
         if not isinstance(self.condition, Expression):
             raise TypeError("condition must be an Expression")
         object.__setattr__(self, "actions", tuple(self.actions))
@@ -279,6 +279,11 @@ class StrategyStep:
             isinstance(a, Advance) for r in self.rules for a in r.actions
         ):
             raise ValueError("ADVANCE requires a destination")
+
+    @property
+    def is_terminal(self) -> bool:
+        """A step with no destination completes its strategy instance."""
+        return self.destination is None
 
 
 @dataclass(frozen=True)
@@ -395,7 +400,7 @@ class Strategy:
                     if isinstance(action, Trade):
                         if (action.order.kind is OrderKind.LIMIT
                             and action.order.tif is TimeInForce.DAY
-                            and action.repeat is Repeat.ONCE):
+                            and rule.repeat is Repeat.ONCE):
                             errors.append(f"{path}: LIMIT + DAY + ONCE cannot safely rearm")
                     if isinstance(action, Open) and not isinstance(self.positions.get(action.target), OptionsPosition):
                         errors.append(f"{path}: OPEN requires an options position")
