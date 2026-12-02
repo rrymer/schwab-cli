@@ -280,6 +280,11 @@ class StrategyStep:
         ):
             raise ValueError("ADVANCE requires a destination")
 
+    @property
+    def is_terminal(self) -> bool:
+        """A step with no destination completes its strategy instance."""
+        return self.destination is None
+
 
 @dataclass(frozen=True)
 class ValidationReport:
