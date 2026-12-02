@@ -4,6 +4,14 @@
 
 An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
 
+## Implementation status: synchronous runner evaluation core
+
+The first implementation slice now exists in `src/schwab_cli/execution/runner.py`: `StrategyRunner(strategy, observations=None, evaluator=None)` retains the active step and exposes synchronous `update(context=None) -> RunnerDecision`. It validates the immutable strategy, uses the same `SnapshotConditionEvaluator` as Monitor, checks **all** rule predicates for a finite observation pass, and returns the first-true-rule **candidate**. The latest decision is available in `last_decision`; no additional command dispatcher has been built in `main.py`.
+
+**Not yet a live execution runner:** `update()` does not evaluate journal-backed repeat eligibility, reserve an invocation, reconcile positions/orders, invoke a broker, or advance a step. `RunnerDecision` is explicitly **not trading authorization**. Those behaviors require the SQLite journal and broker gateway described below. Implementing them separately avoids treating a preview result as a safe order.
+
+Eventually `main` may retain a collection of active command objects and call each object's `update()` in a linear loop. That dispatcher and any later task-runner conversion are **deferred**; neither the new runner nor monitor requires a queue, scheduler or asyncio to evaluate predicates.
+
 ## 1. Idealized event loop
 
 A tick means **one complete, synchronous pass** through reconciliation, fresh observation, rule selection, and (when eligible) a single ordered decision/dispatch sequence. The process remains running and calls `tick()` itself inside a plain `while` loop. It sleeps between passes to limit polling and API requests; it does not depend on an external scheduler, an event queue, callbacks, or background tasks. In v1, a later event-driven source can replace the simple polling/wait policy without changing `tick()`. Startup recovery is a distinct phase and must complete before any active tick.
