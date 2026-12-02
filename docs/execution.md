@@ -4,14 +4,24 @@
 
 An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
 
-## Implementation status: synchronous runner evaluation core
+## Implementation status: linear StrategyRunner
 
-The read-only implementation slice exists in `src/schwab_cli/execution/runner.py`: `StrategyRunner(strategy, observations=None, evaluator=None)` retains the active step and exposes synchronous `update(context=None) -> RunnerDecision`. It validates the immutable strategy, uses the same `SnapshotConditionEvaluator` as Monitor, checks **all** rule predicates for a finite observation pass, and returns the first-true-rule **candidate**. The latest decision is available in `last_decision`; no additional command dispatcher has been built in `main.py`.
+`src/schwab_cli/execution/runner.py` implements the first synchronous orchestration slice. `StrategyRunner.update(context=None)` directly follows the strategy's hierarchy, with no `RunnerDecision` wrapper or separately maintained decision object:
 
-**Not yet a live execution runner:** `update()` does not evaluate journal-backed repeat eligibility, reserve an invocation, reconcile positions/orders, invoke a broker, or advance a step. `RunnerDecision` is explicitly **not trading authorization**. Those behaviors require the SQLite journal and broker gateway described below. Implementing them separately avoids treating a preview result as a safe order.
+~~~python
+step = self.get_step()
+rule = self.evaluate_rules(step)
+if rule is not None:
+    actions = self.get_actions(rule)
+    for action in actions:
+        self.act(action)
+~~~
 
-Eventually `main` may retain a collection of active command objects and call each object's `update()` in a linear loop. That dispatcher and any later task-runner conversion are **deferred**; neither the new runner nor monitor requires a queue, scheduler or asyncio to evaluate predicates.
+`get_step()` returns the restored active `StrategyStep`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. The in-progress observation snapshot is scoped to one `update()` call, and invalid/missing observations fail closed before any action is considered.
 
+**Execution still gated:** The base `act(action)` raises `NotImplementedError` until SQLite-backed reservation, repeat eligibility, broker reconciliation and safe ADVANCE handling are implemented. It does not submit to Schwab or silently log a successful action. Test subclasses can override `act()` to record the sequence without external side effects. Selecting the first true rule is not yet first-*eligible*-true selection; that distinction will be implemented when journal-derived eligibility is available.
+
+Eventually `main` may retain active command objects and invoke each object's `update()` sequentially. The dispatcher and later task-runner conversion remain deferred; the runner itself does not require cron, an event queue or asyncio.
 ## Startup and recovery: construct a coherent runner
 
 Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/schwab_cli/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
