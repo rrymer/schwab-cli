@@ -30,13 +30,13 @@ def option(**changes):
 
 def strategy():
     close = Close(
-        target="short_xyz", quantity=25, repeat=Repeat.ONCE,
+        target="short_xyz", quantity=25,
         order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY),
     )
     manage = StrategyStep(key="manage", destination="done", rules=(
-        Rule(condition=Reference("positions.short_xyz.is_flat"), actions=(Advance(),)),
+        Rule(condition=Reference("positions.short_xyz.is_flat"), actions=(Advance(),), repeat=Repeat.ONCE),
         Rule(condition=Operation("<=", (Reference("xyz.ask"), Literal(85))),
-             actions=(close,)),
+             actions=(close,), repeat=Repeat.ONCE),
     ))
     done = StrategyStep(key="done", rules=())
     return Strategy(
@@ -99,9 +99,9 @@ class ContractTests(unittest.TestCase):
                      steps={"other": plan.entry}, positions=plan.positions)
         with self.assertRaises(ValueError):
             StrategyStep(key="done", rules=(Rule(condition=Literal(True),
-                                                actions=(Advance(),)),))
+                                                actions=(Advance(),), repeat=Repeat.ONCE),))
         with self.assertRaises(ValueError):
-            Rule(condition=Literal(True), actions=())
+            Rule(condition=Literal(True), actions=(), repeat=Repeat.ONCE)
 
     def test_loader_interface_can_be_implemented(self):
         class Dummy(DocumentLoader):
