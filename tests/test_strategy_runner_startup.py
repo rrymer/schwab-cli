@@ -53,8 +53,7 @@ class StartupTests(unittest.TestCase):
         runner = self.resume()
         self.assertEqual(runner.active_step_key, "manage")
         self.assertEqual(runner.get_step().key, "manage")
-        with self.assertRaises(NotImplementedError):
-            runner.update({})
+        self.assertTrue(runner.update({}))  # Restored terminal step completes.
         self.assertEqual(runner.strategy, self.strategy)
         self.journal.recover.assert_called_once_with("instance-1")
         self.broker.reconcile.assert_called_once_with(self.record)
