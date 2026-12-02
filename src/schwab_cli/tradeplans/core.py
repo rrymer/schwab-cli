@@ -10,9 +10,12 @@ from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, ClassVar, Mapping
+from typing import TYPE_CHECKING, Any, ClassVar, Mapping
 
 from .contracts import Equity, Expression, Option, Stream
+
+if TYPE_CHECKING:
+    from ..execution.state import Journal, StrategyEvent
 
 
 def _nonempty(value: str, label: str) -> None:
@@ -513,6 +516,16 @@ class Order(ABC):
     Broker subclasses supply state retrieval and normalize its status through
     _interpret_status(). The base get_status() never returns raw broker codes.
     """
+
+    def __init__(self, *, journal: Journal) -> None:
+        """Attach the same journal owned by the enclosing StrategyRunner."""
+        self.journal = journal
+
+    def emit_event(self, event: StrategyEvent) -> StrategyEvent:
+        """Forward order lifecycle events through the shared journal boundary."""
+        from ..execution.state import append_checked
+
+        return append_checked(self.journal, event)
 
     @property
     @abstractmethod
