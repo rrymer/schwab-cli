@@ -41,11 +41,9 @@ strategy:
       destination: manage
       rules:
         - repeat: ONCE
-          repeat: ONCE
           when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
           actions: [{action: ADVANCE}]
         - repeat: ONCE
-          repeat: ONCE
           when: {op: '<=', args: [{ref: xyz.bid}, 100]}
           actions:
             - {action: SELL, target: short_xyz, sizing: 100,
