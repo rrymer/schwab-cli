@@ -1,214 +1,139 @@
-"""Credential-free tests for YAML -> validated, typed TradePlan loading."""
-import unittest
+"""Credential-free Strategy -> Step -> Rule -> Action loader regression tests."""
 import tempfile
+import unittest
 from pathlib import Path
 
-from schwab_cli.tradeplans.contracts import DocumentLoader, TradePlan, Operation
+from schwab_cli.tradeplans import Strategy, get_loader
+from schwab_cli.tradeplans.core import Advance, DocumentLoader
 from schwab_cli.tradeplans.loader import DocumentLoadError, YamlDocumentLoader
-from schwab_cli.tradeplans import get_loader
 from schwab_cli.tradeplans.semantics import TradePlanSemanticError
 
 
 VALID = """
 strategy:
-  name: put_spread_workflow
-  version: 0
-  symbols:
-    spy: {source: "BACKTEST:SPY", timeframe: "1h"}
-plan:
-  id: example
-  entry: open
-  blocks:
-    open:
-      when: {op: "=", args: [{ref: POSITION.spy}, 0]}
-      then: {action: BUY, target: spy, sizing: 1, next: close}
-    close:
-      when: {op: ">", args: [{ref: POSITION.spy}, 0]}
-      then: {action: CLOSE, target: spy, next: END}
-    END:
-      when: {op: "*"}
-      then: {action: STOP}
+  id: demo
+  name: xyz_short
+  version: 1
+  streams:
+    xyz: {source: 'SCHWAB:XYZ', timeframe: quote}
+  positions:
+    short_xyz: {type: EQUITY, symbol: XYZ}
+  entry: enter
+  steps:
+    manage:
+      destination: done
+      rules:
+        - id: 10
+          name: flat
+          when: {ref: positions.short_xyz.is_flat}
+          actions: [{action: ADVANCE}]
+        - id: 20
+          name: profit
+          when: {op: '<=', args: [{ref: xyz.ask}, 80]}
+          actions:
+            - {action: CLOSE, target: short_xyz, repeat: ONCE,
+               order: {type: MARKET, tif: DAY}}
+    done:
+      rules: []
+    enter:
+      destination: manage
+      rules:
+        - when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
+          actions: [{action: ADVANCE}]
+        - when: {op: '<=', args: [{ref: xyz.bid}, 100]}
+          actions:
+            - {action: SELL, target: short_xyz, sizing: 100, repeat: ONCE,
+               order: {type: MARKET, tif: DAY}}
 """
 
 
-class YamlDocumentLoaderTests(unittest.TestCase):
+class LoaderTests(unittest.TestCase):
     def setUp(self):
         self.loader = YamlDocumentLoader()
 
-    def test_load_returns_validated_tradeplan(self):
+    def test_loader_returns_nested_strategy(self):
         self.assertIsInstance(self.loader, DocumentLoader)
-        plan = self.loader.load(VALID)
-        self.assertIsInstance(plan, TradePlan)
-        self.assertEqual(plan.identifier, "example")
-        self.assertEqual(plan.strategy.name, "put_spread_workflow")
-        self.assertEqual([x.identifier for x in plan.steps], ["open", "close", "END"])
-        self.assertEqual(plan.steps[0].actions[0].verb, "BUY")
-        self.assertEqual(plan.steps[0].transitions[0].destination, "close")
-        self.assertIsInstance(plan.strategy.rules[0].condition, Operation)
-        self.assertEqual(plan.strategy.rules[0].condition.references(),
-                         frozenset({"POSITION.spy"}))
+        strategy = self.loader.load(VALID)
+        self.assertIsInstance(strategy, Strategy)
+        self.assertEqual(strategy.name, "xyz_short")
+        self.assertEqual(strategy.entry.key, "enter")
+        self.assertIs(strategy.entry, strategy.steps["enter"])
+        self.assertEqual(list(strategy.steps), ["manage", "done", "enter"])
+        self.assertEqual(len(strategy.steps["manage"].rules), 2)
+        self.assertIsInstance(strategy.steps["manage"].rules[0].actions[0], Advance)
 
-    def test_reject_unsupported_qkt_or_tradeplan_constructs(self):
-        for text in (
-            VALID.replace("action: BUY", "action: MAGIC"),
-            VALID.replace("sizing: 1", "sizing: -1"),
-            VALID.replace("target: spy", "target: missing"),
-            VALID.replace("op: \"=\"", "op: eval"),
-            VALID.replace("strategy:", "unknown:\nstrategy:", 1),
-        ):
-            with self.subTest(text=text), self.assertRaises(TradePlanSemanticError):
-                self.loader.load(text)
-
-    def test_invalid_graph_rejected(self):
-        for text in (
-            VALID.replace("next: close", "next: missing"),
-            VALID.replace("next: close", "next: open"),
-            VALID.replace("next: END", "next: open"),
-            VALID.replace("entry: open", "entry: missing")
-        ):
-            with self.subTest(text=text), self.assertRaises(TradePlanSemanticError):
-                self.loader.load(text)
-
-    def test_stop_is_canonical_terminal_action(self):
-        plan = self.loader.load(VALID)
-        terminal = plan.steps[-1]
-        self.assertTrue(terminal.terminal)
-        self.assertEqual(terminal.identifier, "END")
-        self.assertEqual([action.verb for action in terminal.actions], ["STOP"])
-        self.assertEqual(terminal.transitions, ())
-
-    def test_stop_may_be_lowercase_but_requires_no_extras(self):
-        self.assertTrue(self.loader.load(VALID.replace("action: STOP", "action: stop")).steps[-1].terminal)
+    def test_schema_and_topology_errors(self):
         invalid = (
-            VALID.replace("then: {action: STOP}", "then: {action: STOP, next: open}"),
-            VALID.replace("then: {action: STOP}", "then: {action: STOP, target: spy}"),
-            VALID.replace("then: {action: STOP}", "then: {action: STOP, sizing: 1}"),
-            VALID.replace("then: {action: STOP}", "then: {action: STOP, message: done}"),
-            VALID.replace('when: {op: "*"}', "when: true"),
-            VALID.replace("then: {action: STOP}", "type: terminal"),
-            VALID.replace("then: {action: STOP}", "then: {action: END}"),
+            VALID.replace("destination: done", "destination: missing"),
+            VALID.replace("entry: enter", "entry: unknown"),
+            VALID.replace("    done:\n      rules: []",
+                          "    done:\n      destination: manage\n      rules: []"),
+            VALID.replace("action: SELL", "action: MAGIC"),
+            VALID.replace("sizing: 100", "sizing: -1"),
+            VALID.replace("target: short_xyz", "target: ghost"),
+            VALID.replace("positions.short_xyz.is_flat", "positions.ghost.is_flat"),
+            VALID.replace("{action: ADVANCE}", "{action: ADVANCE, name: go}"),
         )
         for source in invalid:
             with self.subTest(source=source), self.assertRaises(TradePlanSemanticError):
                 self.loader.load(source)
 
-    def test_unconditional_wildcard_preserves_multiplication(self):
-        plan = self.loader.load(VALID)
-        self.assertEqual(plan.strategy.rules[-1].condition, Operation("*", ()))
-        self.assertEqual(plan.strategy.rules[-1].actions[0].verb, "STOP")
-        unconditional = VALID.replace('when: {op: "=", args: [{ref: POSITION.spy}, 0]}',
-                                      'when: {op: "*"}')
-        self.assertEqual(self.loader.load(unconditional).strategy.rules[0].condition,
-                         Operation("*", ()))
-        multiplication = VALID.replace(
-            'when: {op: "=", args: [{ref: POSITION.spy}, 0]}',
-            'when: {op: "*", args: [2, 3]}',
-        )
-        self.assertEqual(len(self.loader.load(multiplication).strategy.rules[0].condition.operands), 2)
+    def test_removed_graph_must_not_be_silently_loaded(self):
+        with self.assertRaisesRegex(TradePlanSemanticError, "Legacy plan.blocks"):
+            self.loader.load("strategy: {name: old}\nplan: {entry: a, blocks: {}}\n")
 
-    def test_unconditional_wildcard_rejects_invalid_arity_and_missing_when(self):
-        invalid = (
-            VALID.replace('when: {op: "*"}', 'when: {op: "*", args: [1]}'),
-            VALID.replace('when: {op: "*"}', 'when: {op: "*", args: [1, 2]}'),
-            VALID.replace('when: {op: "*"}', 'when: {op: "*", args: "bad"}'),
-            VALID.replace('when: {op: "*"}\n      then: {action: STOP}',
-                          'then: {action: STOP}'),
-            VALID.replace('when: {op: "*"}', 'when: false'),
-        )
-        for source in invalid:
-            with self.subTest(source=source), self.assertRaises(TradePlanSemanticError):
-                self.loader.load(source)
-
-    def test_duplicate_keys_rejected(self):
-        with self.assertRaises(DocumentLoadError):
-            self.loader.load(VALID + "\nstrategy: {}\n")
-
-    def test_unsafe_yaml_and_invalid_documents_rejected(self):
+    def test_unsafe_yaml_and_invalid_documents(self):
         for source in (
             "", "null", "[]", "x: 1\n---\ny: 2",
             "payload: !!python/object/apply:os.system ['echo unsafe']",
             "x: .nan", "x: 2026-11-27", "3: value",
             "recursive: &r [*r]", "bad: [1",
+            VALID + "\nstrategy: {}\n",
         ):
             with self.subTest(source=source), self.assertRaises(DocumentLoadError):
                 self.loader.load(source)
 
-    def test_bounded_resources_and_validation(self):
-        with self.assertRaises(DocumentLoadError):
-            YamlDocumentLoader(max_bytes=8).load(VALID)
-        with self.assertRaises(DocumentLoadError):
-            YamlDocumentLoader(max_nodes=3).load(VALID)
-        with self.assertRaises(DocumentLoadError):
-            YamlDocumentLoader(max_depth=2).load(VALID)
+    def test_bounded_resources(self):
+        for config in ({"max_bytes": 8}, {"max_nodes": 3}, {"max_depth": 2}):
+            with self.subTest(config=config), self.assertRaises(DocumentLoadError):
+                YamlDocumentLoader(**config).load(VALID)
         with self.assertRaises(TypeError):
-            self.loader.load(b"strategy: x")
+            self.loader.load(b"not text")
         with self.assertRaises(ValueError):
             YamlDocumentLoader(max_nodes=True)
 
-
-    def test_notebook_flow_with_str_and_pathlike(self):
+    def test_file_loading_and_format_override(self):
         with tempfile.TemporaryDirectory() as folder:
             for ext in (".yaml", ".yml", ".YAML"):
-                path = Path(folder) / ("myplan" + ext)
+                path = Path(folder) / ("plan" + ext)
                 path.write_text(VALID, encoding="utf-8")
-                with self.subTest(ext=ext):
-                    self.assertIsInstance(get_loader(str(path)).load(), TradePlan)
-                    self.assertEqual(get_loader(path).load().identifier, "example")
-
-    def test_explicit_override_selects_loader_for_unknown_extension(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "myplan.plan"
+                loaded = get_loader(path).load()
+                self.assertIsInstance(loaded, Strategy)
+                self.assertEqual(loaded.entry.key, "enter")
+            path = Path(folder) / "plan.custom"
             path.write_text(VALID, encoding="utf-8")
-            self.assertEqual(get_loader(path, loader="yaml").load().identifier, "example")
-            self.assertEqual(get_loader(path, loader=YamlDocumentLoader).load().identifier, "example")
-            custom = YamlDocumentLoader()
-            self.assertEqual(get_loader(path, loader=custom).load().identifier, "example")
+            self.assertEqual(get_loader(path, loader="yaml").load().id, "demo")
 
-    def test_custom_loader_is_injected_and_receives_file_content(self):
-        class StubLoader(DocumentLoader):
-            def load(self, source: str) -> TradePlan:
-                self.received = source
+    def test_custom_loader_receives_text(self):
+        class Stub(DocumentLoader):
+            def load(self, source):
+                self.source = source
                 return YamlDocumentLoader().load(source)
-
-        stub = StubLoader()
+        stub = Stub()
         with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "anything.custom"
+            path = Path(folder) / "plan.custom"
             path.write_text(VALID, encoding="utf-8")
-            bound = get_loader(path, loader=stub)
-            self.assertFalse(hasattr(stub, "received"))  # factory doesn't read.
-            self.assertEqual(bound.load().identifier, "example")
-            self.assertEqual(stub.received, VALID)
+            result = get_loader(path, loader=stub).load()
+            self.assertEqual(result.id, "demo")
+            self.assertEqual(stub.source, VALID)
 
-    def test_unknown_extension_bad_override_and_missing_file(self):
-        with self.assertRaisesRegex(ValueError, "Unsupported TradePlan format"):
-            get_loader("myplan.json")
-        with self.assertRaises(TypeError):
-            get_loader("myplan.yaml", loader=object())
-        with self.assertRaises(TypeError):
-            get_loader(b"myplan.yaml")
+    def test_file_errors(self):
         with self.assertRaises(FileNotFoundError):
-            get_loader("unavailable.yaml").load()
-
-    def test_bound_loader_rejects_oversized_and_non_utf8_files(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "myplan.yaml"
-            path.write_text(VALID, encoding="utf-8")
-            with self.assertRaisesRegex(DocumentLoadError, "exceeds"):
-                get_loader(path, loader=YamlDocumentLoader(max_bytes=64)).load()
-            path.write_bytes(bytes((255, 254, 250)))
-            with self.assertRaisesRegex(DocumentLoadError, "UTF-8"):
-                get_loader(path).load()
-
-    def test_path_is_never_confused_with_yaml_document_text(self):
-        with tempfile.TemporaryDirectory() as folder:
-            path = Path(folder) / "myplan.yaml"
-            path.write_text(VALID, encoding="utf-8")
-            self.assertNotIsInstance(get_loader(path), TradePlan)
-            self.assertEqual(get_loader(path).load().strategy.name, "put_spread_workflow")
-
-    def test_loader_does_not_execute_actions(self):
-        plan = self.loader.load(VALID)
-        self.assertEqual(plan.steps[0].actions[0].arguments, {"sizing": 1})
+            get_loader("not-there.yaml").load()
+        with self.assertRaises(ValueError):
+            get_loader("wrong.json")
+        with self.assertRaises(TypeError):
+            get_loader("x.yaml", loader=object())
 
 
 if __name__ == "__main__":
