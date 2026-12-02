@@ -63,10 +63,10 @@ class StrategyRunner:
         self._context: Mapping[str, Any] | None = None
 
     def emit_event(self, event: StrategyEvent) -> StrategyEvent:
-        """Append one event and return the committed, sequenced version.
+        """Emit one event and return its journal acknowledgment.
 
-        The journal is a safety boundary. Without a durable implementation,
-        refuse to acknowledge the event rather than pretending it was logged.
+        A diagnostic journal may return an ephemeral sequence; it is NOT a
+        durable reservation. Order submission requires a durable journal.
         """
         if not isinstance(event, StrategyEvent):
             raise TypeError("emit_event requires a StrategyEvent")
@@ -218,6 +218,11 @@ class StrategyRunner:
         normalization. Neither a submission response nor a timeout proves a
         fill or a rejection. Never retry an ambiguous submission.
         """
+        if self.journal is not None and not self.journal.durable:
+            raise RuntimeError(
+                "Diagnostic journal cannot authorize order submission; "
+                "configure a durable SQLite journal"
+            )
         order = self.build_order(action)
         order.reserve()  # Must durably commit before ANY broker request.
 
