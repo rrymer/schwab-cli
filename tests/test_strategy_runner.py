@@ -120,15 +120,18 @@ class StrategyRunnerTests(unittest.TestCase):
         self.assertIsNone(runner.update({}))
         self.assertEqual(runner.get_step().key, "done")
 
-    def test_advance_is_explicit_and_fails_closed_without_journal(self):
+    def test_advance_updates_active_step_to_destination(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
             '- {action: LOG, message: "first", repeat: ONCE}',
             '- {action: ADVANCE}',
         ))
         runner = StrategyRunner(plan)
-        with self.assertRaisesRegex(NotImplementedError, "STEP_ADVANCED"):
-            runner.update({"spy.close": 550})
-        self.assertEqual(runner.active_step_key, "enter")
+        runner.update({"spy.close": 550})
+        self.assertEqual(runner.active_step_key, "done")
+        self.assertEqual(runner.get_step(), plan.steps["done"])
+        # The terminal step has no rules and must not advance implicitly.
+        self.assertIsNone(runner.update({}))
+        self.assertEqual(runner.active_step_key, "done")
 
     def test_advance_calls_dedicated_method_not_act(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
@@ -148,6 +151,14 @@ class StrategyRunnerTests(unittest.TestCase):
         self.assertEqual(runner.advances, 1)
         self.assertEqual(runner.actions, [])
         self.assertEqual(runner.active_step_key, "enter")
+
+    def test_advance_step_directly_uses_current_destination(self):
+        runner = StrategyRunner(self.strategy)
+        runner.advance_step()
+        self.assertEqual(runner.active_step_key, "done")
+        with self.assertRaisesRegex(ValueError, "no destination"):
+            runner.advance_step()
+        self.assertEqual(runner.active_step_key, "done")
 
     def test_advance_rejects_terminal_step(self):
         runner = StrategyRunner(self.strategy, active_step_key="done")
