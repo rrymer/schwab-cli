@@ -14,12 +14,15 @@ rule = self.evaluate_rules(step)
 if rule is not None:
     actions = self.get_actions(rule)
     for action in actions:
-        self.act(action)
+        if isinstance(action, Advance):
+            self.advance_step()
+        else:
+            self.act(action)
 ~~~
 
 `get_step()` returns the restored active `StrategyStep`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. The in-progress observation snapshot is scoped to one `update()` call, and invalid/missing observations fail closed before any action is considered.
 
-**Execution still gated:** The base `act(action)` raises `NotImplementedError` until SQLite-backed reservation, repeat eligibility, broker reconciliation and safe ADVANCE handling are implemented. It does not submit to Schwab or silently log a successful action. Test subclasses can override `act()` to record the sequence without external side effects. Selecting the first true rule is not yet first-*eligible*-true selection; that distinction will be implemented when journal-derived eligibility is available.
+**Execution still gated:** The base `act(action)` raises `NotImplementedError` until SQLite-backed reservation, repeat eligibility and broker reconciliation are implemented. The explicit `advance_step()` rejects a missing destination and raises `NotImplementedError` until pending broker effects can be reconciled and `STEP_ADVANCED` committed durably; it never silently moves the active pointer. It does not submit to Schwab or silently log a successful action. Test subclasses can override `act()` to record the sequence without external side effects. Selecting the first true rule is not yet first-*eligible*-true selection; that distinction will be implemented when journal-derived eligibility is available.
 
 Eventually `main` may retain active command objects and invoke each object's `update()` sequentially. The dispatcher and later task-runner conversion remain deferred; the runner itself does not require cron, an event queue or asyncio.
 ## Startup and recovery: construct a coherent runner
