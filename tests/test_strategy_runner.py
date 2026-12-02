@@ -23,12 +23,16 @@ strategy:
     enter:
       destination: done
       rules:
-        - when: {op: ">", args: [{ref: spy.close}, 500]}
+        - repeat: ONCE
+          repeat: ONCE
+          when: {op: ">", args: [{ref: spy.close}, 500]}
           actions:
-            - {action: LOG, message: "first", repeat: ONCE}
-        - when: {op: "<", args: [{ref: spy.close}, 400]}
+            - {action: LOG, message: "first"}
+        - repeat: ONCE
+          repeat: ONCE
+          when: {op: "<", args: [{ref: spy.close}, 400]}
           actions:
-            - {action: LOG, message: "second", repeat: ALWAYS}
+            - {action: LOG, message: "second"}
     done:
       rules: []
 """
@@ -74,9 +78,9 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_actions_run_in_order(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
-            '- {action: LOG, message: "first", repeat: ONCE}',
-            '- {action: LOG, message: "first", repeat: ONCE}\n'
-            '            - {action: LOG, message: "next", repeat: ALWAYS}',
+            '- {action: LOG, message: "first"}',
+            '- {action: LOG, message: "first"}\n'
+            '            - {action: LOG, message: "next"}',
         ))
         runner = RecordingRunner(plan)
         runner.update({"spy.close": 550})
@@ -100,8 +104,8 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_trade_action_dispatches_to_process_order(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
-            '- {action: LOG, message: "first", repeat: ONCE}',
-            '- {action: BUY, target: shares, sizing: 1, repeat: ONCE, '
+            '- {action: LOG, message: "first"}',
+            '- {action: BUY, target: shares, sizing: 1, '
             'order: {type: MARKET, tif: DAY}}',
         ))
         runner = StrategyRunner(plan)
@@ -115,8 +119,8 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_default_process_order_fails_closed(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
-            '- {action: LOG, message: "first", repeat: ONCE}',
-            '- {action: BUY, target: shares, sizing: 1, repeat: ONCE, '
+            '- {action: LOG, message: "first"}',
+            '- {action: BUY, target: shares, sizing: 1, '
             'order: {type: MARKET, tif: DAY}}',
         ))
         runner = StrategyRunner(plan)
@@ -126,7 +130,7 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_cancel_uses_order_management_not_log(self):
         runner = StrategyRunner(self.strategy)
-        action = Cancel(target="shares", repeat=Repeat.ONCE, scope=CancelScope.PLAN_POSITION)
+        action = Cancel(target="shares", scope=CancelScope.PLAN_POSITION)
         with patch.object(runner, "process_order") as process_order:
             runner.act(action)
             process_order.assert_called_once_with(action)
@@ -197,7 +201,7 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_advance_updates_active_step_to_destination(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
-            '- {action: LOG, message: "first", repeat: ONCE}',
+            '- {action: LOG, message: "first"}',
             '- {action: ADVANCE}',
         ))
         runner = StrategyRunner(plan)
@@ -210,7 +214,7 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_advance_calls_dedicated_method_not_act(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
-            '- {action: LOG, message: "first", repeat: ONCE}',
+            '- {action: LOG, message: "first"}',
             '- {action: ADVANCE}',
         ))
         class TrackingRunner(RecordingRunner):
