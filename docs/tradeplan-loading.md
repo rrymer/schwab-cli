@@ -786,19 +786,21 @@ separate implementation.
 ### Loading a TradePlan from a notebook
 
 The public entry point is `get_loader(path).load()`. It returns a validated
-`TradePlan` object, **not** a YAML mapping, and it never submits orders.
+`Strategy` object, **not** a YAML mapping, and it never submits orders.
+For equity-only plans, no contract resolver is needed; for options, use the
+fully defined `metadata` and `resolver` above.
 
 ```python
 from pathlib import Path
-from schwab_cli.tradeplans import get_loader, TradePlan
+from schwab_cli.tradeplans import get_loader, Strategy
 
-plan: TradePlan = get_loader("myplan.yaml").load()
+strategy: Strategy = get_loader("myplan.yaml").load()
 # or
-plan = get_loader(Path("myplan.yml")).load()
+strategy = get_loader(Path("myplan.yml")).load()
 
-print(plan.identifier)
-print(plan.strategy.name)
-print([step.identifier for step in plan.steps])
+print(strategy.id)
+print(strategy.name)
+print(list(strategy.steps))
 ```
 
 `get_loader()` selects `YamlDocumentLoader` for `.yaml` and `.yml`
