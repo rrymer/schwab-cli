@@ -242,17 +242,18 @@ manage:
   rules:
     - id: 10
       name: flat
+      repeat: ONCE
       when: {ref: positions.short_xyz.is_flat}
       actions:
-        - {action: LOG, message: "Position is flat", repeat: ONCE}
+        - {action: LOG, message: "Position is flat"}
         - {action: ADVANCE}
 ```
 
 `ADVANCE` gets an automatically derived event-path index but is never mutated to hold an `id`. Evaluation checks for false observations across **all rule predicates** where needed for `ON_FALSE` rearming, even if a higher-priority rule wins. Only the first eligible true rule executes actions.
 
-### Action repeat policies
+### Rule repeat policies
 
-Every ordinary executable action specifies `repeat` explicitly. This is **invocation policy**, not proof of an order fill.
+Every nonterminal rule specifies `repeat` explicitly. It governs re-invocation of the **entire ordered action sequence**, not individual actions; `ADVANCE` rules also declare a repeat policy. This is invocation policy, not proof of an order fill.
 
 | Policy | When it may initiate another invocation |
 | --- | --- |
@@ -260,19 +261,19 @@ Every ordinary executable action specifies `repeat` explicitly. This is **invoca
 | `ON_FALSE` | Initially eligible; after invoking, require a **new observed false** evaluation of its containing rule followed by true |
 | `ALWAYS` | Eligible on each true evaluation, after its previous invocation has resolved |
 
-A false observation can rearm `ON_FALSE` while the previous order remains working, but **rearmed is not executable** until its own previous invocation has a resolved outcome. The runner must distinguish "armed" from "broker order has reached terminal status." A working order is not automatically canceled when the price condition turns false.
+A false observation can rearm an `ON_FALSE` rule while its previous order remains working, but **rearmed is not executable** until the rule's previous invocation has a resolved outcome. The runner must distinguish "armed" from "broker order has reached terminal status." A working order is not automatically canceled when the price condition turns false.
 
 The runner builds and validates a broker-specific `OrderInstruction` from the immutable action and its current reconciled position, then reserves each action durably **before** any broker submission/cancellation call, and records order linkage and terminal outcomes separately. It executes an action list **in order**, allowing each action to resolve before moving to the next; cancellations must be confirmed before replacement orders are submitted. An interrupted rule sequence resumes from its durable action history, never blindly restarts at the first action. A rejected, expired, or canceled order can be terminal without having delivered the intended quantity: do not confuse *invoked*, *accepted*, *filled*, and *completed*.
 
 All trading rules affecting the same position are serialized by the runner. A new rule may explicitly cancel a working order from another action, but it must first settle that cancellation and reconcile its fills before submitting overlapping close quantity. There is no automatic cancellation based merely on rule selection.
 
-A `LIMIT + DAY + ONCE` trade is a **validation error**, because the limit can expire unfilled while the action stays permanently disarmed. Use `LIMIT + DAY + ON_FALSE` for a price-triggered retry *after* a false-to-true cycle, or `LIMIT + GTC + ONCE` when a persistent working order is wanted. `ON_FALSE` is **not** `ON_EXPIRE`: if the condition stays continuously true across an expiry, the action does not automatically retry. `MARKET + DAY + ONCE` is allowed; an unusual rejection or failure is logged and notified, not silently resubmitted. An ambiguous broker response always suspends the affected execution.
+A `LIMIT + DAY + ONCE` trade is a **validation error**, because the limit can expire unfilled while the action stays permanently disarmed. Use `LIMIT + DAY + ON_FALSE` for a price-triggered retry *after* a false-to-true cycle, or `LIMIT + GTC + ONCE` when a persistent working order is wanted. `ON_FALSE` is **not** `ON_EXPIRE`: if the condition stays continuously true across an expiry, the rule does not automatically retry. `MARKET + DAY + ONCE` is allowed; an unusual rejection or failure is logged and notified, not silently resubmitted. An ambiguous broker response always suspends the affected execution.
 
 For a `when: ask >= 106` threshold, a new false observation means **ask < 106**, not `<= 106`. The next rise to `>= 106` can execute again if the previous order has reached a safe terminal state.
 
 ## 4. Worked example: one equity, competing squeeze and profit exits
 
-This example shorts 100 XYZ shares. Its **single `manage` step** contains competing squeeze escalation and favorable-price exit rules. Price thresholds and share counts are illustrative, not trading advice. The step declaration order is deliberately different from execution order. All explicit metadata is optional except the strategy identity, position definition, rule conditions, actions, and mandatory repetition for ordinary actions.
+This example shorts 100 XYZ shares. Its **single `manage` step** contains competing squeeze escalation and favorable-price exit rules. Price thresholds and share counts are illustrative, not trading advice. The step declaration order is deliberately different from execution order. All explicit metadata is optional except the strategy identity, position definition, rule conditions, actions, and mandatory repeat policy on every rule.
 
 ```mermaid
 flowchart TD
@@ -312,64 +313,71 @@ strategy:
       rules:
         - id: 10
           name: position_flat
+          repeat: ONCE
           when: {ref: positions.short_xyz.is_flat}
           actions:
             - {action: ADVANCE}
 
         - id: 20
           name: squeeze_market
+          repeat: ONCE
           when: {op: ">=", args: [{ref: xyz.ask}, 112]}
           actions:
             - {id: 10, name: cancel_emergency, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION, repeat: ONCE}
+               scope: PLAN_POSITION}
             - {id: 20, name: market_cover, action: CLOSE, target: short_xyz,
-               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+               order: {type: MARKET, tif: DAY}}
 
         - id: 30
           name: squeeze_limit_108
+          repeat: ON_FALSE
           when: {op: ">=", args: [{ref: xyz.ask}, 108]}
           actions:
             - {id: 10, name: cancel_108, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION, repeat: ON_FALSE}
+               scope: PLAN_POSITION}
             - {id: 20, name: limit_cover_108, action: CLOSE, target: short_xyz,
-               order: {type: LIMIT, tif: DAY, limit_price: 108}, repeat: ON_FALSE}
+               order: {type: LIMIT, tif: DAY, limit_price: 108}}
 
         - id: 40
           name: squeeze_limit_102
+          repeat: ON_FALSE
           when: {op: ">=", args: [{ref: xyz.ask}, 106]}
           actions:
             - {id: 10, name: cancel_102, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION, repeat: ON_FALSE}
+               scope: PLAN_POSITION}
             - {id: 20, name: limit_cover_102, action: CLOSE, target: short_xyz,
-               order: {type: LIMIT, tif: DAY, limit_price: 102}, repeat: ON_FALSE}
+               order: {type: LIMIT, tif: DAY, limit_price: 102}}
 
         # Deepest profit threshold goes first: <=75 also meets <=80 and <=85.
         - id: 50
           name: take_profit_75
+          repeat: ONCE
           when: {op: "<=", args: [{ref: xyz.ask}, 75]}
           actions:
             - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION, repeat: ONCE}
+               scope: PLAN_POSITION}
             - {id: 20, name: final_cover, action: CLOSE, target: short_xyz,
-               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+               order: {type: MARKET, tif: DAY}}
 
         - id: 60
           name: take_profit_80
+          repeat: ONCE
           when: {op: "<=", args: [{ref: xyz.ask}, 80]}
           actions:
             - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION, repeat: ONCE}
+               scope: PLAN_POSITION}
             - {id: 20, name: cover_80, action: CLOSE, target: short_xyz, quantity: 25,
-               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+               order: {type: MARKET, tif: DAY}}
 
         - id: 70
           name: take_profit_85
+          repeat: ONCE
           when: {op: "<=", args: [{ref: xyz.ask}, 85]}
           actions:
             - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION, repeat: ONCE}
+               scope: PLAN_POSITION}
             - {id: 20, name: cover_85, action: CLOSE, target: short_xyz, quantity: 25,
-               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+               order: {type: MARKET, tif: DAY}}
 
     # The steps form a graph; declaration order is irrelevant.
     done:
@@ -382,15 +390,17 @@ strategy:
       rules:
         - id: 10
           name: entry_confirmed
+          repeat: ONCE
           when: {op: "<", args: [{ref: positions.short_xyz.quantity}, 0]}
           actions:
             - {action: ADVANCE}
         - id: 20
           name: open_short
+          repeat: ONCE
           when: {op: "<=", args: [{ref: xyz.bid}, 100]}
           actions:
             - {id: 10, name: initial_short, action: SELL, target: short_xyz,
-               sizing: 100, order: {type: MARKET, tif: DAY}, repeat: ONCE}
+               sizing: 100, order: {type: MARKET, tif: DAY}}
 ```
 
 The `short_entry` completion rule deliberately accepts **any confirmed short quantity**, not only exactly -100. It may advance only after the entry order has resolved and all working/pending entry instructions are reconciled. A partially filled entry must still reach `manage` rather than becoming an unmanaged short; the profit `CLOSE quantity: 25` actions already cap closure to the actual residual. If the entry action is consumed but leaves **no position** (for example, a rejected market order), the runner reports an unfulfilled/stalled entry rather than assuming completion or submitting again.
@@ -422,32 +432,37 @@ strategy:
     enter:
       destination: manage
       rules:
-        - when: {ref: positions.credit_spread.is_flat}
+        - repeat: ONCE
+          when: {ref: positions.credit_spread.is_flat}
           actions:
             - {action: OPEN, target: credit_spread, sizing: 1,
                order: {type: LIMIT, tif: GTC, limit_price: 5.00,
-                       price_effect: CREDIT}, repeat: ONCE}
-        - when: {op: ">", args: [{ref: positions.credit_spread.quantity}, 0]}
+                       price_effect: CREDIT}}
+        - repeat: ONCE
+          when: {op: ">", args: [{ref: positions.credit_spread.quantity}, 0]}
           actions: [{action: ADVANCE}]
     manage:
       destination: done
       rules:
         - name: flat
+          repeat: ONCE
           when: {ref: positions.credit_spread.is_flat}
           actions: [{action: ADVANCE}]
         - name: risk_exit
+          repeat: ONCE
           when: {op: "<=", args: [{ref: spx.close}, 5950]}
           actions:
-            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, repeat: ONCE}
+            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION}
             - {action: CLOSE, target: credit_spread,
-               order: {type: MARKET, tif: DAY}, repeat: ONCE}
+               order: {type: MARKET, tif: DAY}}
         - name: profit_exit
+          repeat: ONCE
           when: {op: ">=", args: [{ref: spx.close}, 6100]}
           actions:
-            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, repeat: ONCE}
+            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION}
             - {action: CLOSE, target: credit_spread,
                order: {type: LIMIT, tif: GTC, limit_price: 1.00,
-                       price_effect: DEBIT}, repeat: ONCE}
+                       price_effect: DEBIT}}
     done:
       rules: []
 ```
@@ -571,6 +586,7 @@ plan:
   entry: open
   blocks:
     open:
+      repeat: ONCE
       when:
         op: "="
         args:
@@ -583,6 +599,7 @@ plan:
         next: close
 
     close:
+      repeat: ONCE
       when:
         op: ">"
         args:
@@ -594,6 +611,7 @@ plan:
         next: END
 
     END:
+      repeat: ONCE
       when:
         op: "*"
       then:
