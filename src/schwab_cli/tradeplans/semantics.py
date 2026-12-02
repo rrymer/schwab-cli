@@ -1,11 +1,12 @@
-"""Marshal the TradePlan strategy/step/rule/action hierarchy from safe YAML mappings.
+"""Pure compilation of YAML data into the immutable TradePlan hierarchy.
 
-This module performs no I/O or broker execution. It intentionally rejects the
-removed legacy `plan.blocks/then.next` graph rather than changing its meaning.
+The pipeline is ExpressionCompiler -> ActionCompiler -> StrategyCompiler.
+It only creates definitions. Market observations, broker instructions, execution
+state, repeat eligibility and journal events are *never* handled here.
 """
 from __future__ import annotations
 
-from typing import Any, Mapping
+from typing import Any, Mapping, TypeVar
 
 from .contracts import Equity, Expression, Literal, Operation, Reference, Stream
 from .core import (
@@ -18,265 +19,348 @@ from .resolver import ContractResolutionError, ContractResolver
 
 
 class TradePlanSemanticError(ValueError):
-    """Unsupported or inconsistent TradePlan syntax or semantics."""
+    """The document cannot be represented by the supported strategy model."""
 
 
-def _map(value: Any, where: str) -> dict[str, Any]:
+_Enum = TypeVar("_Enum")
+
+
+def _mapping(value: Any, path: str) -> dict[str, Any]:
     if type(value) is not dict:
-        raise TradePlanSemanticError(f"{where} must be a mapping")
+        raise TradePlanSemanticError(f"{path}: expected a mapping")
     return value
 
 
-def _keys(data: Mapping[str, Any], allowed: set[str], where: str) -> None:
-    unknown = set(data) - allowed
-    if unknown:
-        raise TradePlanSemanticError(f"{where}: unsupported fields {sorted(unknown)}")
+def _fields(data: Mapping[str, Any], allowed: set[str], path: str) -> None:
+    unexpected = set(data) - allowed
+    if unexpected:
+        raise TradePlanSemanticError(
+            f"{path}: unsupported fields {sorted(unexpected)}"
+        )
 
 
-def _name(value: Any, where: str) -> str:
+def _text(value: Any, path: str) -> str:
     if type(value) is not str or not value.strip():
-        raise TradePlanSemanticError(f"{where} must be a nonempty string")
+        raise TradePlanSemanticError(f"{path}: expected a nonempty string")
     return value
 
 
-def _integer(value: Any, where: str, *, positive: bool = False) -> int:
-    if type(value) is not int or (positive and value <= 0):
-        raise TradePlanSemanticError(f"{where} must be {'a positive ' if positive else 'an '}integer")
+def _integer(value: Any, path: str, *, min_value: int | None = None) -> int:
+    if type(value) is not int or (min_value is not None and value < min_value):
+        description = (
+            "an integer" if min_value is None else f"an integer >= {min_value}"
+        )
+        raise TradePlanSemanticError(f"{path}: expected {description}")
     return value
 
 
-def _optional_metadata(data: dict[str, Any], where: str) -> dict[str, Any]:
-    out: dict[str, Any] = {}
+def _sequence(value: Any, path: str, *, empty: bool = False) -> list[Any]:
+    if type(value) is not list or (not empty and not value):
+        requirement = "a list" if empty else "a nonempty list"
+        raise TradePlanSemanticError(f"{path}: expected {requirement}")
+    return value
+
+
+def _enum(enum_type: type[_Enum], value: Any, path: str) -> _Enum:
+    text = _text(value, path).upper()
+    try:
+        return enum_type(text)
+    except ValueError as exc:
+        raise TradePlanSemanticError(
+            f"{path}: unsupported value {value!r}"
+        ) from exc
+
+
+def _metadata(data: Mapping[str, Any], path: str) -> dict[str, Any]:
+    metadata: dict[str, Any] = {}
     if "id" in data:
-        out["id"] = _integer(data["id"], f"{where}.id")
+        metadata["id"] = _integer(data["id"], f"{path}.id")
     if "name" in data:
-        out["name"] = _name(data["name"], f"{where}.name")
-    return out
+        metadata["name"] = _text(data["name"], f"{path}.name")
+    return metadata
 
 
 class ExpressionCompiler:
-    """Build a typed, pure expression tree, including legacy position aliases."""
+    """Compile expressions without evaluating them or looking up data."""
 
-    OPERATORS = frozenset({
+    _OPERATORS = frozenset({
         "AND", "OR", "NOT", "=", "==", "!=", "<", "<=", ">", ">=",
         "+", "-", "*", "/",
     })
 
-    def compile(self, raw: Any) -> Expression:
-        if type(raw) in (str, int, float, bool) or raw is None:
-            return Literal(raw)
-        data = _map(raw, "expression")
+    def compile(self, value: Any, *, path: str = "expression") -> Expression:
+        if value is None or type(value) in (str, int, float, bool):
+            return Literal(value)
+
+        data = _mapping(value, path)
         if "ref" in data:
-            _keys(data, {"ref"}, "reference")
-            reference = _name(data["ref"], "reference")
-            if reference.startswith("POSITION."):
-                fields = reference.removeprefix("POSITION.").split(".")
-                reference = "positions." + fields[0] + (
-                    "." + ".".join(fields[1:]) if len(fields) > 1
-                    else ".quantity"
+            _fields(data, {"ref"}, path)
+            name = _text(data["ref"], f"{path}.ref")
+            if name.startswith("POSITION."):
+                suffix = name.removeprefix("POSITION.")
+                if not suffix or any(not part for part in suffix.split(".")):
+                    raise TradePlanSemanticError(f"{path}.ref: invalid position path")
+                name = "positions." + (
+                    suffix if "." in suffix else suffix + ".quantity"
                 )
-            return Reference(reference)
-        _keys(data, {"op", "args"}, "expression")
-        op = _name(data.get("op"), "expression.op").upper()
-        if op not in self.OPERATORS:
-            raise TradePlanSemanticError(f"Unsupported operator {op!r}")
+            return Reference(name)
+
+        _fields(data, {"op", "args"}, path)
+        operator = _text(data.get("op"), f"{path}.op").upper()
+        if operator not in self._OPERATORS:
+            raise TradePlanSemanticError(
+                f"{path}: unsupported operator {operator!r}"
+            )
         args = data.get("args", [])
         if type(args) is not list:
-            raise TradePlanSemanticError("expression.args must be a list")
-        if op == "*" and not args:
-            return Operation("*", ())
-        expected = 1 if op == "NOT" else 2
-        if len(args) != expected:
-            raise TradePlanSemanticError(f"{op} requires {expected} operands")
-        return Operation(op, tuple(self.compile(item) for item in args))
+            raise TradePlanSemanticError(f"{path}.args: expected a list")
+
+        if operator == "*" and not args:
+            return Operation("*", ())  # Explicit unconditional predicate.
+
+        arity = 1 if operator == "NOT" else 2
+        if len(args) != arity:
+            raise TradePlanSemanticError(
+                f"{path}: {operator} requires {arity} operand(s)"
+            )
+        return Operation(
+            operator,
+            tuple(self.compile(arg, path=f"{path}.args[{i}]")
+                  for i, arg in enumerate(args)),
+        )
 
 
 class ActionCompiler:
-    """Construct stateless typed actions with mandatory explicit repetition."""
+    """Marshal only supported, stateless Action definitions."""
+
+    _TRADES = {"BUY": Buy, "SELL": Sell, "OPEN": Open, "CLOSE": Close}
+    _ACTION_FIELDS = {"action", "id", "name", "repeat"}
+    _TRADE_FIELDS = _ACTION_FIELDS | {"target", "order", "sizing", "quantity"}
 
     def __init__(self, expressions: ExpressionCompiler | None = None):
-        self.expressions = expressions or ExpressionCompiler()
+        self.expressions = expressions if expressions is not None else ExpressionCompiler()
 
-    def _order(self, raw: Any) -> OrderSpec:
-        data = _map(raw, "order")
-        _keys(data, {"type", "tif", "limit_price", "stop_price", "price_effect"}, "order")
-        try:
-            kind = OrderKind(_name(data.get("type", "MARKET"), "order.type").upper())
-            tif = TimeInForce(_name(data.get("tif", "DAY"), "order.tif").upper())
-            effect = (PriceEffect(_name(data["price_effect"], "price_effect").upper())
-                      if "price_effect" in data else None)
-        except ValueError as exc:
-            raise TradePlanSemanticError(f"Unsupported order setting: {exc}") from exc
+    def _order(self, value: Any, path: str) -> OrderSpec:
+        data = _mapping(value, path)
+        _fields(data, {"type", "tif", "limit_price", "stop_price", "price_effect"}, path)
+        kind = _enum(OrderKind, data.get("type", "MARKET"), f"{path}.type")
+        tif = _enum(TimeInForce, data.get("tif", "DAY"), f"{path}.tif")
+        effect = (
+            _enum(PriceEffect, data["price_effect"], f"{path}.price_effect")
+            if "price_effect" in data else None
+        )
         return OrderSpec(
-            kind=kind, tif=tif, price_effect=effect,
-            limit_price=self.expressions.compile(data["limit_price"]) if "limit_price" in data else None,
-            stop_price=self.expressions.compile(data["stop_price"]) if "stop_price" in data else None,
+            kind=kind,
+            tif=tif,
+            price_effect=effect,
+            limit_price=(
+                self.expressions.compile(data["limit_price"], path=f"{path}.limit_price")
+                if "limit_price" in data else None
+            ),
+            stop_price=(
+                self.expressions.compile(data["stop_price"], path=f"{path}.stop_price")
+                if "stop_price" in data else None
+            ),
         )
 
-    def compile(self, raw: Any) -> Action:
-        data = _map(raw, "action")
-        verb = _name(data.get("action"), "action.action").upper()
+    def compile(self, value: Any, *, path: str = "action") -> Action:
+        data = _mapping(value, path)
+        verb = _text(data.get("action"), f"{path}.action").upper()
+
         if verb == "ADVANCE":
-            _keys(data, {"action"}, "ADVANCE")
+            _fields(data, {"action"}, path)
             return Advance()
-        meta = _optional_metadata(data, verb)
+
         if "repeat" not in data:
-            raise TradePlanSemanticError(f"{verb} requires explicit repeat")
-        try:
-            repeat = Repeat(_name(data["repeat"], f"{verb}.repeat").upper())
-        except ValueError as exc:
-            raise TradePlanSemanticError(f"{verb}: unsupported repeat policy") from exc
-        meta["repeat"] = repeat
-        if verb in {"BUY", "SELL", "OPEN", "CLOSE"}:
-            _keys(data, {"action", "id", "name", "repeat", "target",
-                         "order", "sizing", "quantity"}, verb)
-            target = _name(data.get("target"), f"{verb}.target")
-            cls = {"BUY": Buy, "SELL": Sell, "OPEN": Open, "CLOSE": Close}[verb]
-            return cls(
-                target=target,
-                order=self._order(data.get("order", {"type": "MARKET", "tif": "DAY"})),
-                sizing=_integer(data["sizing"], f"{verb}.sizing", positive=True)
-                if "sizing" in data else None,
-                quantity=_integer(data["quantity"], f"{verb}.quantity", positive=True)
-                if "quantity" in data else None,
-                **meta,
+            raise TradePlanSemanticError(f"{path}: {verb} requires explicit repeat")
+        metadata = _metadata(data, path)
+        metadata["repeat"] = _enum(Repeat, data["repeat"], f"{path}.repeat")
+
+        if verb in self._TRADES:
+            _fields(data, self._TRADE_FIELDS, path)
+            return self._TRADES[verb](
+                target=_text(data.get("target"), f"{path}.target"),
+                order=self._order(
+                    data.get("order", {"type": "MARKET", "tif": "DAY"}),
+                    f"{path}.order",
+                ),
+                sizing=(
+                    _integer(data["sizing"], f"{path}.sizing", min_value=1)
+                    if "sizing" in data else None
+                ),
+                quantity=(
+                    _integer(data["quantity"], f"{path}.quantity", min_value=1)
+                    if "quantity" in data else None
+                ),
+                **metadata,
             )
+
         if verb == "CANCEL":
-            _keys(data, {"action", "id", "name", "repeat", "target", "scope"}, "CANCEL")
-            try:
-                scope = CancelScope(_name(data.get("scope", "PLAN_POSITION"), "CANCEL.scope"))
-            except ValueError as exc:
-                raise TradePlanSemanticError("Unsupported cancel scope") from exc
-            return Cancel(target=_name(data.get("target"), "CANCEL.target"), scope=scope, **meta)
+            _fields(data, self._ACTION_FIELDS | {"target", "scope"}, path)
+            return Cancel(
+                target=_text(data.get("target"), f"{path}.target"),
+                scope=_enum(
+                    CancelScope, data.get("scope", "PLAN_POSITION"), f"{path}.scope"
+                ),
+                **metadata,
+            )
+
         if verb == "LOG":
-            _keys(data, {"action", "id", "name", "repeat", "message"}, "LOG")
-            return Log(message=_name(data.get("message"), "LOG.message"), **meta)
-        raise TradePlanSemanticError(f"Unsupported action {verb!r}")
+            _fields(data, self._ACTION_FIELDS | {"message"}, path)
+            return Log(message=_text(data.get("message"), f"{path}.message"), **metadata)
+
+        raise TradePlanSemanticError(f"{path}: unsupported action {verb!r}")
 
 
 class StrategyCompiler:
-    """Marshal complete strategy documents, resolving entry and position aliases."""
+    """Compile a complete Strategy -> Steps -> Rules -> Actions hierarchy."""
 
     def __init__(self, resolver: ContractResolver | None = None):
         self.resolver = resolver
         self.expressions = ExpressionCompiler()
         self.actions = ActionCompiler(self.expressions)
 
-    def _positions(self, raw: Any) -> dict[str, PositionDefinition]:
-        positions = _map(raw, "strategy.positions")
-        if not positions:
-            raise TradePlanSemanticError("strategy.positions must not be empty")
-        out: dict[str, PositionDefinition] = {}
-        for alias, item in positions.items():
-            alias = _name(alias, "position alias")
-            data = _map(item, f"position {alias}")
-            kind = _name(data.get("type"), f"{alias}.type").upper()
+    def _streams(self, value: Any) -> tuple[Stream, ...]:
+        source = _mapping(value, "strategy.streams")
+        streams: list[Stream] = []
+        for alias, entry in source.items():
+            path = f"strategy.streams.{alias}"
+            spec = _mapping(entry, path)
+            _fields(spec, {"source", "timeframe", "warmup_bars"}, path)
+            streams.append(Stream(
+                alias=_text(alias, "stream alias"),
+                source=_text(spec.get("source"), f"{path}.source"),
+                timeframe=_text(spec.get("timeframe"), f"{path}.timeframe"),
+                warmup_bars=(
+                    _integer(spec["warmup_bars"], f"{path}.warmup_bars", min_value=0)
+                    if "warmup_bars" in spec else None
+                ),
+            ))
+        return tuple(streams)
+
+    def _positions(self, value: Any) -> dict[str, PositionDefinition]:
+        source = _mapping(value, "strategy.positions")
+        if not source:
+            raise TradePlanSemanticError("strategy.positions: expected declarations")
+
+        positions: dict[str, PositionDefinition] = {}
+        for alias, entry in source.items():
+            alias = _text(alias, "position alias")
+            path = f"strategy.positions.{alias}"
+            spec = _mapping(entry, path)
+            kind = _text(spec.get("type"), f"{path}.type").upper()
             if kind == "EQUITY":
-                _keys(data, {"type", "symbol"}, f"position {alias}")
-                out[alias] = EquityPosition(alias=alias, symbol=Equity(
-                    _name(data.get("symbol"), f"{alias}.symbol")
-                ))
+                _fields(spec, {"type", "symbol"}, path)
+                positions[alias] = EquityPosition(
+                    alias=alias,
+                    symbol=Equity(_text(spec.get("symbol"), f"{path}.symbol")),
+                )
             elif kind == "OPTIONS":
-                _keys(data, {"type", "legs"}, f"position {alias}")
-                raw_legs = data.get("legs")
-                if type(raw_legs) is not list or not raw_legs:
-                    raise TradePlanSemanticError(f"{alias}.legs must be a nonempty list")
+                _fields(spec, {"type", "legs"}, path)
+                legs = _sequence(spec.get("legs"), f"{path}.legs")
                 if self.resolver is None:
                     raise TradePlanSemanticError(
-                        f"{alias}: options require an injected ContractResolver"
+                        f"{path}: requires an injected ContractResolver"
                     )
-                legs: list[OptionLeg] = []
-                for idx, raw_leg in enumerate(raw_legs):
-                    leg = _map(raw_leg, f"{alias}.legs[{idx}]")
-                    _keys(leg, {"side", "symbol", "ratio"}, f"{alias}.legs[{idx}]")
+                position_legs: list[OptionLeg] = []
+                for index, raw in enumerate(legs):
+                    leg_path = f"{path}.legs[{index}]"
+                    data = _mapping(raw, leg_path)
+                    _fields(data, {"side", "symbol", "ratio"}, leg_path)
+                    side = _enum(LegSide, data.get("side"), f"{leg_path}.side")
+                    symbol = _text(data.get("symbol"), f"{leg_path}.symbol")
+                    ratio = _integer(
+                        data.get("ratio", 1), f"{leg_path}.ratio", min_value=1
+                    )
                     try:
-                        side = LegSide(_name(leg.get("side"), "option side").upper())
-                    except ValueError as exc:
-                        raise TradePlanSemanticError(f"{alias}: invalid option side") from exc
-                    symbol = _name(leg.get("symbol"), "option symbol")
-                    try:
-                        option = self.resolver.resolve(symbol)
+                        contract = self.resolver.resolve(symbol)
                     except ContractResolutionError as exc:
                         raise TradePlanSemanticError(
-                            f"Cannot resolve {symbol!r}: {exc}"
+                            f"{leg_path}: could not resolve {symbol!r}: {exc}"
                         ) from exc
-                    legs.append(OptionLeg(
-                        contract=option, side=side,
-                        ratio=_integer(leg.get("ratio", 1), "ratio", positive=True),
-                    ))
-                out[alias] = OptionsPosition(alias=alias, legs=tuple(legs))
+                    position_legs.append(OptionLeg(contract, side, ratio))
+                positions[alias] = OptionsPosition(
+                    alias=alias, legs=tuple(position_legs)
+                )
             else:
-                raise TradePlanSemanticError(f"{alias}: unsupported position type {kind!r}")
-        return out
+                raise TradePlanSemanticError(
+                    f"{path}.type: unsupported position type {kind!r}"
+                )
+        return positions
 
-    def _streams(self, raw: Any) -> tuple[Stream, ...]:
-        streams = _map(raw, "strategy.streams")
-        result = []
-        for alias, item in streams.items():
-            spec = _map(item, f"stream {alias}")
-            _keys(spec, {"source", "timeframe", "warmup_bars"}, f"stream {alias}")
-            result.append(Stream(
-                alias=_name(alias, "stream alias"),
-                source=_name(spec.get("source"), "stream.source"),
-                timeframe=_name(spec.get("timeframe"), "stream.timeframe"),
-                warmup_bars=spec.get("warmup_bars"),
-            ))
-        return tuple(result)
-
-    def compile(self, document: Mapping[str, Any]) -> Strategy:
-        root = _map(document, "document")
-        if "plan" in root:
-            raise TradePlanSemanticError(
-                "Legacy plan.blocks/then.next is removed; use strategy.steps with rules/actions"
-            )
-        _keys(root, {"strategy"}, "document")
-        data = _map(root.get("strategy"), "strategy")
-        _keys(data, {"id", "name", "version", "streams", "positions", "entry",
-                     "steps", "parameters"}, "strategy")
-        raw_steps = _map(data.get("steps"), "strategy.steps")
-        if not raw_steps:
-            raise TradePlanSemanticError("strategy.steps cannot be empty")
+    def _steps(self, value: Any) -> dict[str, StrategyStep]:
+        source = _mapping(value, "strategy.steps")
+        if not source:
+            raise TradePlanSemanticError("strategy.steps: expected at least one step")
         steps: dict[str, StrategyStep] = {}
-        for key, value in raw_steps.items():
-            key = _name(key, "step key")
-            spec = _map(value, f"step {key}")
-            _keys(spec, {"id", "name", "destination", "rules"}, f"step {key}")
-            raw_rules = spec.get("rules")
-            if type(raw_rules) is not list:
-                raise TradePlanSemanticError(f"{key}.rules must be a list")
-            rules = []
-            for idx, raw_rule in enumerate(raw_rules):
-                item = _map(raw_rule, f"{key}.rules[{idx}]")
-                _keys(item, {"id", "name", "when", "actions"}, "rule")
-                if "when" not in item:
-                    raise TradePlanSemanticError(f"{key}.rules[{idx}] is missing when")
-                raw_actions = item.get("actions")
-                if type(raw_actions) is not list or not raw_actions:
-                    raise TradePlanSemanticError(f"{key}.rules[{idx}].actions must be a nonempty list")
+        for key, entry in source.items():
+            key = _text(key, "step key")
+            path = f"strategy.steps.{key}"
+            spec = _mapping(entry, path)
+            _fields(spec, {"id", "name", "destination", "rules"}, path)
+            rules: list[Rule] = []
+            for i, raw_rule in enumerate(
+                _sequence(spec.get("rules"), f"{path}.rules", empty=True)
+            ):
+                rule_path = f"{path}.rules[{i}]"
+                data = _mapping(raw_rule, rule_path)
+                _fields(data, {"id", "name", "when", "actions"}, rule_path)
+                if "when" not in data:
+                    raise TradePlanSemanticError(f"{rule_path}: missing when")
+                actions = tuple(
+                    self.actions.compile(action, path=f"{rule_path}.actions[{j}]")
+                    for j, action in enumerate(
+                        _sequence(data.get("actions"), f"{rule_path}.actions")
+                    )
+                )
                 rules.append(Rule(
-                    condition=self.expressions.compile(item["when"]),
-                    actions=tuple(self.actions.compile(action) for action in raw_actions),
-                    **_optional_metadata(item, f"{key}.rules[{idx}]"),
+                    condition=self.expressions.compile(
+                        data["when"], path=f"{rule_path}.when"
+                    ),
+                    actions=actions,
+                    **_metadata(data, rule_path),
                 ))
             steps[key] = StrategyStep(
-                key=key, rules=tuple(rules),
-                destination=_name(spec["destination"], f"{key}.destination")
-                if "destination" in spec else None,
-                **_optional_metadata(spec, f"step {key}"),
+                key=key,
+                destination=(
+                    _text(spec["destination"], f"{path}.destination")
+                    if "destination" in spec else None
+                ),
+                rules=tuple(rules),
+                **_metadata(spec, path),
             )
-        entry_name = _name(data.get("entry"), "strategy.entry")
-        if entry_name not in steps:
-            raise TradePlanSemanticError(f"Unknown strategy.entry {entry_name!r}")
-        version = data.get("version", 1)
-        _integer(version, "strategy.version")
-        parameters = _map(data.get("parameters", {}), "parameters")
-        strategy = Strategy(
-            id=_name(data.get("id"), "strategy.id"),
-            name=_name(data.get("name"), "strategy.name"),
-            version=version,
-            entry=steps[entry_name], steps=steps,
-            positions=self._positions(data.get("positions")),
+        return steps
+
+    def compile(self, document: Mapping[str, Any]) -> Strategy:
+        root = _mapping(document, "document")
+        if "plan" in root:
+            raise TradePlanSemanticError(
+                "Legacy plan.blocks/then.next is removed; "
+                "use strategy.steps with ordered rules/actions"
+            )
+        _fields(root, {"strategy"}, "document")
+        data = _mapping(root.get("strategy"), "strategy")
+        _fields(
+            data,
+            {"id", "name", "version", "streams", "positions", "entry",
+             "steps", "parameters"},
+            "strategy",
+        )
+        # Complete the hierarchy in declaration order before resolving entry.
+        steps = self._steps(data.get("steps"))
+        entry = _text(data.get("entry"), "strategy.entry")
+        if entry not in steps:
+            raise TradePlanSemanticError(
+                f"strategy.entry: unknown step {entry!r}"
+            )
+        parameters = _mapping(data.get("parameters", {}), "strategy.parameters")
+        return Strategy(
+            id=_text(data.get("id"), "strategy.id"),
+            name=_text(data.get("name"), "strategy.name"),
+            version=_integer(data.get("version", 1), "strategy.version", min_value=0),
             streams=self._streams(data.get("streams", {})),
+            positions=self._positions(data.get("positions")),
+            steps=steps,
+            entry=steps[entry],
             parameters=parameters,
         )
-        return strategy
