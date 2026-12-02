@@ -21,7 +21,6 @@ strategy:
       destination: manage
       rules:
         - repeat: ONCE
-          repeat: ONCE
           when: {op: "*", args: []}
           actions:
             - {action: LOG, message: "hello"}
