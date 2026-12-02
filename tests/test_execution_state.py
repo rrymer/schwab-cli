@@ -1,10 +1,12 @@
 """Network-free event and journal boundary tests."""
+import io
+import json
 import unittest
 from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-from schwab_cli.execution import EventKind, Journal, StrategyEvent, StrategyRunner
+from schwab_cli.execution import EventKind, Journal, StdoutJournal, StrategyEvent, StrategyRunner
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 
 
@@ -44,6 +46,67 @@ def event(**changes):
 class JournalTests(unittest.TestCase):
     def setUp(self):
         self.strategy = YamlDocumentLoader().load(PLAN)
+
+    def test_stdout_journal_writes_json_lines_and_ephemeral_sequences(self):
+        stream = io.StringIO()
+        journal = StdoutJournal(stream)
+        self.assertFalse(journal.durable)
+        first = journal.append(event())
+        second = journal.append(event(kind=EventKind.LOG_EMITTED, data={"message": "hello"}))
+        other = journal.append(event(instance_id="other"))
+        self.assertEqual((first.sequence, second.sequence, other.sequence), (1, 2, 1))
+        self.assertIsNone(event().sequence)
+        lines = [json.loads(line) for line in stream.getvalue().splitlines()]
+        self.assertEqual(len(lines), 3)
+        self.assertEqual(lines[0]["kind"], "ACTION_RESERVED")
+        self.assertEqual(lines[0]["instance_id"], "instance-123")
+        self.assertEqual(lines[0]["data"], {"order": "BUY", "size": 2})
+        self.assertEqual(lines[1]["sequence"], 2)
+        self.assertEqual(lines[2]["sequence"], 1)
+        # The writer has no stable state after a restart.
+        self.assertEqual(StdoutJournal(io.StringIO()).append(event()).sequence, 1)
+
+    def test_runner_can_emit_diagnostic_event_without_pretending_durability(self):
+        stream = io.StringIO()
+        journal = StdoutJournal(stream)
+        runner = StrategyRunner(self.strategy, journal=journal)
+        acknowledged = runner.emit_event(event(kind=EventKind.LOG_EMITTED))
+        self.assertEqual(acknowledged.sequence, 1)
+        self.assertFalse(journal.durable)
+        self.assertEqual(json.loads(stream.getvalue())["kind"], "LOG_EMITTED")
+
+    def test_stdout_writer_fails_on_non_serializable_payload(self):
+        stream = io.StringIO()
+        journal = StdoutJournal(stream)
+        with self.assertRaises(TypeError):
+            journal.append(event(data={"invalid": object()}))
+        with self.assertRaises(ValueError):
+            journal.append(event(data={"invalid": float("nan")}))
+        self.assertEqual(stream.getvalue(), "")
+        self.assertEqual(journal.append(event()).sequence, 1)
+
+    def test_stdout_journal_does_not_acknowledge_output_failure(self):
+        class BrokenStream:
+            def write(self, value):
+                raise OSError("stdout closed")
+
+            def flush(self):
+                pass
+
+        journal = StdoutJournal(BrokenStream())
+        with self.assertRaisesRegex(OSError, "stdout closed"):
+            journal.append(event())
+
+    def test_diagnostic_journal_cannot_authorize_order_submission(self):
+        from schwab_cli.tradeplans.core import Buy, OrderKind, OrderSpec, TimeInForce
+        stream = io.StringIO()
+        factory = Mock()
+        runner = StrategyRunner(self.strategy, journal=StdoutJournal(stream), order_factory=factory)
+        action = Buy(target="shares", sizing=1, order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY))
+        with self.assertRaisesRegex(RuntimeError, "Diagnostic journal cannot authorize"):
+            runner.process_order(action)
+        factory.assert_not_called()
+        self.assertEqual(stream.getvalue(), "")
 
     def test_cannot_instantiate_unimplemented_journal(self):
         with self.assertRaises(TypeError):
