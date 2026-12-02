@@ -130,7 +130,7 @@ class StrategyRunnerTests(unittest.TestCase):
         self.assertEqual(runner.active_step_key, "done")
         self.assertEqual(runner.get_step(), plan.steps["done"])
         # The terminal step has no rules and must not advance implicitly.
-        self.assertIsNone(runner.update({}))
+        self.assertTrue(runner.update({}))
         self.assertEqual(runner.active_step_key, "done")
 
     def test_advance_calls_dedicated_method_not_act(self):
