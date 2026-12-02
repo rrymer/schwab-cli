@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import logging
+import math
 import time
+from decimal import Decimal
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Cancel, Log, Repeat, Rule, Strategy, StrategyStep, Trade
+from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
+from .order_request import OrderRequest
 
 
 class StrategyRunner:
@@ -32,7 +35,7 @@ class StrategyRunner:
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
-        order_factory: Callable[[Trade | Cancel], Any] | None = None,
+        order_factory: Callable[[OrderRequest], Any] | None = None,
         poll_seconds: float = 5.0,
     ) -> None:
         if not isinstance(strategy, Strategy):
@@ -117,17 +120,60 @@ class StrategyRunner:
             raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
 
     def build_order(self, action: Trade | Cancel) -> Any:
-        """Create an order handle from the configured execution adapter.
+        """Resolve immutable strategy intent and delegate to the selected broker.
 
-        Production adapters must provide durable SQLite reservation and broker
-        correlation. No default live adapter is provided at this stage.
+        No dynamic imports or direct broker calls occur here. The injected
+        factory is an approved runtime dependency, not a class name loaded
+        from a strategy document. A concrete order still requires a durable
+        reserve() implementation before process_order() can submit it.
         """
+        if not isinstance(action, (Trade, Cancel)):
+            raise TypeError("build_order requires Trade or Cancel")
         if self.order_factory is None:
             raise NotImplementedError(
                 f"Cannot execute {action.verb}: SQLite reservations, repeat "
                 "eligibility and broker reconciliation are not implemented"
             )
-        return self.order_factory(action)
+        position = self.strategy.positions.get(action.target)
+        if position is None:
+            raise ValueError(f"Undeclared order target: {action.target!r}")
+
+        if isinstance(action, Cancel):
+            request = OrderRequest(
+                action=action, position=position, cancel_scope=action.scope,
+            )
+        else:
+            if isinstance(action, (Buy, Sell)) and not isinstance(position, EquityPosition):
+                raise ValueError(f"{action.verb} requires an equity position")
+            if isinstance(action, Open) and not isinstance(position, OptionsPosition):
+                raise ValueError("OPEN requires an options position")
+            quantity = action.sizing if action.sizing is not None else action.quantity
+            if isinstance(action, (Buy, Sell, Open)) and quantity is None:
+                raise ValueError(f"{action.verb} requires explicit sizing")
+
+            def resolve_price(expression: Any) -> Decimal | None:
+                if expression is None:
+                    return None
+                value = self.evaluator.evaluate(expression, self._context or {})
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise PlanConditionError("Order price must be a finite positive number")
+                return Decimal(str(value))
+
+            request = OrderRequest(
+                action=action,
+                position=position,
+                quantity=quantity,
+                kind=action.order.kind,
+                tif=action.order.tif,
+                limit_price=resolve_price(action.order.limit_price),
+                stop_price=resolve_price(action.order.stop_price),
+                price_effect=action.order.price_effect,
+            )
+
+        order = self.order_factory(request)
+        if order is None:
+            raise TypeError("Order factory returned no concrete order")
+        return order
 
     def wait(self) -> None:
         """Wait between broker status polls; replaceable in deterministic tests."""
