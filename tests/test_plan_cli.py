@@ -24,7 +24,6 @@ strategy:
       destination: done
       rules:
         - repeat: ONCE
-          repeat: ONCE
           when: true
           actions:
             - {action: BUY, target: shares, sizing: 1,
