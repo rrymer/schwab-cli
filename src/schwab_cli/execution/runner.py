@@ -10,7 +10,7 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Rule, Strategy, StrategyStep
+from ..tradeplans.core import Action, Advance, Rule, Strategy, StrategyStep
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator
 
 
@@ -82,6 +82,21 @@ class StrategyRunner:
             "eligibility and broker reconciliation are not implemented"
         )
 
+    def advance_step(self) -> None:
+        """Advance to the declared destination after durable confirmation.
+
+        The active pointer cannot change until STEP_ADVANCED is committed
+        and outstanding broker effects have been reconciled. This safety
+        boundary is not yet implemented.
+        """
+        step = self.get_step()
+        if step.destination is None:
+            raise ValueError(f"Step {step.key!r} has no destination")
+        raise NotImplementedError(
+            "Cannot advance step: SQLite STEP_ADVANCED journaling and "
+            "broker reconciliation are not implemented"
+        )
+
     def update(self, context: Mapping[str, Any] | None = None) -> None:
         """Make one finite, sequential pass through the active step."""
         if context is None:
@@ -97,6 +112,9 @@ class StrategyRunner:
             if rule is not None:
                 actions = self.get_actions(rule)
                 for action in actions:
-                    self.act(action)
+                    if isinstance(action, Advance):
+                        self.advance_step()
+                    else:
+                        self.act(action)
         finally:
             self._context = None
