@@ -97,8 +97,6 @@ class StdoutJournal(Journal):
     or reconstructing strategy state.
     """
 
-    durable = False
-
     def __init__(self, stream: TextIO | None = None) -> None:
         self.stream = stream
         self._sequences: dict[str, int] = {}
