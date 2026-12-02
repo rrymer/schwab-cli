@@ -16,7 +16,7 @@ def equity_plan(*, manage_rules=None, steps=None):
     symbol = Equity("XYZ")
     position = EquityPosition(alias="short_xyz", symbol=symbol)
     if steps is None:
-        manage = StrategyStep(key="manage", rules=tuple(manage_rules if manage_rules is not None else (rule(Log(message="noop", repeat=Repeat.ONCE)),)), destination="done")
+        manage = StrategyStep(key="manage", rules=tuple(manage_rules if manage_rules is not None else (rule(Log(message="noop")),)), destination="done")
         done = StrategyStep(key="done", rules=())
         steps = {"manage": manage, "done": done}
     return Strategy(
@@ -25,8 +25,8 @@ def equity_plan(*, manage_rules=None, steps=None):
     )
 
 
-def rule(*actions, rid=None, name=None):
-    return Rule(condition=Literal(True), actions=actions, id=rid, name=name)
+def rule(*actions, rid=None, name=None, repeat=Repeat.ONCE):
+    return Rule(condition=Literal(True), actions=actions, repeat=repeat, id=rid, name=name)
 
 
 def market():
@@ -66,14 +66,14 @@ class CoreContractTests(unittest.TestCase):
 
     def test_rules_are_ordered_and_optional_numeric_ids_validate_without_reordering(self):
         good = equity_plan(manage_rules=(
-            rule(Log(message="first", repeat=Repeat.ONCE), rid=10, name="first"),
-            rule(Log(message="second", repeat=Repeat.ONCE), rid=20, name="second"),
+            rule(Log(message="first"), rid=10, name="first"),
+            rule(Log(message="second"), rid=20, name="second"),
         ))
         assert good.validate_rules().valid
         assert [r.name for r in good.steps["manage"].rules] == ["first", "second"]
         bad = equity_plan(manage_rules=(
-            rule(Log(message="first", repeat=Repeat.ONCE), rid=20, name="same"),
-            rule(Log(message="second", repeat=Repeat.ONCE), rid=10, name="same"),
+            rule(Log(message="first"), rid=20, name="same"),
+            rule(Log(message="second"), rid=10, name="same"),
         ))
         errors = " ".join(bad.validate_rules().errors)
         assert "increase" in errors and "duplicate names" in errors
@@ -81,8 +81,8 @@ class CoreContractTests(unittest.TestCase):
 
     def test_implicit_and_explicit_id_collision_is_detected(self):
         r = rule(
-            Log(message="a", repeat=Repeat.ONCE, id=1),
-            Log(message="b", repeat=Repeat.ONCE),
+            Log(message="a", id=1),
+            Log(message="b"),
         )
         report = equity_plan(manage_rules=(r,)).validate_rules()
         assert not report.valid
@@ -91,28 +91,28 @@ class CoreContractTests(unittest.TestCase):
 
     def test_day_limit_once_is_a_validation_error_but_on_false_is_valid(self):
         invalid = equity_plan(manage_rules=(
-            rule(Close(target="short_xyz", order=limit(TimeInForce.DAY), repeat=Repeat.ONCE)),
+            rule(Close(target="short_xyz", order=limit(TimeInForce.DAY))),
         ))
         assert "LIMIT + DAY + ONCE" in " ".join(invalid.validate_rules().errors)
         valid = equity_plan(manage_rules=(
-            rule(Close(target="short_xyz", order=limit(TimeInForce.DAY), repeat=Repeat.ON_FALSE)),
+            rule(Close(target="short_xyz", order=limit(TimeInForce.DAY))),
         ))
         assert valid.validate_rules().valid
         assert equity_plan(manage_rules=(
-            rule(Close(target="short_xyz", order=market(), repeat=Repeat.ONCE)),
+            rule(Close(target="short_xyz", order=market())),
         )).validate_rules().valid
 
 
     def test_action_targets_must_reference_declared_positions(self):
         plan = equity_plan(manage_rules=(
-            rule(Cancel(target="unknown", repeat=Repeat.ONCE)),
+            rule(Cancel(target="unknown")),
         ))
         assert "undeclared position" in " ".join(plan.validate_rules().errors)
 
 
     def test_advance_must_be_last_and_only_with_destination(self):
         with self.assertRaisesRegex(ValueError, "final action"):
-            rule(Advance(), Log(message="late", repeat=Repeat.ONCE))
+            rule(Advance(), Log(message="late"))
         with self.assertRaisesRegex(ValueError, "requires a destination"):
             StrategyStep(key="done", rules=(rule(Advance()),))
 
@@ -130,7 +130,7 @@ class CoreContractTests(unittest.TestCase):
             OptionLeg(contract=option("SPXW_5950P", "5950"), side=LegSide.BUY),
         ))
         enter = StrategyStep(key="enter", rules=(
-            rule(Open(target="credit", sizing=1, repeat=Repeat.ONCE,
+            rule(Open(target="credit", sizing=1,
                       order=OrderSpec(kind=OrderKind.LIMIT, tif=TimeInForce.GTC,
                                       limit_price=Literal(5), price_effect=PriceEffect.CREDIT))),
         ))
