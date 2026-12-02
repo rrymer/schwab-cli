@@ -89,6 +89,32 @@ class Journal(ABC):
         raise NotImplementedError
 
 
+def append_checked(journal: Journal, event: StrategyEvent) -> StrategyEvent:
+    """Append and validate the journal's acknowledgment (durability is separate).
+
+    Both runner and concrete orders use this boundary. A diagnostic journal
+    may acknowledge output, but it cannot authorize external broker effects.
+    """
+    if not isinstance(event, StrategyEvent):
+        raise TypeError("emit_event requires a StrategyEvent")
+    if journal is None:
+        raise RuntimeError("No execution journal configured")
+    committed = journal.append(event)
+    if (
+        not isinstance(committed, StrategyEvent)
+        or committed.sequence is None
+        or committed.instance_id != event.instance_id
+        or committed.definition_hash != event.definition_hash
+        or committed.kind is not event.kind
+        or committed.action_path != event.action_path
+        or committed.invocation_id != event.invocation_id
+        or committed.step_key != event.step_key
+        or dict(committed.data) != dict(event.data)
+    ):
+        raise RuntimeError("Journal did not acknowledge the expected event")
+    return committed
+
+
 class StdoutJournal(Journal):
     """Diagnostic newline-delimited JSON stream, NEVER a durable order journal.
 
