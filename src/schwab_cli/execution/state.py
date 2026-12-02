@@ -7,11 +7,13 @@ This module deliberately does not pretend to implement SQLite persistence.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+import json
+import sys
 from datetime import datetime, timezone
 from enum import Enum
 from types import MappingProxyType
-from typing import Any, Mapping
+from typing import Any, Mapping, TextIO
 
 
 class EventKind(str, Enum):
@@ -77,7 +79,49 @@ class Journal(ABC):
     an event, since callers can use that acknowledgment to authorize trades.
     """
 
+    durable: bool = False
+
     @abstractmethod
     def append(self, event: StrategyEvent) -> StrategyEvent:
         """Commit an event and return it with an assigned sequence."""
         raise NotImplementedError
+
+
+class StdoutJournal(Journal):
+    """Diagnostic newline-delimited JSON stream, NEVER a durable order journal.
+
+    The sequence counter is local to this process and disappears on restart.
+    Use only for observing/testing decisions, not for authorizing broker calls
+    or reconstructing strategy state.
+    """
+
+    durable = False
+
+    def __init__(self, stream: TextIO | None = None) -> None:
+        self.stream = stream
+        self._sequences: dict[str, int] = {}
+
+    def append(self, event: StrategyEvent) -> StrategyEvent:
+        if not isinstance(event, StrategyEvent):
+            raise TypeError("append requires StrategyEvent")
+        if event.sequence is not None:
+            raise ValueError("StdoutJournal assigns its own ephemeral sequence")
+
+        sequence = self._sequences.get(event.instance_id, 0) + 1
+        emitted = replace(event, sequence=sequence)
+        message = json.dumps({
+            "occurred_at": emitted.occurred_at.isoformat(),
+            "instance_id": emitted.instance_id,
+            "definition_hash": emitted.definition_hash,
+            "sequence": sequence,
+            "kind": emitted.kind.value,
+            "step_key": emitted.step_key,
+            "action_path": emitted.action_path,
+            "invocation_id": emitted.invocation_id,
+            "data": dict(emitted.data),
+        }, allow_nan=False, separators=(",", ":"))
+        stream = self.stream if self.stream is not None else sys.stdout
+        stream.write(message + "\n")
+        stream.flush()
+        self._sequences[event.instance_id] = sequence
+        return emitted
