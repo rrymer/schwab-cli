@@ -3,7 +3,7 @@
 import unittest
 
 from schwab_cli.execution import StrategyRunner
-from schwab_cli.tradeplans.core import Order, OrderStatus
+from schwab_cli.tradeplans.core import Cancel, Order, OrderStatus
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 
 
@@ -115,6 +115,34 @@ class OrderProcessingTests(unittest.TestCase):
                 self.assertFalse(runner.process_order(self.action))
                 self.assertEqual(order.events[-1], "closed")
                 self.assertFalse(runner.suspended)
+
+    def test_cancel_action_succeeds_only_on_confirmed_canceled_status(self):
+        action = Cancel(target="shares")
+        order = FakeOrder(["PENDING_CANCEL", "CANCELED"])
+        runner = self.runner(order)
+        self.assertTrue(runner.process_order(action))
+        self.assertEqual(order.events, [
+            "reserve", "submit",
+            "get_status", ("record", OrderStatus.PENDING_CANCEL), "wait",
+            "get_status", ("record", OrderStatus.CANCELED), "closed",
+        ])
+        self.assertFalse(runner.suspended)
+
+    def test_cancel_does_not_report_success_if_target_fills_or_expires(self):
+        action = Cancel(target="shares")
+        for status, final_event in (("FILLED", "filled"), ("EXPIRED", "closed")):
+            with self.subTest(status=status):
+                order = FakeOrder([status])
+                runner = self.runner(order)
+                self.assertFalse(runner.process_order(action))
+                self.assertEqual(order.events[-1], final_event)
+                self.assertFalse(runner.suspended)
+
+    def test_cancel_rejection_is_not_success(self):
+        action = Cancel(target="shares")
+        order = FakeOrder(["REJECTED"])
+        self.assertFalse(self.runner(order).process_order(action))
+        self.assertEqual(order.events[-1], "rejected")
 
     def test_submission_uncertainty_suspends_without_retry(self):
         order = FakeOrder([], fail_submit=True)
