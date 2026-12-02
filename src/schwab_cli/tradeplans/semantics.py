@@ -134,7 +134,7 @@ class ActionCompiler:
     """Marshal only supported, stateless Action definitions."""
 
     _TRADES = {"BUY": Buy, "SELL": Sell, "OPEN": Open, "CLOSE": Close}
-    _ACTION_FIELDS = {"action", "id", "name", "repeat"}
+    _ACTION_FIELDS = {"action", "id", "name"}
     _TRADE_FIELDS = _ACTION_FIELDS | {"target", "order", "sizing", "quantity"}
 
     def __init__(self, expressions: ExpressionCompiler | None = None):
@@ -171,10 +171,7 @@ class ActionCompiler:
             _fields(data, {"action"}, path)
             return Advance()
 
-        if "repeat" not in data:
-            raise TradePlanSemanticError(f"{path}: {verb} requires explicit repeat")
         metadata = _metadata(data, path)
-        metadata["repeat"] = _enum(Repeat, data["repeat"], f"{path}.repeat")
 
         if verb in self._TRADES:
             _fields(data, self._TRADE_FIELDS, path)
@@ -304,7 +301,9 @@ class StrategyCompiler:
             ):
                 rule_path = f"{path}.rules[{i}]"
                 data = _mapping(raw_rule, rule_path)
-                _fields(data, {"id", "name", "when", "actions"}, rule_path)
+                _fields(data, {"id", "name", "when", "repeat", "actions"}, rule_path)
+                if "repeat" not in data:
+                    raise TradePlanSemanticError(f"{rule_path}: rule requires explicit repeat")
                 if "when" not in data:
                     raise TradePlanSemanticError(f"{rule_path}: missing when")
                 actions = tuple(
@@ -318,6 +317,7 @@ class StrategyCompiler:
                         data["when"], path=f"{rule_path}.when"
                     ),
                     actions=actions,
+                    repeat=_enum(Repeat, data["repeat"], f"{rule_path}.repeat"),
                     **_metadata(data, rule_path),
                 ))
             steps[key] = StrategyStep(

@@ -1,11 +1,11 @@
-"""Tests for typed, stateless action declarations and their YAML compiler."""
+"""Tests for stateless action declarations with repetition owned by Rules."""
 import unittest
 from dataclasses import FrozenInstanceError
 
 from schwab_cli.tradeplans.contracts import Literal, Reference
 from schwab_cli.tradeplans.core import (
     Action, Advance, Buy, Cancel, CancelScope, Close, Log, Open,
-    OrderKind, OrderSpec, PriceEffect, Repeat, Sell, TimeInForce, Trade,
+    OrderKind, OrderSpec, Sell, TimeInForce, Trade,
 )
 from schwab_cli.tradeplans.semantics import (
     ActionCompiler, ExpressionCompiler, TradePlanSemanticError,
@@ -23,12 +23,11 @@ class ActionTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             Action()
         with self.assertRaises(TypeError):
-            Trade(target="short", order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY),
-                  repeat=Repeat.ONCE)
-        buy = self.action("BUY", target="short", sizing=100, repeat="ONCE")
+            Trade(target="short", order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY))
+        buy = self.action("BUY", target="short", sizing=100)
         self.assertIsInstance(buy, Buy)
         self.assertEqual(buy.verb, "BUY")
-        self.assertIs(buy.repeat, Repeat.ONCE)
+        self.assertFalse(hasattr(buy, "repeat"))
         with self.assertRaises(FrozenInstanceError):
             buy.target = "different"
 
@@ -41,7 +40,7 @@ class ActionTests(unittest.TestCase):
             if name == "OPEN":
                 kwargs["order"] = {"type": "LIMIT", "tif": "GTC",
                                    "limit_price": 5, "price_effect": "CREDIT"}
-            value = self.action(name, id=10, name="test", repeat="ONCE", **kwargs)
+            value = self.action(name, id=10, name="test", **kwargs)
             self.assertIsInstance(value, expected)
             self.assertEqual((value.id, value.name), (10, "test"))
 
@@ -52,42 +51,39 @@ class ActionTests(unittest.TestCase):
             with self.subTest(extra=extra), self.assertRaises(TradePlanSemanticError):
                 self.action("ADVANCE", **extra)
 
-    def test_repeat_is_mandatory_for_every_other_action(self):
+    def test_repeat_is_not_allowed_on_actions(self):
         for data in (
-            {"action": "BUY", "target": "short", "sizing": 1},
-            {"action": "LOG", "message": "hello"},
-            {"action": "CANCEL", "target": "short"},
+            {"action": "BUY", "target": "short", "sizing": 1, "repeat": "ONCE"},
+            {"action": "LOG", "message": "hello", "repeat": "ALWAYS"},
+            {"action": "CANCEL", "target": "short", "repeat": "ON_FALSE"},
         ):
             with self.subTest(data=data), self.assertRaisesRegex(
-                TradePlanSemanticError, "requires explicit repeat"
+                TradePlanSemanticError, "unsupported fields"
             ):
                 self.compiler.compile(data)
 
-    def test_limit_day_once_is_valid_syntax_but_invalid_strategy(self):
+    def test_order_syntax_is_independent_of_rule_repeat(self):
         action = self.action(
-            "CLOSE", target="short", repeat="ONCE",
+            "CLOSE", target="short",
             order={"type": "LIMIT", "tif": "DAY", "limit_price": 102},
         )
         self.assertEqual(action.order.kind, OrderKind.LIMIT)
         self.assertEqual(action.order.limit_price, Literal(102))
-        self.assertEqual(action.repeat, Repeat.ONCE)
+        self.assertFalse(hasattr(action, "repeat"))
 
     def test_position_scoped_cancel(self):
-        cancel = self.action(
-            "CANCEL", target="short", scope="PLAN_POSITION", repeat="ON_FALSE"
-        )
+        cancel = self.action("CANCEL", target="short", scope="PLAN_POSITION")
         self.assertEqual(cancel.scope, CancelScope.PLAN_POSITION)
 
     def test_malformed_action_and_order_are_rejected(self):
         invalid = (
-            {"action": "RESIZE", "target": "short", "repeat": "ONCE"},
-            {"action": "BUY", "target": "short", "sizing": -2, "repeat": "ONCE"},
-            {"action": "CLOSE", "target": "short", "repeat": "ONCE",
+            {"action": "RESIZE", "target": "short"},
+            {"action": "BUY", "target": "short", "sizing": -2},
+            {"action": "CLOSE", "target": "short",
              "order": {"type": "LIMIT", "tif": "DAY"}},
-            {"action": "CLOSE", "target": "short", "repeat": "ONCE",
+            {"action": "CLOSE", "target": "short",
              "order": {"type": "MARKET", "limit_price": 10}},
-            {"action": "BUY", "target": "short", "sizing": 1,
-             "repeat": "ONCE", "id": "x"},
+            {"action": "BUY", "target": "short", "sizing": 1, "id": "x"},
         )
         for data in invalid:
             with self.subTest(data=data), self.assertRaises((ValueError, TypeError)):

@@ -16,7 +16,7 @@ dependencies = [
 ]
 
 [project.scripts]
-schwab = "schwab_cli.cli:main"
+schwab = "schwab_cli.main:main"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/schwab_cli"]

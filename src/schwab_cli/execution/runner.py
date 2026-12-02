@@ -1,0 +1,234 @@
+"""Linear StrategyRunner orchestration using Monitor predicate semantics.
+
+Broker execution is intentionally blocked until the SQLite journal can
+reserve each action before any external side effect.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Mapping
+import logging
+import time
+from typing import Any
+
+from ..tradeplans.contracts import ConditionEvaluator
+from ..tradeplans.core import Action, Advance, Cancel, Log, Repeat, Rule, Strategy, StrategyStep, Trade
+from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
+
+
+class StrategyRunner:
+    """One synchronous, stateful strategy instance.
+
+    Startup supplies the recovered active step. The update flow mirrors the
+    declarative strategy: step -> rule -> actions -> act. Subclasses may
+    override act() for offline testing. The base implementation fails closed
+    because durable reservations and broker reconciliation are not yet wired.
+    """
+
+    def __init__(
+        self,
+        strategy: Strategy,
+        *,
+        observations: Callable[[], Mapping[str, Any]] | None = None,
+        evaluator: ConditionEvaluator | None = None,
+        active_step_key: str | None = None,
+        order_factory: Callable[[Trade | Cancel], Any] | None = None,
+        poll_seconds: float = 5.0,
+    ) -> None:
+        if not isinstance(strategy, Strategy):
+            raise TypeError("strategy must be a Strategy")
+        strategy.validate_rules(check_style=False).raise_for_errors()
+        resolved_step = strategy.entry.key if active_step_key is None else active_step_key
+        if resolved_step not in strategy.steps:
+            raise ValueError(f"Unknown active step: {resolved_step}")
+        self.strategy = strategy
+        self.active_step_key = resolved_step
+        self._observation_source = observations or (lambda: schwab_snapshot(self.strategy))
+        self.evaluator = evaluator or SnapshotConditionEvaluator()
+        self.order_factory = order_factory
+        if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
+            raise ValueError("poll_seconds must be between 0 and 3600")
+        self.poll_seconds = float(poll_seconds)
+        self.suspended = False
+        self.suspend_reason: str | None = None
+        # Transient rule eligibility only. Startup must restore this from SQLite
+        # before any live broker submission can be enabled.
+        self._invoked_rules: set[tuple[str, int]] = set()
+        self._rearmed_rules: set[tuple[str, int]] = set()
+        self._context: Mapping[str, Any] | None = None
+
+    def update_stream(self) -> None:
+        """Refresh this runner's observation context before rule evaluation.
+
+        Uses the shared read-only Monitor snapshot adapter until a richer
+        execution observation source is implemented. This alone does not
+        establish broker order or position ownership for live trading.
+        """
+        context = self._observation_source()
+        if not isinstance(context, Mapping):
+            raise TypeError("observation context must be a mapping")
+        self._context = context
+
+    def get_step(self) -> StrategyStep:
+        """Return the active step, restored by startup or explicitly selected."""
+        return self.strategy.steps[self.active_step_key]
+
+    def evaluate_rules(self, step: StrategyStep) -> Rule | None:
+        """Return the first eligible true rule, evaluating every predicate.
+
+        ONCE disarms after its first invocation; ON_FALSE requires a new
+        observed false before rearming; ALWAYS may run on every true sample.
+        These flags are currently in-memory only.
+        """
+        if self._context is None:
+            raise RuntimeError("evaluate_rules requires an active update snapshot")
+        first: Rule | None = None
+        for index, rule in enumerate(step.rules):
+            outcome = self.evaluator.evaluate(rule.condition, self._context)
+            if type(outcome) is not bool:
+                raise PlanConditionError(
+                    f"WHEN in {step.key} rule[{index}] did not evaluate to a boolean"
+                )
+            key = (step.key, index)
+            if not outcome:
+                if rule.repeat is Repeat.ON_FALSE and key in self._invoked_rules:
+                    self._rearmed_rules.add(key)
+                continue
+            eligible = (
+                rule.repeat is Repeat.ALWAYS
+                or key not in self._invoked_rules
+                or (rule.repeat is Repeat.ON_FALSE and key in self._rearmed_rules)
+            )
+            if first is None and eligible:
+                first = rule
+        return first
+
+    def get_actions(self, rule: Rule) -> tuple[Action, ...]:
+        """Return ordered definitions; repeat eligibility is not wired yet."""
+        return rule.actions
+
+    def act(self, action: Action) -> None:
+        """Dispatch an action; keep order handling out of the strategy loop."""
+        if isinstance(action, (Trade, Cancel)):
+            self.process_order(action)
+        elif isinstance(action, Log):
+            self.process_log(action)
+        else:
+            raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
+
+    def build_order(self, action: Trade | Cancel) -> Any:
+        """Create an order handle from the configured execution adapter.
+
+        Production adapters must provide durable SQLite reservation and broker
+        correlation. No default live adapter is provided at this stage.
+        """
+        if self.order_factory is None:
+            raise NotImplementedError(
+                f"Cannot execute {action.verb}: SQLite reservations, repeat "
+                "eligibility and broker reconciliation are not implemented"
+            )
+        return self.order_factory(action)
+
+    def wait(self) -> None:
+        """Wait between broker status polls; replaceable in deterministic tests."""
+        time.sleep(self.poll_seconds)
+
+    def suspend(self, reason: str) -> None:
+        """Block further strategy updates after an uncertain order outcome."""
+        self.suspended = True
+        self.suspend_reason = reason
+
+    def process_order(self, action: Trade | Cancel) -> bool:
+        """Reserve, submit, and synchronously reconcile one order.
+
+        The injected handle owns durable event writes and broker status
+        normalization. Neither a submission response nor a timeout proves a
+        fill or a rejection. Never retry an ambiguous submission.
+        """
+        order = self.build_order(action)
+        order.reserve()  # Must durably commit before ANY broker request.
+
+        try:
+            order.submit()
+            while True:
+                status = order.get_status()
+                order.record_status(status)
+
+                if status == "FILLED":
+                    order.filled()
+                    return True
+                if status == "REJECTED":
+                    order.rejected()
+                    return False
+                if status in {"CANCELED", "EXPIRED"}:
+                    order.closed()
+                    return False
+                if status not in {
+                    "NEW", "PENDING_ACTIVATION", "WORKING",
+                    "PARTIALLY_FILLED", "PENDING_CANCEL",
+                }:
+                    raise RuntimeError(f"Unrecognized order status: {status!r}")
+                self.wait()
+        except Exception as exc:
+            self.suspend(f"Unresolved {action.verb} {action.target}: {exc}")
+            raise
+
+
+    def process_log(self, action: Log) -> None:
+        """Emit a log action (repeat eligibility is not implemented yet)."""
+        logging.getLogger(__name__).info("%s: %s", self.strategy.id, action.message)
+
+    def advance_step(self) -> None:
+        """Move to the active step's declared destination in memory.
+
+        This is only an in-memory transition while trading is disabled.
+        Before live execution, the transition must be reconciled and
+        STEP_ADVANCED durably committed prior to changing this pointer.
+        """
+        step = self.get_step()
+        destination = step.destination
+        if destination is None:
+            raise ValueError(f"Step {step.key!r} has no destination")
+        if destination not in self.strategy.steps:
+            raise ValueError(f"Unknown destination step: {destination!r}")
+        self.active_step_key = destination
+
+    def update(self, context: Mapping[str, Any] | None = None) -> bool:
+        """Run one sequential pass. Return True if already at a terminal step.
+
+        `context` is an optional test-only override; normal operation obtains
+        fresh observations through update_stream().
+        """
+        if self.suspended:
+            raise RuntimeError(f"Strategy suspended: {self.suspend_reason}")
+        step = self.get_step()
+        if step.is_terminal:
+            return True
+        self._context = None
+        try:
+            if context is None:
+                self.update_stream()
+            else:
+                if not isinstance(context, Mapping):
+                    raise TypeError("observation context must be a mapping")
+                self._context = context
+
+            rule = self.evaluate_rules(step)
+            if rule is not None:
+                # Consume the whole rule before the first action; an interrupted
+                # sequence must not be replayed blindly on the next update.
+                rule_key = (step.key, next(
+                    i for i, candidate in enumerate(step.rules) if candidate is rule
+                ))
+                self._invoked_rules.add(rule_key)
+                self._rearmed_rules.discard(rule_key)
+                actions = self.get_actions(rule)
+                for action in actions:
+                    if isinstance(action, Advance):
+                        self.advance_step()
+                    else:
+                        self.act(action)
+        finally:
+            self._context = None
+        # An ADVANCE to a terminal step is observed on the next update().
+        return False

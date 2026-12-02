@@ -91,9 +91,10 @@ strategy:
     enter:
       destination: done
       rules:
-        - when: {op: '*'}
+        - repeat: ONCE
+          when: {op: '*'}
           actions:
-            - {action: OPEN, target: put_spread, sizing: 1, repeat: ONCE,
+            - {action: OPEN, target: put_spread, sizing: 1,
                order: {type: LIMIT, tif: GTC, limit_price: 5, price_effect: CREDIT}}
     done:
       rules: []
