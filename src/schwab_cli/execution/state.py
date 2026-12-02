@@ -1,8 +1,7 @@
-"""Execution event contract and durable journal boundary.
+"""Execution event contracts, diagnostic output, and journal boundary.
 
-Events describe decisions and observations. Only a concrete Journal can
-assign a durable per-instance sequence and confirm that a write committed.
-This module deliberately does not pretend to implement SQLite persistence.
+StdoutJournal is explicitly non-durable. A future SQLiteJournal must commit
+events and order reservations atomically before broker side effects.
 """
 from __future__ import annotations
 
@@ -72,18 +71,21 @@ class StrategyEvent:
 
 
 class Journal(ABC):
-    """Durable append-only journal contract; SQLite implementation pending.
+    """Append-only event sink; implementations declare durability explicitly.
 
-    append() must return only after its event and associated required writes
-    are durably committed. A missing implementation must never acknowledge
-    an event, since callers can use that acknowledgment to authorize trades.
+    A diagnostic implementation can acknowledge output, not persistence.
+    Production execution requires durable=True and atomic reservation writes;
+    an append acknowledgment alone never authorizes a broker request.
     """
 
     durable: bool = False
 
     @abstractmethod
     def append(self, event: StrategyEvent) -> StrategyEvent:
-        """Commit an event and return it with an assigned sequence."""
+        """Append an event and return it with an assigned sequence.
+
+        Non-durable journals assign only ephemeral sequences.
+        """
         raise NotImplementedError
 
 
