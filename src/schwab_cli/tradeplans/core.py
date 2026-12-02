@@ -348,6 +348,26 @@ class Strategy:
             raise TypeError("streams must be Stream instances")
         if len({stream.alias for stream in self.streams}) != len(self.streams):
             raise ValueError("duplicate stream aliases")
+        if not self.entry.rules:
+            raise ValueError("entry cannot be a terminal step")
+        # The topology is acyclic. Unreachable declarations are allowed.
+        visited: set[str] = set()
+        active: set[str] = set()
+
+        def walk(key: str) -> None:
+            if key in active:
+                raise ValueError(f"cycle in strategy steps at {key!r}")
+            if key in visited:
+                return
+            active.add(key)
+            destination = self.steps[key].destination
+            if destination is not None:
+                walk(destination)
+            active.remove(key)
+            visited.add(key)
+
+        for key in self.steps:
+            walk(key)
 
     def validate_rules(self) -> ValidationReport:
         """Optional author-facing checks; never reorder execution."""
@@ -376,7 +396,34 @@ class Strategy:
                         errors.append(f"{path}: entry action requires sizing")
                     if isinstance(action, Close) and action.sizing is not None:
                         errors.append(f"{path}: CLOSE uses quantity, not sizing")
+        # Reference paths are statically checked, not resolved from the broker.
+        stream_aliases = {stream.alias for stream in self.streams}
+        for step in steps:
+            for rule_index, rule in enumerate(step.rules):
+                for reference in rule.condition.references():
+                    parts = reference.split(".")
+                    if len(parts) == 3 and parts[0] == "positions":
+                        alias, attribute = parts[1:]
+                        position = self.positions.get(alias)
+                        valid_attributes = {"quantity", "is_flat", "pnl", "market_value"}
+                        if (position is None or attribute not in valid_attributes):
+                            errors.append(
+                                f"{step.key}.rule[{rule_index}]: unknown position reference {reference!r}"
+                            )
+                    elif len(parts) == 2 and parts[0] in stream_aliases:
+                        if parts[1] not in {"close", "ask", "bid", "mark"}:
+                            errors.append(
+                                f"{step.key}.rule[{rule_index}]: unknown stream field {reference!r}"
+                            )
+                    else:
+                        errors.append(
+                            f"{step.key}.rule[{rule_index}]: unknown reference {reference!r}"
+                        )
         return ValidationReport(tuple(errors))
+
+    def __str__(self) -> str:
+        from .formatting import format_strategy
+        return format_strategy(self)
 
 class DocumentLoader(ABC):
     """Marshals source text to the immutable v2 Strategy; never uses a broker."""
