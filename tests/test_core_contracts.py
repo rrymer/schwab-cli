@@ -128,7 +128,7 @@ def test_option_position_uses_contracts_and_preserves_ratios():
         OptionLeg(contract=option("SPXW_5950P", "5950"), side=LegSide.BUY),
     ))
     enter = StrategyStep(key="enter", rules=(
-        rule(Open(target="credit", quantity=1, repeat=Repeat.ONCE,
+        rule(Open(target="credit", sizing=1, repeat=Repeat.ONCE,
                   order=OrderSpec(kind=OrderKind.LIMIT, tif=TimeInForce.GTC,
                                   limit_price=Literal(5), price_effect=PriceEffect.CREDIT))),
     ))
