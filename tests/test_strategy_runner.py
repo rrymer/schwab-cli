@@ -193,10 +193,10 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_nonterminal_step_returns_false_and_terminal_is_true(self):
         runner = RecordingRunner(self.strategy)
-        self.assertFalse(runner.step.is_terminal)
+        self.assertFalse(runner.get_step().is_terminal)
         self.assertFalse(runner.update({"spy.close": 450}))
         runner.advance_step()
-        self.assertTrue(runner.step.is_terminal)
+        self.assertTrue(runner.get_step().is_terminal)
         self.assertTrue(runner.update())  # Terminal requires no market snapshot.
         self.assertEqual(runner.actions, [])
 
