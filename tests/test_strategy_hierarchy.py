@@ -168,13 +168,12 @@ class StrategyHierarchyTests(unittest.TestCase):
 
 
     def test_parser_rejects_missing_repeat_without_inference(self):
-        source = SHORT.replace("sizing: 100", "sizing: 100")
-        with self.assertRaisesRegex(TradePlanSemanticError, "requires explicit repeat"):
+        source = SHORT.replace("          repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
+        with self.assertRaisesRegex(TradePlanSemanticError, "rule requires explicit repeat"):
             YamlDocumentLoader().load(source)
 
-
     def test_parse_rejects_explicit_null_repeat_and_bad_order_enum(self):
-        source = SHORT.replace("sizing: 100", "sizing: 100, repeat: null")
+        source = SHORT.replace("          repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "          repeat: null\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
         with self.assertRaisesRegex(TradePlanSemanticError, "repeat"):
             YamlDocumentLoader().load(source)
 
