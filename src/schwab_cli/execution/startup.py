@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 from ..tradeplans.contracts import ConditionEvaluator
 from ..tradeplans.core import Strategy
-from ..tradeplans.core import OrderInstruction
+from ..tradeplans.core import Order, OrderInstruction
 from .runner import StrategyRunner
 from .state import Journal
 
@@ -77,7 +77,7 @@ class StrategyRunnerStartup:
         definition_hash: str,
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
-        order_factory: Callable[[OrderInstruction], Any] | None = None,
+        order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         event_journal: Journal | None = None,
     ) -> StrategyRunner:
         """Start runner orchestration using the existing recovery boundary.
@@ -104,7 +104,7 @@ class StrategyRunnerStartup:
         definition_hash: str,
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
-        order_factory: Callable[[OrderInstruction], Any] | None = None,
+        order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         event_journal: Journal | None = None,
     ) -> StrategyRunner:
         """Recover an existing instance; never implicitly create one.
