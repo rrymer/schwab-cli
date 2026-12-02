@@ -6,11 +6,34 @@ An immutable **Strategy** defines permission and intent. A **StrategyRunner** ow
 
 ## Implementation status: synchronous runner evaluation core
 
-The first implementation slice now exists in `src/schwab_cli/execution/runner.py`: `StrategyRunner(strategy, observations=None, evaluator=None)` retains the active step and exposes synchronous `update(context=None) -> RunnerDecision`. It validates the immutable strategy, uses the same `SnapshotConditionEvaluator` as Monitor, checks **all** rule predicates for a finite observation pass, and returns the first-true-rule **candidate**. The latest decision is available in `last_decision`; no additional command dispatcher has been built in `main.py`.
+The read-only implementation slice exists in `src/schwab_cli/execution/runner.py`: `StrategyRunner(strategy, observations=None, evaluator=None)` retains the active step and exposes synchronous `update(context=None) -> RunnerDecision`. It validates the immutable strategy, uses the same `SnapshotConditionEvaluator` as Monitor, checks **all** rule predicates for a finite observation pass, and returns the first-true-rule **candidate**. The latest decision is available in `last_decision`; no additional command dispatcher has been built in `main.py`.
 
 **Not yet a live execution runner:** `update()` does not evaluate journal-backed repeat eligibility, reserve an invocation, reconcile positions/orders, invoke a broker, or advance a step. `RunnerDecision` is explicitly **not trading authorization**. Those behaviors require the SQLite journal and broker gateway described below. Implementing them separately avoids treating a preview result as a safe order.
 
 Eventually `main` may retain a collection of active command objects and call each object's `update()` in a linear loop. That dispatcher and any later task-runner conversion are **deferred**; neither the new runner nor monitor requires a queue, scheduler or asyncio to evaluate predicates.
+
+## Startup and recovery: construct a coherent runner
+
+Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/schwab_cli/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
+
+~~~mermaid
+flowchart TD
+    A["StrategyRunnerStartup.resume(instance_id)"] --> B["RecoveryJournal.recover()"]
+    B --> C{"Exists, exact definition and valid step?"}
+    C -- No --> X["StartupReconciliationError"]
+    C -- Yes --> D{"Any unresolved invocations?"}
+    D -- Yes --> X
+    D -- No --> E["BrokerReconciler.reconcile()"]
+    E --> F{"No discrepancies?"}
+    F -- No --> X
+    F -- Yes --> G["Return StrategyRunner at saved step"]
+~~~
+
+**Current status:** the startup class and dependency protocols are implemented; the concrete SQLite `RecoveryJournal` and Schwab `BrokerReconciler` are **not**. The current factory conservatively refuses any unresolved invocation rather than attempting broker discovery. Later recovery logic must explicitly reconcile such cases and persist its conclusions before constructing a live runner. Even when startup succeeds using injected fakes, the resulting runner remains **read-only**: it cannot submit an order or claim live trading readiness.
+
+Explicit activation of a **new** strategy instance must be a separate API with its own durable creation event. Calling `resume()` against an empty database must raise, never infer a new strategy at its entry step. This prevents journal loss or an incorrect database path from silently restarting trading.
+
+Future startup will hold a single-instance lock/lease throughout replay, broker reconciliation and the transfer to the runner. The returned runner should ultimately retain reconciled action eligibility, working-order references and the journal handle, not just its active step. The current slice restores the active step only; the other projections remain implementation work.
 
 ## 1. Idealized event loop
 
