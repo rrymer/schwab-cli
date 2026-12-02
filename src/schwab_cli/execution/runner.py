@@ -12,7 +12,7 @@ import time
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Cancel, Log, Rule, Strategy, StrategyStep, Trade
+from ..tradeplans.core import Action, Advance, Cancel, Log, Repeat, Rule, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
 
 
@@ -51,6 +51,10 @@ class StrategyRunner:
         self.poll_seconds = float(poll_seconds)
         self.suspended = False
         self.suspend_reason: str | None = None
+        # Transient rule eligibility only. Startup must restore this from SQLite
+        # before any live broker submission can be enabled.
+        self._invoked_rules: set[tuple[str, int]] = set()
+        self._rearmed_rules: set[tuple[str, int]] = set()
         self._context: Mapping[str, Any] | None = None
 
     def update_stream(self) -> None:
@@ -70,10 +74,11 @@ class StrategyRunner:
         return self.strategy.steps[self.active_step_key]
 
     def evaluate_rules(self, step: StrategyStep) -> Rule | None:
-        """Find first true rule, but evaluate all predicates for ON_FALSE later.
+        """Return the first eligible true rule, evaluating every predicate.
 
-        This first slice cannot yet consult repeat eligibility, so the
-        selected rule is only a predicate match, not execution authorization.
+        ONCE disarms after its first invocation; ON_FALSE requires a new
+        observed false before rearming; ALWAYS may run on every true sample.
+        These flags are currently in-memory only.
         """
         if self._context is None:
             raise RuntimeError("evaluate_rules requires an active update snapshot")
@@ -84,7 +89,17 @@ class StrategyRunner:
                 raise PlanConditionError(
                     f"WHEN in {step.key} rule[{index}] did not evaluate to a boolean"
                 )
-            if outcome and first is None:
+            key = (step.key, index)
+            if not outcome:
+                if rule.repeat is Repeat.ON_FALSE and key in self._invoked_rules:
+                    self._rearmed_rules.add(key)
+                continue
+            eligible = (
+                rule.repeat is Repeat.ALWAYS
+                or key not in self._invoked_rules
+                or (rule.repeat is Repeat.ON_FALSE and key in self._rearmed_rules)
+            )
+            if first is None and eligible:
                 first = rule
         return first
 
@@ -200,6 +215,13 @@ class StrategyRunner:
 
             rule = self.evaluate_rules(step)
             if rule is not None:
+                # Consume the whole rule before the first action; an interrupted
+                # sequence must not be replayed blindly on the next update.
+                rule_key = (step.key, next(
+                    i for i, candidate in enumerate(step.rules) if candidate is rule
+                ))
+                self._invoked_rules.add(rule_key)
+                self._rearmed_rules.discard(rule_key)
                 actions = self.get_actions(rule)
                 for action in actions:
                     if isinstance(action, Advance):
