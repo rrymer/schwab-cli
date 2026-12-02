@@ -11,20 +11,24 @@ from schwab_cli.cli import CommandError, build_parser, dispatch
 
 VALID = """
 strategy:
+  id: test_plan
   name: test_strategy
   version: 1
-  symbols:
+  streams:
     spy: {source: "BACKTEST:SPY", timeframe: "1h"}
-plan:
-  id: test_plan
+  positions:
+    shares: {type: EQUITY, symbol: SPY}
   entry: entry
-  blocks:
+  steps:
     entry:
-      when: true
-      then: {action: BUY, target: spy, sizing: 1, next: done}
+      destination: done
+      rules:
+        - when: true
+          actions:
+            - {action: BUY, target: shares, sizing: 1, repeat: ONCE,
+               order: {type: MARKET, tif: DAY}}
     done:
-      when: {op: "*"}
-      then: {action: STOP}
+      rules: []
 """
 
 
@@ -45,7 +49,7 @@ class PlanCliIntegrationTests(unittest.TestCase):
               patch("schwab_cli.orders.get_access_token") as credentials,
               redirect_stdout(output)):
             self.assertEqual(dispatch(self.args()), 0)
-        self.assertIn('"status": "compiled and graph-validated; not executable"', output.getvalue())
+        self.assertIn('"status": "validated strategy hierarchy; not executable"', output.getvalue())
         self.assertIn('"steps": [', output.getvalue())
         self.assertIn("DRY RUN", output.getvalue())
         submit.assert_not_called()
@@ -68,7 +72,7 @@ class PlanCliIntegrationTests(unittest.TestCase):
             dispatch(build_parser().parse_args(["positions", "add", "AAPL"]))
 
     def test_invalid_plan_fails_validation(self):
-        self.path.write_text(VALID.replace("next: done", "next: unknown"), encoding="utf-8")
+        self.path.write_text(VALID.replace("destination: done", "destination: unknown"), encoding="utf-8")
         with patch("schwab_cli.orders.submit_order") as submit:
             with self.assertRaises(ValueError):
                 dispatch(self.args())
