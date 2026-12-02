@@ -27,7 +27,6 @@ strategy:
     manage:
       rules:
         - repeat: ALWAYS
-          repeat: ONCE
           when: {op: "*", args: []}
           actions:
             - {action: LOG, message: "world"}
