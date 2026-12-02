@@ -115,7 +115,7 @@ class Action(ABC):
 
 
 @dataclass(frozen=True, kw_only=True)
-class RepeatableAction(Action):
+class NamedAction(Action):
     id: int | None = None
     name: str | None = None
 
@@ -172,7 +172,7 @@ class OrderSpec:
 
 
 @dataclass(frozen=True, kw_only=True)
-class Trade(RepeatableAction, ABC):
+class Trade(NamedAction, ABC):
     target: str
     order: OrderSpec
     quantity: int | None = None
@@ -216,7 +216,7 @@ class CancelScope(str, Enum):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Cancel(RepeatableAction):
+class Cancel(NamedAction):
     target: str
     scope: CancelScope = CancelScope.PLAN_POSITION
     verb: ClassVar[str] = "CANCEL"
@@ -229,7 +229,7 @@ class Cancel(RepeatableAction):
 
 
 @dataclass(frozen=True, kw_only=True)
-class Log(RepeatableAction):
+class Log(NamedAction):
     message: str
     verb: ClassVar[str] = "LOG"
 
