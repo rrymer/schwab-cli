@@ -1,4 +1,4 @@
-"""Network-free tests of the initial sequential StrategyRunner."""
+"""Network-free tests of the linear StrategyRunner flow."""
 
 import unittest
 from unittest.mock import Mock
@@ -33,60 +33,96 @@ strategy:
 """
 
 
+class RecordingRunner(StrategyRunner):
+    """Offline test double: records actions, never talks to Schwab."""
+
+    def __init__(self, strategy, **kwargs):
+        super().__init__(strategy, **kwargs)
+        self.actions = []
+
+    def act(self, action):
+        self.actions.append(action)
+
+
 class StrategyRunnerTests(unittest.TestCase):
     def setUp(self):
         self.strategy = YamlDocumentLoader().load(PLAN)
 
-    def test_shares_monitor_predicate_semantics(self):
-        runner = StrategyRunner(self.strategy)
+    def test_step_rule_actions_act_matches_monitor(self):
+        runner = RecordingRunner(self.strategy)
         for price in (350, 450, 550):
             with self.subTest(price=price):
+                runner.actions.clear()
                 context = {"spy.close": price}
-                decision = runner.update(context)
+                self.assertIsNone(runner.update(context))
                 preview = observe_step(self.strategy, context)
-                self.assertEqual(decision.triggered, preview.triggered)
+                self.assertEqual(bool(runner.actions), preview.triggered)
                 self.assertEqual(
-                    ", ".join(action.verb for action in decision.actions),
+                    ", ".join(action.verb for action in runner.actions),
                     preview.action,
                 )
-        self.assertEqual(runner.active_step_key, "enter")
+        self.assertEqual(runner.get_step().key, "enter")
 
-    def test_all_predicates_evaluated_including_lower_priority(self):
+    def test_evaluates_lower_priority_predicates(self):
         evaluator = Mock()
         evaluator.evaluate.side_effect = [True, False]
-        runner = StrategyRunner(self.strategy, evaluator=evaluator)
-        decision = runner.update({})
-        self.assertEqual(decision.rule_index, 0)
+        runner = RecordingRunner(self.strategy, evaluator=evaluator)
+        runner.update({})
+        self.assertEqual([a.message for a in runner.actions], ["first"])
         self.assertEqual(evaluator.evaluate.call_count, 2)
 
-    def test_update_does_not_advance_or_invoke_actions(self):
+    def test_actions_run_in_order(self):
+        plan = YamlDocumentLoader().load(PLAN.replace(
+            '- {action: LOG, message: "first", repeat: ONCE}',
+            '- {action: LOG, message: "first", repeat: ONCE}\n'
+            '            - {action: LOG, message: "next", repeat: ALWAYS}',
+        ))
+        runner = RecordingRunner(plan)
+        runner.update({"spy.close": 550})
+        self.assertEqual([a.message for a in runner.actions], ["first", "next"])
+
+    def test_default_act_fails_closed(self):
         runner = StrategyRunner(self.strategy)
-        first = runner.update({"spy.close": 550})
-        second = runner.update({"spy.close": 550})
-        self.assertEqual(first, second)
+        with self.assertRaisesRegex(NotImplementedError, "SQLite reservations"):
+            runner.update({"spy.close": 550})
         self.assertEqual(runner.active_step_key, "enter")
-        self.assertIs(runner.last_decision, second)
+
+    def test_no_matching_rule_does_not_act(self):
+        runner = StrategyRunner(self.strategy)
+        self.assertIsNone(runner.update({"spy.close": 450}))
+        self.assertEqual(runner.get_step().key, "enter")
 
     def test_observation_provider_can_be_injected(self):
         observations = Mock(return_value={"spy.close": 450})
         runner = StrategyRunner(self.strategy, observations=observations)
-        self.assertFalse(runner.update().triggered)
+        self.assertIsNone(runner.update())
         observations.assert_called_once_with()
 
     def test_missing_snapshot_and_bad_values_fail_closed(self):
-        runner = StrategyRunner(self.strategy)
+        runner = RecordingRunner(self.strategy)
         with self.assertRaises(ValueError):
             runner.update()
         with self.assertRaises(PlanConditionError):
             runner.update({"spy.close": float("nan")})
-        self.assertIsNone(runner.last_decision)
+        self.assertEqual(runner.actions, [])
+        self.assertIsNone(runner._context)
 
-    def test_nonboolean_predicate_is_rejected(self):
+    def test_nonboolean_predicate_is_rejected_before_act(self):
         evaluator = Mock()
         evaluator.evaluate.return_value = 1
-        runner = StrategyRunner(self.strategy, evaluator=evaluator)
+        runner = RecordingRunner(self.strategy, evaluator=evaluator)
         with self.assertRaisesRegex(PlanConditionError, "boolean"):
             runner.update({})
+        self.assertEqual(runner.actions, [])
+
+    def test_active_step_may_be_restored(self):
+        runner = StrategyRunner(self.strategy, active_step_key="done")
+        self.assertIsNone(runner.update({}))
+        self.assertEqual(runner.get_step().key, "done")
+
+    def test_invalid_active_step_rejected(self):
+        with self.assertRaisesRegex(ValueError, "Unknown active step"):
+            StrategyRunner(self.strategy, active_step_key="missing")
 
 
 if __name__ == "__main__":
