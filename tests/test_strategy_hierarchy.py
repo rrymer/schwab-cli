@@ -166,7 +166,7 @@ class StrategyHierarchyTests(unittest.TestCase):
 
 
     def test_parser_rejects_missing_repeat_without_inference(self):
-        source = SHORT.replace("        - repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
+        source = SHORT.replace("        - repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "        - when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
         with self.assertRaisesRegex(TradePlanSemanticError, "rule requires explicit repeat"):
             YamlDocumentLoader().load(source)
 
