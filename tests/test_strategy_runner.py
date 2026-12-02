@@ -1,7 +1,7 @@
 """Network-free tests of the linear StrategyRunner flow."""
 
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
 from schwab_cli.execution import StrategyRunner
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
@@ -92,16 +92,42 @@ class StrategyRunnerTests(unittest.TestCase):
         self.assertFalse(runner.update({"spy.close": 450}))
         self.assertEqual(runner.get_step().key, "enter")
 
-    def test_observation_provider_can_be_injected(self):
-        observations = Mock(return_value={"spy.close": 450})
-        runner = StrategyRunner(self.strategy, observations=observations)
+    def test_update_stream_refreshes_observations(self):
+        observations = Mock(side_effect=[
+            {"spy.close": 450}, {"spy.close": 550},
+        ])
+        runner = RecordingRunner(self.strategy, observations=observations)
         self.assertFalse(runner.update())
-        observations.assert_called_once_with()
+        self.assertEqual(runner.actions, [])
+        self.assertFalse(runner.update())
+        self.assertEqual([action.message for action in runner.actions], ["first"])
+        self.assertEqual(observations.call_count, 2)
+        self.assertIsNone(runner._context)
+
+    @patch("schwab_cli.execution.runner.schwab_snapshot")
+    def test_default_stream_source_uses_monitor_adapter(self, snapshot):
+        snapshot.return_value = {"spy.close": 450}
+        runner = StrategyRunner(self.strategy)
+        self.assertFalse(runner.update())
+        snapshot.assert_called_once_with(self.strategy)
+
+    def test_explicit_context_is_only_a_test_override(self):
+        observations = Mock(side_effect=AssertionError("must not fetch"))
+        runner = RecordingRunner(self.strategy, observations=observations)
+        self.assertFalse(runner.update({"spy.close": 550}))
+        self.assertEqual([action.message for action in runner.actions], ["first"])
+        observations.assert_not_called()
+
+    def test_invalid_observation_provider_fails_closed(self):
+        observations = Mock(return_value=None)
+        runner = RecordingRunner(self.strategy, observations=observations)
+        with self.assertRaisesRegex(TypeError, "mapping"):
+            runner.update()
+        self.assertEqual(runner.actions, [])
+        self.assertIsNone(runner._context)
 
     def test_missing_snapshot_and_bad_values_fail_closed(self):
         runner = RecordingRunner(self.strategy)
-        with self.assertRaises(ValueError):
-            runner.update()
         with self.assertRaises(PlanConditionError):
             runner.update({"spy.close": float("nan")})
         self.assertEqual(runner.actions, [])
@@ -126,7 +152,7 @@ class StrategyRunnerTests(unittest.TestCase):
             '- {action: ADVANCE}',
         ))
         runner = StrategyRunner(plan)
-        self.assertTrue(runner.update({"spy.close": 550}))
+        self.assertFalse(runner.update({"spy.close": 550}))
         self.assertEqual(runner.active_step_key, "done")
         self.assertEqual(runner.get_step(), plan.steps["done"])
         # The terminal step has no rules and must not advance implicitly.
