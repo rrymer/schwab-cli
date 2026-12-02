@@ -14,6 +14,7 @@ from ..tradeplans.contracts import ConditionEvaluator
 from ..tradeplans.core import Strategy
 from ..tradeplans.core import OrderInstruction
 from .runner import StrategyRunner
+from .state import Journal
 
 
 class StartupReconciliationError(RuntimeError):
@@ -77,6 +78,7 @@ class StrategyRunnerStartup:
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
         order_factory: Callable[[OrderInstruction], Any] | None = None,
+        event_journal: Journal | None = None,
     ) -> StrategyRunner:
         """Recover an existing instance; never implicitly create one.
 
@@ -116,5 +118,6 @@ class StrategyRunnerStartup:
             observations=observations,
             evaluator=evaluator,
             order_factory=order_factory,
+            journal=event_journal,
             active_step_key=recovered.active_step_key,
         )
