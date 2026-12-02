@@ -7,10 +7,11 @@ reserve each action before any external side effect.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+import logging
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Rule, Strategy, StrategyStep
+from ..tradeplans.core import Action, Advance, Cancel, Log, Rule, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
 
 
@@ -83,16 +84,29 @@ class StrategyRunner:
         return rule.actions
 
     def act(self, action: Action) -> None:
-        """Execute one action once durable reservation is implemented.
+        """Dispatch an action; keep order handling out of the strategy loop."""
+        if isinstance(action, (Trade, Cancel)):
+            self.process_order(action)
+        elif isinstance(action, Log):
+            self.process_log(action)
+        else:
+            raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
 
-        Never silently simulate successful broker execution, logging, or
-        ADVANCE. A future implementation must consult persisted eligibility
-        and safely reconcile previous actions before dispatch.
+    def process_order(self, action: Trade | Cancel) -> None:
+        """Manage an order or cancellation once durable execution is available.
+
+        The eventual blocking order lifecycle belongs here: build, commit
+        reservation, submit, reconcile status, then resolve or suspend.
+        Never send a broker request before a SQLite reservation is committed.
         """
         raise NotImplementedError(
             f"Cannot execute {action.verb}: SQLite reservations, repeat "
             "eligibility and broker reconciliation are not implemented"
         )
+
+    def process_log(self, action: Log) -> None:
+        """Emit a log action (repeat eligibility is not implemented yet)."""
+        logging.getLogger(__name__).info("%s: %s", self.strategy.id, action.message)
 
     def advance_step(self) -> None:
         """Move to the active step's declared destination in memory.
