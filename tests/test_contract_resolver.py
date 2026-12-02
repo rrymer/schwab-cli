@@ -92,7 +92,6 @@ strategy:
       destination: done
       rules:
         - repeat: ONCE
-          repeat: ONCE
           when: {op: '*'}
           actions:
             - {action: OPEN, target: put_spread, sizing: 1,
