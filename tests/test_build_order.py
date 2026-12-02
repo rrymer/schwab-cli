@@ -3,9 +3,9 @@ import unittest
 from decimal import Decimal
 from unittest.mock import Mock
 
-from schwab_cli.execution import StrategyRunner
+from schwab_cli.execution import Journal, StrategyRunner
 from schwab_cli.tradeplans.core import (
-    Buy, Cancel, CancelScope, Close, OrderInstruction, OrderKind, PriceEffect, TimeInForce,
+    Buy, Cancel, CancelScope, Close, Order, OrderInstruction, OrderKind, PriceEffect, TimeInForce,
 )
 from schwab_cli.tradeplans.monitor import PlanConditionError
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
@@ -38,13 +38,18 @@ class BuildOrderTests(unittest.TestCase):
     def setUp(self):
         self.strategy = YamlDocumentLoader().load(PLAN)
         self.action = self.strategy.entry.rules[0].actions[0]
-        self.factory = Mock(return_value=Mock())
-        self.runner = StrategyRunner(self.strategy, order_factory=self.factory)
+        self.journal = Mock(spec=Journal)
+        self.factory = Mock(return_value=Mock(spec=Order))
+        self.factory.return_value.journal = self.journal
+        self.runner = StrategyRunner(
+            self.strategy, order_factory=self.factory, journal=self.journal
+        )
 
     def test_builds_trade_from_declared_position_and_snapshot(self):
         self.runner._context = {"spy.bid": 503.25}
         result = self.runner.build_order(self.action)
-        request = self.factory.call_args.args[0]
+        request, journal = self.factory.call_args.args
+        self.assertIs(journal, self.journal)
         self.assertIs(result, self.factory.return_value)
         self.assertIsInstance(request, OrderInstruction)
         self.assertIs(request.action, self.action)
@@ -119,8 +124,21 @@ class BuildOrderTests(unittest.TestCase):
     def test_factory_must_return_a_concrete_handle(self):
         self.runner._context = {"spy.bid": 500}
         self.factory.return_value = None
-        with self.assertRaisesRegex(TypeError, "no concrete order"):
+        with self.assertRaisesRegex(TypeError, "concrete Order"):
             self.runner.build_order(self.action)
+
+    def test_order_factory_must_use_exact_same_journal(self):
+        self.runner._context = {"spy.bid": 500}
+        self.factory.return_value.journal = Mock(spec=Journal)
+        with self.assertRaisesRegex(ValueError, "runner's execution journal"):
+            self.runner.build_order(self.action)
+
+    def test_build_order_fails_without_journal_before_factory(self):
+        runner = StrategyRunner(self.strategy, order_factory=self.factory)
+        runner._context = {"spy.bid": 500}
+        with self.assertRaisesRegex(RuntimeError, "without an execution journal"):
+            runner.build_order(self.action)
+        self.factory.assert_not_called()
 
     def test_no_factory_still_blocks_live_execution(self):
         runner = StrategyRunner(self.strategy)
