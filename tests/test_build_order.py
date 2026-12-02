@@ -4,9 +4,8 @@ from decimal import Decimal
 from unittest.mock import Mock
 
 from schwab_cli.execution import StrategyRunner
-from schwab_cli.execution.order_request import OrderRequest
 from schwab_cli.tradeplans.core import (
-    Buy, Cancel, CancelScope, Close, OrderKind, PriceEffect, TimeInForce,
+    Buy, Cancel, CancelScope, Close, OrderInstruction, OrderKind, PriceEffect, TimeInForce,
 )
 from schwab_cli.tradeplans.monitor import PlanConditionError
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
@@ -47,7 +46,7 @@ class BuildOrderTests(unittest.TestCase):
         result = self.runner.build_order(self.action)
         request = self.factory.call_args.args[0]
         self.assertIs(result, self.factory.return_value)
-        self.assertIsInstance(request, OrderRequest)
+        self.assertIsInstance(request, OrderInstruction)
         self.assertIs(request.action, self.action)
         self.assertIs(request.position, self.strategy.positions["shares"])
         self.assertEqual(request.quantity, 2)
@@ -90,7 +89,7 @@ class BuildOrderTests(unittest.TestCase):
         from schwab_cli.tradeplans.core import EquityPosition, Equity
         position = EquityPosition(alias="different", symbol=Equity("SPY"))
         with self.assertRaisesRegex(ValueError, "alias"):
-            OrderRequest(
+            OrderInstruction(
                 action=Cancel(target="shares"), position=position,
                 cancel_scope=CancelScope.PLAN_POSITION,
             )
