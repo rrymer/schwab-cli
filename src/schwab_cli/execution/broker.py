@@ -47,21 +47,26 @@ class OwnershipResolver(Protocol):
 OrderBuilder = Callable[[OrderInstruction, Journal, ExecutionContext], Order]
 
 
-def order_factory(
-    builder: OrderBuilder,
-    context: Callable[[OrderInstruction], ExecutionContext],
-) -> Callable[[OrderInstruction, Journal], Order]:
-    """Bind an approved broker builder and a local invocation context provider.
+class OrderFactory:
+    """Bind a broker builder and a local invocation context provider.
 
     Providers and builders must not perform broker I/O during construction.
     The provider must supply the pinned action identity, not guess it.
     """
-    def build(instruction: OrderInstruction, journal: Journal) -> Order:
-        identity = context(instruction)
+
+    def __init__(
+        self,
+        builder: OrderBuilder,
+        context: Callable[[OrderInstruction], ExecutionContext],
+    ) -> None:
+        self.builder = builder
+        self.context = context
+
+    def __call__(self, instruction: OrderInstruction, journal: Journal) -> Order:
+        identity = self.context(instruction)
         if not isinstance(identity, ExecutionContext):
             raise TypeError("Expected ExecutionContext")
-        order = builder(instruction, journal, identity)
+        order = self.builder(instruction, journal, identity)
         if not isinstance(order, Order) or order.journal is not journal:
             raise TypeError("Builder must return an Order sharing the journal")
         return order
-    return build
