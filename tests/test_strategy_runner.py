@@ -54,7 +54,7 @@ class StrategyRunnerTests(unittest.TestCase):
             with self.subTest(price=price):
                 runner.actions.clear()
                 context = {"spy.close": price}
-                self.assertIsNone(runner.update(context))
+                self.assertFalse(runner.update(context))
                 preview = observe_step(self.strategy, context)
                 self.assertEqual(bool(runner.actions), preview.triggered)
                 self.assertEqual(
@@ -89,13 +89,13 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_no_matching_rule_does_not_act(self):
         runner = StrategyRunner(self.strategy)
-        self.assertIsNone(runner.update({"spy.close": 450}))
+        self.assertFalse(runner.update({"spy.close": 450}))
         self.assertEqual(runner.get_step().key, "enter")
 
     def test_observation_provider_can_be_injected(self):
         observations = Mock(return_value={"spy.close": 450})
         runner = StrategyRunner(self.strategy, observations=observations)
-        self.assertIsNone(runner.update())
+        self.assertFalse(runner.update())
         observations.assert_called_once_with()
 
     def test_missing_snapshot_and_bad_values_fail_closed(self):
@@ -117,7 +117,7 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_active_step_may_be_restored(self):
         runner = StrategyRunner(self.strategy, active_step_key="done")
-        self.assertIsNone(runner.update({}))
+        self.assertTrue(runner.update({}))
         self.assertEqual(runner.get_step().key, "done")
 
     def test_advance_updates_active_step_to_destination(self):
@@ -126,7 +126,7 @@ class StrategyRunnerTests(unittest.TestCase):
             '- {action: ADVANCE}',
         ))
         runner = StrategyRunner(plan)
-        runner.update({"spy.close": 550})
+        self.assertTrue(runner.update({"spy.close": 550}))
         self.assertEqual(runner.active_step_key, "done")
         self.assertEqual(runner.get_step(), plan.steps["done"])
         # The terminal step has no rules and must not advance implicitly.
@@ -164,6 +164,15 @@ class StrategyRunnerTests(unittest.TestCase):
         runner = StrategyRunner(self.strategy, active_step_key="done")
         with self.assertRaisesRegex(ValueError, "no destination"):
             runner.advance_step()
+
+    def test_nonterminal_step_returns_false_and_terminal_is_true(self):
+        runner = RecordingRunner(self.strategy)
+        self.assertFalse(runner.step.is_terminal)
+        self.assertFalse(runner.update({"spy.close": 450}))
+        runner.advance_step()
+        self.assertTrue(runner.step.is_terminal)
+        self.assertTrue(runner.update())  # Terminal requires no market snapshot.
+        self.assertEqual(runner.actions, [])
 
     def test_invalid_active_step_rejected(self):
         with self.assertRaisesRegex(ValueError, "Unknown active step"):
