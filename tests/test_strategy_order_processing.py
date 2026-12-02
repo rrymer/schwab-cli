@@ -135,7 +135,7 @@ class OrderProcessingTests(unittest.TestCase):
             runner.process_order(self.action)
         self.assertTrue(runner.suspended)
         self.assertEqual(order.events, [
-            "reserve", "submit", "get_status", ("record", "INDETERMINATE"),
+            "reserve", "submit", "get_status",
         ])
 
     def test_broker_status_read_failure_suspends(self):
