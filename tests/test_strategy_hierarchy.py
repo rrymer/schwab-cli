@@ -122,3 +122,11 @@ def test_loader_rejects_undeclared_position_reference():
         YamlDocumentLoader().load(SHORT.replace(
             "positions.short_xyz.is_flat", "positions.ghost.is_flat"
         ))
+
+
+def test_user_can_request_optional_rule_order_lint_later():
+    source = SHORT.replace("id: 10\n          name: flat", "id: 30\n          name: flat")
+    source = source.replace("id: 20\n          name: take_profit", "id: 10\n          name: take_profit")
+    plan = YamlDocumentLoader().load(source)
+    assert plan.validate_rules(check_style=False).valid
+    assert any("increase" in issue for issue in plan.validate_rules().errors)
