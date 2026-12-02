@@ -2,14 +2,14 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Mapping, Protocol
+from typing import Any, Callable, Mapping, Protocol
 
 from ..tradeplans.core import (
     Buy, Sell, Open, Close, Cancel, EquityPosition, OptionsPosition,
     LegSide, Order, OrderInstruction, OrderKind, OrderStatus, PriceEffect,
     TimeInForce,
 )
-from .broker import ExecutionContext, OwnershipResolver, ReservationJournal, order_factory
+from .broker import ExecutionContext, OwnershipResolver, ReservationJournal, OrderFactory
 from .state import EventKind, Journal, StrategyEvent
 
 
@@ -223,9 +223,23 @@ class SchwabOrder(Order):
         self._resolve({OrderStatus.CANCELED, OrderStatus.EXPIRED})
 
 
-def schwab_order_factory(*, transport: SchwabTransport, ownership: OwnershipResolver, context):
-    """Configure the runner-compatible Schwab factory."""
-    def build(instruction, journal, identity):
+class SchwabOrderFactory(OrderFactory):
+    """Runner-compatible factory with explicit Schwab dependencies."""
+
+    def __init__(
+        self,
+        *,
+        transport: SchwabTransport,
+        ownership: OwnershipResolver,
+        context: Callable[[OrderInstruction], ExecutionContext],
+    ) -> None:
+        self.transport = transport
+        self.ownership = ownership
+        super().__init__(self.build_order, context)
+
+    def build_order(
+        self, instruction: OrderInstruction, journal: Journal,
+        identity: ExecutionContext,
+    ) -> SchwabOrder:
         return SchwabOrder(instruction, journal=journal, context=identity,
-                           transport=transport, ownership=ownership)
-    return order_factory(build, context)
+                           transport=self.transport, ownership=self.ownership)
