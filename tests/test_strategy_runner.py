@@ -24,12 +24,10 @@ strategy:
       destination: done
       rules:
         - repeat: ONCE
-          repeat: ONCE
           when: {op: ">", args: [{ref: spy.close}, 500]}
           actions:
             - {action: LOG, message: "first"}
         - repeat: ONCE
-          repeat: ONCE
           when: {op: "<", args: [{ref: spy.close}, 400]}
           actions:
             - {action: LOG, message: "second"}
