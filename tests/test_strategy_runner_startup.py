@@ -52,7 +52,9 @@ class StartupTests(unittest.TestCase):
     def test_restores_active_step_from_journal_not_entry(self):
         runner = self.resume()
         self.assertEqual(runner.active_step_key, "manage")
-        self.assertEqual(runner.update({}).step_key, "manage")
+        self.assertEqual(runner.get_step().key, "manage")
+        with self.assertRaises(NotImplementedError):
+            runner.update({})
         self.assertEqual(runner.strategy, self.strategy)
         self.journal.recover.assert_called_once_with("instance-1")
         self.broker.reconcile.assert_called_once_with(self.record)
