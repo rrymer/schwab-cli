@@ -1,6 +1,6 @@
 # Strategy runner: execution lifecycle and persistence
 
-**Design proposal, not implemented.** This document supplements [the existing TradePlan contract](tradeplan-loading.md). The immutable Strategy / StrategyStep / Rule / Action hierarchy is implemented. The runner, journal, broker adapter, instance lease and schema below are proposed. **V1 is one long-lived, monolithic, synchronous Python process with a linear event loop**: no asyncio, cron/launchd scheduling, message queue, thread pool, or concurrent rule execution. The initial runner owns one strategy instance, one underlying (possibly several option legs), and one active step. A future event-driven implementation may reuse the same contracts.
+**Design proposal, not implemented.** This document supplements [the existing TradePlan contract](tradeplan-loading.md). The immutable Strategy / StrategyStep / Rule / Action hierarchy is implemented. The runner, SQLite journal, broker adapter, instance lease and schema below are proposed. **V1 is one long-lived, monolithic, synchronous Python process with a linear event loop**: no asyncio, cron/launchd scheduling, message queue, thread pool, or concurrent rule execution. The initial runner owns one strategy instance, one underlying (possibly several option legs), and one active step. A future event-driven implementation may reuse the same contracts.
 
 An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
 
@@ -68,7 +68,7 @@ def run_forever(runner, *, poll_seconds: float = 5.0):
         runner.close()
 ~~~
 
-The example illustrates **control flow**, not production-ready exception handling. Real code should use an interruptible monotonic-time wait, classify read errors separately from ambiguous submissions, honor Schwab API throttling, and ensure `close()` never substitutes for **durable reservation-before-submit**. Shutdown may initiate an optional private Git backup, but trading safety depends on completed local durable writes during the loop.
+The example illustrates **control flow**, not production-ready exception handling. Real code should use an interruptible monotonic-time wait, classify read errors separately from ambiguous submissions, honor Schwab API throttling, and ensure `close()` never substitutes for **durable reservation-before-submit**. Shutdown closes the SQLite connection cleanly, but trading safety depends on completed SQLite commits during the loop, not on shutdown.
 
 **A broker order may live longer than a tick.** `tick()` submits at most an authorized instruction, journals its correlation, and returns. A later tick observes the still-working order. It must not wait inside an action for a fill or resubmit while unresolved.
 
@@ -103,6 +103,20 @@ The example illustrates **control flow**, not production-ready exception handlin
 | Crash after reservation / lost HTTP response | Discover broker order or suspend; never blind retry |
 | Edited or reordered YAML | Explicit migration; no accidental new action identity |
 | Two processes request same instance | Exclusive lease/lock, single dispatcher |
+
+## Monitor compatibility (required for v1)
+
+The existing `schwab_cli.tradeplans.monitor` module is **read-only** and must remain so. Its public interfaces are `SnapshotConditionEvaluator.evaluate(expression, context)`, `observe_step(strategy, context, *, step_name=None, evaluator=None) -> PlanObservation`, and `schwab_snapshot(strategy)`. The runner and monitor must accept the **same immutable `Strategy`, `StrategyStep`, `Rule`, `Action`, and `Expression` contracts**; no conversion to a second runtime AST or divergent interpretation of operators.
+
+**Reuse predicate semantics:** The runner uses the same `ConditionEvaluator` contract and should reuse `SnapshotConditionEvaluator` (or a shared pure evaluator extracted from the monitor) to interpret rule expressions. No separate implementation of `AND`, comparisons, references, or wildcard predicates. Evaluation errors / missing references must fail closed, and a non-Boolean WHEN is invalid. Both paths preserve authored rule ordering and explicit `ADVANCE` destinations.
+
+**Do not confuse preview with execution:** `observe_step()` selects the *first true rule* for a given step and context, without knowing repeat eligibility, journal history, selected-rule continuation or broker state. The live runner selects the first **true and eligible** rule and must additionally enforce reservations, ownership, current exposure, broker capability and active-step identity. Consequently, their *predicates and rule order* must agree, but their chosen action can differ when the previewed action has already been consumed. A monitor preview must never be interpreted as authorization to trade.
+
+**Do not reuse `schwab_snapshot()` as an execution safety check:** It currently fetches supported quote fields and account-level **equity** quantities. Its docstring explicitly says account totals are **not strategy-owned positions**. Production `ObservationSource` may build a richer, freshness-validated snapshot for those same reference names, but must reconcile strategy-owned fills, working orders and option legs before executing. For an identical supplied context, the pure evaluator should produce the same Boolean results in both monitor and runner.
+
+**One application, two modes:** The linear application can present a monitor/preview mode that only reads and reports using the existing API, and a runner mode that also loads SQLite history and may execute authorized actions. Monitor mode must not create action reservations, mutate the journal, or submit/cancel orders. It can optionally display a *read-only* status projection from SQLite if that is added as a separate reporting API; no dependency on SQLite is imposed on the existing `observe_step()`.
+
+**Compatibility tests (stdlib `unittest`):** For the same strategy and deterministic context, assert identical predicate outcomes and authored rule priority; verify the runner skips a consumed first true rule while monitor still previews it; verify malformed/stale input blocks execution; ensure monitor never calls journal writes or broker submit/cancel; ensure monitoring continues to work with no journal configured.
 
 ## 2. UML class diagram
 
@@ -186,13 +200,13 @@ classDiagram
         +cancel()
     }
     class Journal {
-        <<proposed interface>>
+        <<proposed abstract interface>>
         +append(event)
         +reserve(invocation, payload)
         +load(instance_id)
     }
-    class SqliteJournal {
-        <<proposed>>
+    class SQLiteJournal {
+        <<proposed sole v1 backend>>
         +transaction()
     }
     class InstanceLease {
@@ -224,7 +238,7 @@ classDiagram
     StrategyRunner ..> OrderInstruction : constructs
     StrategyRunner o-- Order : reconstructed handles
     Journal --> StrategyEvent : persists
-    Journal <|.. SqliteJournal
+    Journal <|.. SQLiteJournal
     OrderInstruction <|-- SchwabOrderInstruction
     Order <|-- SchwabOrder
     SchwabOrder --> BrokerGateway : broker reads
@@ -240,7 +254,7 @@ src/schwab_cli/
     tradeplans/      # immutable contracts, semantics, loader and validation
     execution/
         runner.py     # one serialized instance event loop
-        journal.py    # event persistence, projection and reservations
+        journal.py    # journal ABC + SQLite implementation, projection and reservations
         broker.py     # gateway protocol + Order / OrderInstruction ABCs
         schwab.py     # Schwab-specific payloads, order handles and gateway
         observations.py
@@ -251,7 +265,7 @@ Module names are proposed, not an indication that these implementations exist.
 
 ## 3. Database schema ERD
 
-**Proposed initial storage: SQLite** with foreign keys, explicit transactions and an appropriately durable journal mode/settings. The database records definition identity, durable decisions and broker correlation; broker order state is **not** a locally writable authority. A materialized projection may be rebuilt from events, but must never discard an unresolved reservation.
+**Chosen journal backend: SQLite only for v1**, through Python's standard-library `sqlite3`, behind a small `Journal` ABC. No Git-backed journal, no optional production backend, and no extra event-sourcing framework. Use foreign keys, explicit transactions and an appropriately durable journal mode/settings. The database records definition identity, durable decisions and broker correlation; broker order state is **not** a locally writable authority. A materialized projection may be rebuilt from events, but must never discard an unresolved reservation.
 
 ~~~mermaid
 erDiagram
@@ -339,9 +353,18 @@ The STRATEGY_EVENT key is composite (instance_id, sequence). Mermaid PK,FK label
 | BROKER_OBSERVATION | Optional immutable snapshots/fill evidence. Auditable, not authoritative for future status; always refresh broker state on restart. |
 | INSTANCE_LEASE | Exclusive dispatcher identity, expiry and fencing generation. A lock cannot cancel a request already in flight. |
 
+### SQLite implementation policy
+
+Use `sqlite3` from the Python standard library with one writer connection owned by the linear runner. Enable `PRAGMA foreign_keys=ON` on each connection; set an explicit lock wait (`busy_timeout`) and fail closed if a write cannot be committed. Use WAL for normal single-host operation where supported, and choose a durability policy (for example `PRAGMA synchronous=FULL`) that is tested against the deployment filesystem. No transaction may remain open while making a network request to Schwab.
+
+A SQLite `database is locked` error is **not** permission to proceed without journaling. SQLite's file locks are generally released when a process exits; unexpected contention calls for diagnosing live connections, long-lived transactions or filesystem problems, not deleting an imagined stale lock. Keep write transactions short and serialize reservation and state-transition writes. A clean shutdown closes the connection; a crash is handled by SQLite recovery and the runner's broker reconciliation protocol.
+
+Use SQLite indexes on `strategy_event(instance_id, sequence)`, `action_invocation(instance_id, action_path)` and `broker_order_link(broker_name, broker_account_id, broker_order_id)`; the primary keys and uniqueness rules defined below must be enforced by the database. Optional materialized active-strategy checkpoints are recoverable projections updated in the same transaction as the event boundary they represent. Do not introduce file byte offsets or a second, separately committed journal.
 **Transactional reservation boundary:** acquire instance ownership; generate an invocation key; validate position and broker capability against a fresh snapshot; atomically append ACTION_RESERVED and insert ACTION_INVOCATION with full recoverable payload and account; **commit durably before any external request**. On broker acknowledgement, atomically append ORDER_LINKED and write BROKER_ORDER_LINK. A crash between the commits leaves an *ambiguous reservation*, not an invitation to repeat submission.
 
 For ACTION_REARMED, CONDITION_FALSE_OBSERVED, STEP_ADVANCED and RUN_SUSPENDED, the journal event suffices as the durable decision. Do not create an independent writable action_state table. The selected-rule continuation is projected from action reservation and resolution events, so restarting mid-list does not repeat prior actions.
+
+**No Git design:** SQLite is the durable local event journal, not an intermediate cache before a Git commit. Remote backup/export, if added later, is a separate operational concern and never required for safe order submission. The `Journal` ABC exists for test doubles, not because v1 needs multiple production storage implementations.
 
 **Schema simplification for first delivery:** STRATEGY_DEFINITION, STRATEGY_INSTANCE, STRATEGY_EVENT, ACTION_INVOCATION and BROKER_ORDER_LINK are core. BROKER_OBSERVATION is optional if live broker queries and durable summary events suffice. INSTANCE_LEASE may be realized as a single-host process lock for v1, but dual-process dispatch must be impossible before enabling live submissions.
 
@@ -363,7 +386,7 @@ A matching order is not automatically an unambiguous order: account, full legs, 
 
 ## 5. Implementation and verification order
 
-Implement the single-process synchronous `run_forever()` loop and a deterministic, **finite** `tick()` with fixed snapshots and a fake broker, without live side effects. Add a durable journal, exact-version replay and exclusive instance ownership next. Then enable reservation-before-submit and build Schwab order instructions/handles, followed by cancellation, partial fills, repeat eligibility, multi-leg mismatch handling and explicit version migration. A later asyncio or event-driven adapter is optional, not a v1 prerequisite.
+Implement the single-process synchronous `run_forever()` loop and a deterministic, **finite** `tick()` with fixed snapshots and a fake broker, without live side effects. Add a durable journal, exact-version replay and exclusive instance ownership next. Then enable reservation-before-submit and build Schwab order instructions/handles, followed by cancellation, partial fills, repeat eligibility, multi-leg mismatch handling and explicit version migration. A later asyncio or event-driven adapter is optional, not a v1 prerequisite. Monitor compatibility and SQLite reservation/replay tests are required before broker submission is enabled.
 
 Tests use **unittest** and unittest.mock with broker, clock and persistence dependencies injected or patched; no pytest, no live account actions. In particular, test each crash boundary, idempotency of journal replay, strict priority/eligibility behavior and suspension on ambiguous submissions.
 
