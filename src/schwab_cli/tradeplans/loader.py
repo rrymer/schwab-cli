@@ -120,7 +120,7 @@ class YamlDocumentLoader(DocumentLoader):
         document = self._parse_mapping(source)
         try:
             strategy = self.compiler.compile(document)
-            strategy.validate_rules().raise_for_errors()
+            strategy.validate_rules(check_style=False).raise_for_errors()
             return strategy
         except (TypeError, ValueError) as exc:
             if isinstance(exc, TradePlanSemanticError):
