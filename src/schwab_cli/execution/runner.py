@@ -234,13 +234,17 @@ class StrategyRunner:
 
                 if status is OrderStatus.FILLED:
                     order.filled()
-                    return True
+                    # A fill defeats a CANCEL goal: the order executed before
+                    # cancellation could be confirmed.
+                    return not isinstance(action, Cancel)
                 if status is OrderStatus.REJECTED:
                     order.rejected()
                     return False
                 if status in {OrderStatus.CANCELED, OrderStatus.EXPIRED}:
                     order.closed()
-                    return False
+                    # CANCELED completes a cancellation request, but EXPIRED
+                    # does not prove that our cancel request succeeded.
+                    return isinstance(action, Cancel) and status is OrderStatus.CANCELED
                 if status not in {
                     OrderStatus.NEW, OrderStatus.PENDING_ACTIVATION, OrderStatus.WORKING,
                     OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL,
