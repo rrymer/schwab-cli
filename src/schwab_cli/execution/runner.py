@@ -1,45 +1,26 @@
-"""Synchronous strategy evaluation core, shared with read-only monitoring.
+"""Linear StrategyRunner orchestration using Monitor predicate semantics.
 
-This first runner slice deliberately has no broker or persistence integration.
-An eligible candidate is NOT authorization to submit an order.
+Broker execution is intentionally blocked until the SQLite journal can
+reserve each action before any external side effect.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Strategy
+from ..tradeplans.core import Action, Rule, Strategy, StrategyStep
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator
 
 
-@dataclass(frozen=True)
-class RunnerDecision:
-    """Read-only candidate selected from the active step."""
-
-    strategy_id: str
-    step_key: str
-    rule_index: int | None
-    actions: tuple[Action, ...] = ()
-    destination: str | None = None
-
-    @property
-    def triggered(self) -> bool:
-        return self.rule_index is not None
-
-
 class StrategyRunner:
-    """One stateful, synchronous strategy evaluator.
+    """One synchronous, stateful strategy instance.
 
-    update() is one finite, side-effect-free observation pass. It uses the
-    monitor's exact predicate semantics but makes no claim about action
-    eligibility: journal-backed repeat policy, broker order state, and owned
-    position reconciliation are not implemented yet.
-
-    The owner (eventually the main loop) retains this object and its active
-    step pointer for as long as the strategy is active.
+    Startup supplies the recovered active step. The update flow mirrors the
+    declarative strategy: step -> rule -> actions -> act. Subclasses may
+    override act() for offline testing. The base implementation fails closed
+    because durable reservations and broker reconciliation are not yet wired.
     """
 
     def __init__(
@@ -53,51 +34,69 @@ class StrategyRunner:
         if not isinstance(strategy, Strategy):
             raise TypeError("strategy must be a Strategy")
         strategy.validate_rules(check_style=False).raise_for_errors()
-        self.strategy = strategy
         resolved_step = strategy.entry.key if active_step_key is None else active_step_key
         if resolved_step not in strategy.steps:
             raise ValueError(f"Unknown active step: {resolved_step}")
+        self.strategy = strategy
         self.active_step_key = resolved_step
         self.observations = observations
         self.evaluator = evaluator or SnapshotConditionEvaluator()
-        self.last_decision: RunnerDecision | None = None
+        self._context: Mapping[str, Any] | None = None
 
-    def update(self, context: Mapping[str, Any] | None = None) -> RunnerDecision:
-        """Evaluate all predicates; select first true rule, never execute.
+    def get_step(self) -> StrategyStep:
+        """Return the active step, restored by startup or explicitly selected."""
+        return self.strategy.steps[self.active_step_key]
 
-        Unlike a future live runner, this phase cannot filter by ONCE,
-        ON_FALSE, or working orders. It is a candidate decision only.
+    def evaluate_rules(self, step: StrategyStep) -> Rule | None:
+        """Find first true rule, but evaluate all predicates for ON_FALSE later.
+
+        This first slice cannot yet consult repeat eligibility, so the
+        selected rule is only a predicate match, not execution authorization.
         """
-        if context is None:
-            if self.observations is None:
-                raise ValueError("update requires context or an observation provider")
-            context = self.observations()
-
-        step = self.strategy.steps[self.active_step_key]
-        first_match: int | None = None
-
-        # Evaluate every predicate, including lower-priority rules. Later this
-        # will allow ON_FALSE rearming without missing false observations.
+        if self._context is None:
+            raise RuntimeError("evaluate_rules requires an active update snapshot")
+        first: Rule | None = None
         for index, rule in enumerate(step.rules):
-            outcome = self.evaluator.evaluate(rule.condition, context)
+            outcome = self.evaluator.evaluate(rule.condition, self._context)
             if type(outcome) is not bool:
                 raise PlanConditionError(
                     f"WHEN in {step.key} rule[{index}] did not evaluate to a boolean"
                 )
-            if outcome and first_match is None:
-                first_match = index
+            if outcome and first is None:
+                first = rule
+        return first
 
-        if first_match is None:
-            decision = RunnerDecision(self.strategy.id, step.key, None)
-        else:
-            rule = step.rules[first_match]
-            destination = (
-                step.destination
-                if any(action.verb == "ADVANCE" for action in rule.actions)
-                else None
-            )
-            decision = RunnerDecision(
-                self.strategy.id, step.key, first_match, rule.actions, destination
-            )
-        self.last_decision = decision
-        return decision
+    def get_actions(self, rule: Rule) -> tuple[Action, ...]:
+        """Return ordered definitions; repeat eligibility is not wired yet."""
+        return rule.actions
+
+    def act(self, action: Action) -> None:
+        """Execute one action once durable reservation is implemented.
+
+        Never silently simulate successful broker execution, logging, or
+        ADVANCE. A future implementation must consult persisted eligibility
+        and safely reconcile previous actions before dispatch.
+        """
+        raise NotImplementedError(
+            f"Cannot execute {action.verb}: SQLite reservations, repeat "
+            "eligibility and broker reconciliation are not implemented"
+        )
+
+    def update(self, context: Mapping[str, Any] | None = None) -> None:
+        """Make one finite, sequential pass through the active step."""
+        if context is None:
+            if self.observations is None:
+                raise ValueError("update requires context or an observation provider")
+            context = self.observations()
+        if not isinstance(context, Mapping):
+            raise TypeError("observation context must be a mapping")
+        self._context = context
+        try:
+            step = self.get_step()
+            rule = self.evaluate_rules(step)
+            if rule is not None:
+                actions = self.get_actions(rule)
+                for action in actions:
+                    self.act(action)
+        finally:
+            self._context = None
