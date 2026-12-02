@@ -116,13 +116,10 @@ class Action(ABC):
 
 @dataclass(frozen=True, kw_only=True)
 class RepeatableAction(Action):
-    repeat: Repeat
     id: int | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
-        if not isinstance(self.repeat, Repeat):
-            raise TypeError("repeat must be Repeat.ONCE, ON_FALSE, or ALWAYS")
         _metadata(self.id, self.name)
 
 
@@ -245,11 +242,14 @@ class Log(RepeatableAction):
 class Rule:
     condition: Expression
     actions: tuple[Action, ...]
+    repeat: Repeat
     id: int | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
         _metadata(self.id, self.name)
+        if not isinstance(self.repeat, Repeat):
+            raise TypeError("rule repeat must be Repeat.ONCE, ON_FALSE, or ALWAYS")
         if not isinstance(self.condition, Expression):
             raise TypeError("condition must be an Expression")
         object.__setattr__(self, "actions", tuple(self.actions))
@@ -400,7 +400,7 @@ class Strategy:
                     if isinstance(action, Trade):
                         if (action.order.kind is OrderKind.LIMIT
                             and action.order.tif is TimeInForce.DAY
-                            and action.repeat is Repeat.ONCE):
+                            and rule.repeat is Repeat.ONCE):
                             errors.append(f"{path}: LIMIT + DAY + ONCE cannot safely rearm")
                     if isinstance(action, Open) and not isinstance(self.positions.get(action.target), OptionsPosition):
                         errors.append(f"{path}: OPEN requires an options position")
