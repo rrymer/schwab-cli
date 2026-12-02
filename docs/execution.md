@@ -316,6 +316,29 @@ src/schwab_cli/
 
 Module names are proposed, not an indication that these implementations exist.
 
+### Diagnostic stdout journal (implemented)
+
+`execution/state.py` provides `StdoutJournal` as a deliberately **non-durable** first journal implementation. It writes one JSON object per line, flushes output, and assigns **process-local**, per-instance sequence numbers for inspecting the event flow. Those numbers restart from 1 when the process restarts and must never be used for replay, deduplication, durable reservations or order authorization.
+
+```python
+from schwab_cli.execution import EventKind, StdoutJournal, StrategyEvent
+
+journal = StdoutJournal()  # stdout; or StdoutJournal(stream) for testing
+event = StrategyEvent(
+    kind=EventKind.LOG_EMITTED,
+    instance_id="demo-instance",
+    definition_hash="demo-definition",
+    data={"message": "strategy started"},
+)
+journal.append(event)
+```
+
+`StrategyRunner(..., journal=StdoutJournal())` can also emit diagnostic events through `runner.emit_event(event)`. This is an **output acknowledgment, not a durable commit**. A runner configured with a non-durable journal rejects `process_order()` before constructing or submitting an order.
+
+**macOS Console option (manual, no new dependency):** pipe a diagnostic CLI's stdout through the built-in `logger` utility, for example `python your_diagnostic_script.py | tee >(logger -t schwab-cli)` in zsh. This displays the output while forwarding it to the macOS logging facility; visibility and retention in Console.app can vary with OS logging configuration. Native, filterable Unified Logging integration with an explicit subsystem can be added later through an optional macOS-specific adapter, not by treating system logs as an execution database.
+
+Never send tokens, account identifiers, or other secrets in diagnostic event data.
+
 ## 3. Database schema ERD
 
 **Chosen journal backend: SQLite only for v1**, through Python's standard-library `sqlite3`, behind a small `Journal` ABC. No Git-backed journal, no optional production backend, and no extra event-sourcing framework. Use foreign keys, explicit transactions and an appropriately durable journal mode/settings. The database records definition identity, durable decisions and broker correlation; broker order state is **not** a locally writable authority. A materialized projection may be rebuilt from events, but must never discard an unresolved reservation.
