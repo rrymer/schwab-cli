@@ -16,7 +16,7 @@ def equity_plan(*, manage_rules=None, steps=None):
     symbol = Equity("XYZ")
     position = EquityPosition(alias="short_xyz", symbol=symbol)
     if steps is None:
-        manage = StrategyStep(key="manage", rules=tuple(manage_rules or ()), destination="done")
+        manage = StrategyStep(key="manage", rules=tuple(manage_rules if manage_rules is not None else (rule(Log(message="noop", repeat=Repeat.ONCE)),)), destination="done")
         done = StrategyStep(key="done", rules=())
         steps = {"manage": manage, "done": done}
     return Strategy(
