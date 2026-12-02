@@ -25,24 +25,30 @@ strategy:
       rules:
         - id: 10
           name: flat
+          repeat: ONCE
           when: {ref: positions.short_xyz.is_flat}
           actions: [{action: ADVANCE}]
         - id: 20
           name: profit
+          repeat: ONCE
           when: {op: '<=', args: [{ref: xyz.ask}, 80]}
           actions:
-            - {action: CLOSE, target: short_xyz, repeat: ONCE,
+            - {action: CLOSE, target: short_xyz,
                order: {type: MARKET, tif: DAY}}
     done:
       rules: []
     enter:
       destination: manage
       rules:
-        - when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
+        - repeat: ONCE
+          repeat: ONCE
+          when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
           actions: [{action: ADVANCE}]
-        - when: {op: '<=', args: [{ref: xyz.bid}, 100]}
+        - repeat: ONCE
+          repeat: ONCE
+          when: {op: '<=', args: [{ref: xyz.bid}, 100]}
           actions:
-            - {action: SELL, target: short_xyz, sizing: 100, repeat: ONCE,
+            - {action: SELL, target: short_xyz, sizing: 100,
                order: {type: MARKET, tif: DAY}}
 """
 
