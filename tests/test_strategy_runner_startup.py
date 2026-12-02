@@ -71,6 +71,18 @@ class StartupTests(unittest.TestCase):
         self.assertIs(runner.order_factory, factory)
         factory.assert_not_called()
 
+    def test_event_journal_is_injected_after_recovery(self):
+        from schwab_cli.execution import Journal
+        event_journal = Mock(spec=Journal)
+        runner = self.startup.resume(
+            "instance-1",
+            strategy=self.strategy,
+            definition_hash="hash-1",
+            event_journal=event_journal,
+        )
+        self.assertIs(runner.journal, event_journal)
+        event_journal.append.assert_not_called()
+
     def test_missing_instance_never_becomes_fresh_entry(self):
         self.journal.recover.return_value = None
         with self.assertRaisesRegex(StartupReconciliationError, "cannot resume"):
