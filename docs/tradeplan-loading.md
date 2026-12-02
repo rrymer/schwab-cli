@@ -71,6 +71,7 @@ classDiagram
     class Rule {
         +int id?
         +str name?
+        +Repeat repeat
         +Expression condition
         +Action[] actions
     }
@@ -78,7 +79,6 @@ classDiagram
         <<abstract>>
         +int id?
         +str name?
-        +Repeat repeat
     }
     class Trade {
         <<abstract>>
