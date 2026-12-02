@@ -3,7 +3,7 @@
 import unittest
 from unittest.mock import patch
 
-from schwab_cli.main import main, run_loop
+from schwab_cli.main import main
 
 
 class MainEntrypointTests(unittest.TestCase):
