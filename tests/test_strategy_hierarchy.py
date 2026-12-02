@@ -130,3 +130,54 @@ def test_user_can_request_optional_rule_order_lint_later():
     plan = YamlDocumentLoader().load(source)
     assert plan.validate_rules(check_style=False).valid
     assert any("increase" in issue for issue in plan.validate_rules().errors)
+
+
+def test_parser_reports_nested_location_for_malformed_action():
+    source = SHORT.replace("sizing: 100, repeat: ONCE", "sizing: false, repeat: ONCE")
+    with pytest.raises(
+        TradePlanSemanticError,
+        match=r"strategy\.steps\.entry\.rules\[1\]\.actions\[0\]\.sizing",
+    ):
+        YamlDocumentLoader().load(source)
+
+
+def test_action_order_is_not_derived_from_numeric_ids():
+    source = SHORT.replace(
+        "    done:\n      rules: []",
+        """    done:
+      rules: []""",
+    )
+    plan = YamlDocumentLoader().load(source)
+    actions = plan.steps["manage"].rules[1].actions
+    assert [action.verb for action in actions] == ["CLOSE"]
+    assert plan.steps["manage"].destination == "done"
+    assert plan.steps["manage"].rules[0].id == 10
+    assert plan.steps["manage"].rules[1].id == 20
+
+
+def test_parser_rejects_invalid_expression_arity_and_deprecated_actions():
+    malformed = SHORT.replace(
+        "args: [{ref: xyz.ask}, 80]", "args: [{ref: xyz.ask}]"
+    )
+    with pytest.raises(TradePlanSemanticError, match="requires 2 operand"):
+        YamlDocumentLoader().load(malformed)
+
+    deprecated = SHORT.replace("action: SELL", "action: STOP")
+    with pytest.raises(TradePlanSemanticError, match="unsupported action 'STOP'"):
+        YamlDocumentLoader().load(deprecated)
+
+
+def test_parser_rejects_missing_repeat_without_inference():
+    source = SHORT.replace("sizing: 100, repeat: ONCE", "sizing: 100")
+    with pytest.raises(TradePlanSemanticError, match="requires explicit repeat"):
+        YamlDocumentLoader().load(source)
+
+
+def test_parse_rejects_explicit_null_repeat_and_bad_order_enum():
+    source = SHORT.replace("sizing: 100, repeat: ONCE", "sizing: 100, repeat: null")
+    with pytest.raises(TradePlanSemanticError, match="repeat"):
+        YamlDocumentLoader().load(source)
+
+    source = SHORT.replace("type: MARKET, tif: DAY", "type: BANANA, tif: DAY")
+    with pytest.raises(TradePlanSemanticError, match="unsupported value 'BANANA'"):
+        YamlDocumentLoader().load(source)
