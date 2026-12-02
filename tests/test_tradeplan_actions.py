@@ -1,277 +1,101 @@
-"""Typed qkt-inspired action semantics, entirely offline."""
+"""Tests for typed, stateless action declarations and their YAML compiler."""
 import unittest
 from dataclasses import FrozenInstanceError
-from datetime import datetime, timezone
-from decimal import Decimal
 
-from schwab_cli.tradeplans.contracts import (
-    Action, ExerciseType, Literal, Operation, Option, OptionRight,
-    Reference, SettlementType, Symbol,
+from schwab_cli.tradeplans.contracts import Literal, Reference
+from schwab_cli.tradeplans.core import (
+    Action, Advance, Buy, Cancel, CancelScope, Close, Log, Open,
+    OrderKind, OrderSpec, PriceEffect, Repeat, Sell, TimeInForce, Trade,
 )
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
-from schwab_cli.tradeplans.resolver import ContractResolver
 from schwab_cli.tradeplans.semantics import (
-    ActionCompiler, BracketSpec, Buy, Cancel, CancelAll, Close, CloseAll,
-    ExpressionCompiler, Flatten, Latch, Log, OcoEntry, OpenOptions, OrderType,
-    Resize, Sell, SizingSpec, Stop, Trade, TradePlanSemanticError,
+    ActionCompiler, ExpressionCompiler, TradePlanSemanticError,
 )
 
 
-class ConcreteActionTests(unittest.TestCase):
+class ActionTests(unittest.TestCase):
     def setUp(self):
-        names = {
-            "SPXW  261218P06000000": (Decimal("6000"), OptionRight.PUT),
-            "SPXW  261218P05950000": (Decimal("5950"), OptionRight.PUT),
-            "SPXW  261218C06100000": (Decimal("6100"), OptionRight.CALL),
-        }
-        contracts = {
-            name: Option(
-                name, underlying=Symbol("SPX"),
-                expiration=datetime(2026, 12, 18, 21, tzinfo=timezone.utc),
-                strike=strike, right=right, multiplier=Decimal("100"),
-                settlement_type=SettlementType.CASH,
-                exercise_type=ExerciseType.EUROPEAN,
-            )
-            for name, (strike, right) in names.items()
-        }
-        self.compiler = ActionCompiler(resolver=ContractResolver(contracts.get))
-        self.aliases = {"spy", "qqq"}
+        self.compiler = ActionCompiler()
 
-    def compile(self, **values):
-        return self.compiler.compile(values, self.aliases)
+    def action(self, verb, **fields):
+        return self.compiler.compile({"action": verb, **fields})
 
-    def test_base_action_and_trade_are_abstract(self):
+    def test_stateless_abstract_actions(self):
         with self.assertRaises(TypeError):
             Action()
         with self.assertRaises(TypeError):
-            Trade(target="spy")
-        self.assertIsInstance(self.compile(action="BUY", target="spy", sizing=1), Action)
-
-    def test_buy_sell_and_close_have_typed_parameters(self):
-        buy = self.compile(action="buy", target="spy", sizing=2)
-        sell = self.compile(action="sell", target="spy", sizing={"unit": "USD", "value": 1500})
-        close = self.compile(action="close", target="spy")
+            Trade(target="short", order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY),
+                  repeat=Repeat.ONCE)
+        buy = self.action("BUY", target="short", sizing=100, repeat="ONCE")
         self.assertIsInstance(buy, Buy)
-        self.assertIsInstance(sell, Sell)
-        self.assertIs(type(buy).__bases__[0], Trade)
-        self.assertIs(type(sell).__bases__[0], Trade)
-        self.assertIsInstance(close, Close)
-        self.assertEqual([buy.verb, sell.verb, close.verb], ["BUY", "SELL", "CLOSE"])
-        self.assertEqual(buy.arguments, {"sizing": 2})
-        self.assertEqual(sell.sizing, SizingSpec(Literal(1500), "USD"))
+        self.assertEqual(buy.verb, "BUY")
+        self.assertIs(buy.repeat, Repeat.ONCE)
         with self.assertRaises(FrozenInstanceError):
-            buy.target = "qqq"
+            buy.target = "different"
 
-    def test_qkt_order_variants_and_tif(self):
-        cases = (
-            ({"type": "MARKET"}, "MARKET"),
-            ({"type": "LIMIT", "limit_price": {"ref": "spy.ask"}, "tif": "DAY"}, "LIMIT"),
-            ({"type": "STOP", "stop_price": 612}, "STOP"),
-            ({"type": "STOP_LIMIT", "stop_price": 612, "limit_price": 613}, "STOP_LIMIT"),
-            ({"type": "TRAILING_BY", "trail": 4}, "TRAILING_BY"),
-            ({"type": "TRAILING_PCT", "trail": 2}, "TRAILING_PCT"),
-            ({"type": "LIMIT", "limit_price": 500, "tif": "GTD",
-              "until": {"ref": "NOW.timestamp"}}, "LIMIT"),
+    def test_action_variants_and_metadata(self):
+        for name, expected in (("SELL", Sell), ("OPEN", Open), ("CLOSE", Close),
+                               ("CANCEL", Cancel), ("LOG", Log)):
+            kwargs = {"target": "short"} if name in ("CANCEL", "CLOSE") else (
+                {"target": "short", "sizing": 1} if name in ("SELL", "OPEN")
+                else {"message": "hello"})
+            if name == "OPEN":
+                kwargs["order"] = {"type": "LIMIT", "tif": "GTC",
+                                   "limit_price": 5, "price_effect": "CREDIT"}
+            value = self.action(name, id=10, name="test", repeat="ONCE", **kwargs)
+            self.assertIsInstance(value, expected)
+            self.assertEqual((value.id, value.name), (10, "test"))
+
+    def test_advance_is_restricted_to_exactly_action_key(self):
+        self.assertEqual(self.action("ADVANCE"), Advance())
+        for extra in ({"repeat": "ONCE"}, {"name": "go"}, {"id": 10},
+                      {"message": "done"}, {"target": "short"}):
+            with self.subTest(extra=extra), self.assertRaises(TradePlanSemanticError):
+                self.action("ADVANCE", **extra)
+
+    def test_repeat_is_mandatory_for_every_other_action(self):
+        for data in (
+            {"action": "BUY", "target": "short", "sizing": 1},
+            {"action": "LOG", "message": "hello"},
+            {"action": "CANCEL", "target": "short"},
+        ):
+            with self.subTest(data=data), self.assertRaisesRegex(
+                TradePlanSemanticError, "requires explicit repeat"
+            ):
+                self.compiler.compile(data)
+
+    def test_limit_day_once_is_valid_syntax_but_invalid_strategy(self):
+        action = self.action(
+            "CLOSE", target="short", repeat="ONCE",
+            order={"type": "LIMIT", "tif": "DAY", "limit_price": 102},
         )
-        for order_data, kind in cases:
-            with self.subTest(order_data=order_data):
-                trade = self.compile(action="BUY", target="spy", sizing=1,
-                                     order=order_data)
-                self.assertIsInstance(trade.order, OrderType)
-                self.assertEqual(trade.order.type, kind)
-                if kind == "LIMIT":
-                    self.assertIsInstance(trade.order.limit_price, (Reference, Literal))
+        self.assertEqual(action.order.kind, OrderKind.LIMIT)
+        self.assertEqual(action.order.limit_price, Literal(102))
+        self.assertEqual(action.repeat, Repeat.ONCE)
 
-    def test_invalid_order_fields_fail_during_compilation(self):
+    def test_position_scoped_cancel(self):
+        cancel = self.action(
+            "CANCEL", target="short", scope="PLAN_POSITION", repeat="ON_FALSE"
+        )
+        self.assertEqual(cancel.scope, CancelScope.PLAN_POSITION)
+
+    def test_malformed_action_and_order_are_rejected(self):
         invalid = (
-            {"type": "LIMIT"},
-            {"type": "MARKET", "limit_price": 500},
-            {"type": "STOP_LIMIT", "stop_price": 500},
-            {"type": "STOP", "stop_price": -4},
-            {"type": "LIMIT", "limit_price": 500, "tif": "GTD"},
-            {"type": "LIMIT", "limit_price": 500, "tif": "DAY", "until": 123},
-            {"type": "MAGIC"},
-            {"type": "MARKET", "unknown": 1},
-            {"type": "TRAILING_PCT", "trail": 0},
+            {"action": "RESIZE", "target": "short", "repeat": "ONCE"},
+            {"action": "BUY", "target": "short", "sizing": -2, "repeat": "ONCE"},
+            {"action": "CLOSE", "target": "short", "repeat": "ONCE",
+             "order": {"type": "LIMIT", "tif": "DAY"}},
+            {"action": "CLOSE", "target": "short", "repeat": "ONCE",
+             "order": {"type": "MARKET", "limit_price": 10}},
+            {"action": "BUY", "target": "short", "sizing": 1,
+             "repeat": "ONCE", "id": "x"},
         )
-        for order in invalid:
-            with self.subTest(order=order), self.assertRaises(TradePlanSemanticError):
-                self.compile(action="BUY", target="spy", sizing=1, order=order)
+        for data in invalid:
+            with self.subTest(data=data), self.assertRaises((ValueError, TypeError)):
+                self.compiler.compile(data)
 
-    def test_bracket_requires_both_exits(self):
-        buy = self.compile(action="BUY", target="spy", sizing=1,
-                           bracket={"stop_loss": {"ref": "spy.low"},
-                                    "take_profit": {"ref": "spy.high"}})
-        self.assertIsInstance(buy.bracket, BracketSpec)
-        with self.assertRaises(TradePlanSemanticError):
-            self.compile(action="BUY", target="spy", sizing=1,
-                         bracket={"stop_loss": 500})
-
-    def test_resize_cancel_all_flatten_and_log(self):
-        instances = (
-            ({"action": "RESIZE", "target": "spy", "sizing": 5,
-              "min_step": 2}, Resize),
-            ({"action": "CANCEL", "target": "spy"}, Cancel),
-            ({"action": "CANCEL_ALL"}, CancelAll),
-            ({"action": "CLOSE_ALL"}, CloseAll),
-            ({"action": "FLATTEN"}, Flatten),
-            ({"action": "LOG", "message": "hello", "level": "WARN"}, Log),
-            ({"action": "STOP"}, Stop),
-        )
-        for source, expected in instances:
-            with self.subTest(source=source):
-                self.assertIsInstance(self.compile(**source), expected)
-
-    def test_oco_entry_requires_exactly_two_entries(self):
-        action = self.compile(action="OCO_ENTRY", entries=[
-            {"action": "BUY", "target": "spy", "sizing": 2,
-             "order": {"type": "STOP", "stop_price": 650}},
-            {"action": "SELL", "target": "spy", "sizing": 2,
-             "order": {"type": "STOP", "stop_price": 550}},
-        ])
-        self.assertIsInstance(action, OcoEntry)
-        self.assertEqual(tuple(x.verb for x in action.entries), ("BUY", "SELL"))
-        for entries in ([], [{"action": "BUY", "target": "spy", "sizing": 1}]):
-            with self.assertRaises(TradePlanSemanticError):
-                self.compile(action="OCO_ENTRY", entries=entries)
-
-    def test_latch_entry_is_typed_and_unexecuted(self):
-        action = self.compile(
-            action="LATCH", target="spy", offset=0.5, arm="5m",
-            entries=[
-                {"type": "LIMIT", "direction": "RETRACE", "distance": 4,
-                 "sizing": 1, "expire": "2h"},
-                {"type": "MARKET", "target": "qqq", "sizing": 2},
-            ],
-        )
-        self.assertIsInstance(action, Latch)
-        self.assertEqual(action.entries[0].direction, "RETRACE")
-        self.assertEqual(action.entries[1].target, "qqq")
-        for bad in ({"offset": -1}, {"entries": []}, {"arm": ""}):
-            kwargs = dict(action="LATCH", target="spy", offset=0.5, arm="5m",
-                          entries=[{"type": "MARKET", "sizing": 1}])
-            kwargs.update(bad)
-            with self.assertRaises(TradePlanSemanticError):
-                self.compile(**kwargs)
-
-    def test_oco_market_entries_are_rejected(self):
-        with self.assertRaisesRegex(TradePlanSemanticError, "pending"):
-            self.compile(action="OCO_ENTRY", entries=[
-                {"action": "BUY", "target": "spy", "sizing": 1},
-                {"action": "SELL", "target": "spy", "sizing": 1},
-            ])
-
-    def test_options_structure_uses_explicit_option_symbols(self):
-        action = self.compile(action="OPEN", target="ps",
-                              sizing={"unit": "PCT_RISK", "value": 1},
-                              legs=[
-                                  {"side": "SELL", "symbol": "SPXW  261218P06000000"},
-                                  {"side": "BUY", "symbol": "SPXW  261218P05950000"},
-                              ])
-        self.assertIsInstance(action, OpenOptions)
-        self.assertIsInstance(action, Trade)
-        self.assertIsInstance(action.legs[0], Sell)
-        self.assertIsInstance(action.legs[1], Buy)
-        self.assertEqual(action.legs[0].target.underlying, Symbol("SPX"))
-        self.assertEqual(action.legs[0].target.strike, Decimal("6000"))
-        self.assertEqual(action.legs[0].target.right, OptionRight.PUT)
-        self.assertEqual(action.legs[0].target.settlement_type, SettlementType.CASH)
-        self.assertEqual(action.legs[0].target.exercise_type, ExerciseType.EUROPEAN)
-        self.assertEqual(action.legs[0].target.expiration, datetime(2026, 12, 18, 21, tzinfo=timezone.utc))
-        self.assertEqual(action.legs[1].target.name, "SPXW  261218P05950000")
-        self.assertEqual(action.legs[1].target.underlying, Symbol("SPX"))
-        self.assertEqual(action.sizing.unit, "PCT_RISK")
-
-    def test_one_leg_options_and_integer_ratios(self):
-        action = self.compile(
-            action="OPEN", target="call", sizing=2,
-            legs=[{"side": "BUY", "symbol": "SPXW  261218C06100000", "ratio": 3}],
-        )
-        self.assertIsInstance(action, Trade)
-        self.assertEqual(len(action.legs), 1)
-        self.assertIsInstance(action.legs[0], Buy)
-        self.assertEqual(action.legs[0].sizing.value, Literal(3))
-        self.assertIsInstance(action.legs[0].target, Option)
-        self.assertEqual(action.legs[0].target.underlying.name, "SPX")
-        self.assertNotIsInstance(action.legs[0], Sell)
-        self.assertNotIsInstance(self.compile(action="SELL", target="spy", sizing=1), Buy)
-
-    def test_invalid_composite_shapes_fail_closed(self):
-        spec = dict(action="OPEN", target="ps", sizing=1,
-                    legs=[{"side": "SELL", "symbol": "SPXW  261218P06000000"}])
-        for legs in ([],
-                     [{"side": "SELL", "symbol": "SPXW  261218P06000000", "ratio": 1.5}],
-                     [{"side": "BUY", "option_type": "PUT", "delta": .2}]):
-            with self.subTest(legs=legs), self.assertRaises(TradePlanSemanticError):
-                self.compile(**{**spec, "legs": legs})
-        with self.assertRaises(TradePlanSemanticError):
-            OpenOptions(target="ps", sizing=SizingSpec(Literal(1)),
-                        legs=(self.compile(action="BUY", target="spy", sizing=1),))
-
-    def test_option_yaml_uses_only_symbol_and_validates_metadata(self):
-        spec = dict(action="OPEN", target="spread", sizing=1,
-                    legs=[{"side": "SELL", "symbol": "SPXW  261218P06000000"},
-                          {"side": "BUY", "symbol": "SPXW  261218P05950000"}])
-        spread = self.compile(**spec)
-        self.assertEqual(spread.legs[0].target.strike, Decimal("6000"))
-        self.assertEqual(spread.legs[1].target.strike, Decimal("5950"))
-        with self.assertRaisesRegex(TradePlanSemanticError, "unsupported fields"):
-            self.compile(**{**spec, "legs": [
-                {"side": "SELL", "symbol": "SPXW  261218P06000000", "strike": 5900}
-            ]})
-        with self.assertRaisesRegex(TradePlanSemanticError, "Unresolved"):
-            self.compile(**{**spec, "legs": [
-                {"side": "SELL", "symbol": "SPXW  261218P06500000"}
-            ]})
-        with self.assertRaisesRegex(TradePlanSemanticError, "requires an injected"):
-            ActionCompiler().compile(spec, self.aliases)
-
-    def test_invalid_actions_fail_closed(self):
-        invalid = (
-            {"action": "MAGIC"},
-            {"action": "BUY", "target": "missing", "sizing": 1},
-            {"action": "BUY", "target": "spy"},
-            {"action": "BUY", "target": "spy", "sizing": -1},
-            {"action": "BUY", "target": "spy", "sizing": "not-a-size"},
-            {"action": "CLOSE", "target": "spy", "sizing": 1},
-            {"action": "STOP", "message": "bad"},
-            {"action": "LOG", "message": "ok", "level": "TRACE"},
-        )
-        for item in invalid:
-            with self.subTest(item=item), self.assertRaises(TradePlanSemanticError):
-                self.compile(**item)
-
-    def test_full_plan_preserves_expression_typed_order(self):
-        plan = YamlDocumentLoader().load("""
-strategy:
-  name: order_demo
-  version: 1
-  symbols:
-    spy: {source: "BACKTEST:SPY", timeframe: "1h"}
-plan:
-  id: example
-  entry: open
-  blocks:
-    open:
-      when: {op: ">", args: [{ref: spy.close}, 600]}
-      then:
-        action: BUY
-        target: spy
-        sizing: {unit: USD, value: 1000}
-        order:
-          type: LIMIT
-          limit_price: {ref: spy.close}
-          tif: DAY
-        next: done
-    done:
-      when: {op: "*"}
-      then: {action: STOP}
-""")
-        trade = plan.steps[0].actions[0]
-        self.assertIsInstance(trade, Buy)
-        self.assertEqual(trade.order.limit_price, Reference("spy.close"))
-        self.assertEqual(plan.strategy.rules[0].actions[0], trade)
-        self.assertIsInstance(plan.strategy.rules[0].condition, Operation)
+    def test_expression_compiler_normalizes_legacy_alias(self):
+        expr = ExpressionCompiler().compile({"ref": "POSITION.short"})
+        self.assertEqual(expr, Reference("positions.short.quantity"))
 
 
 if __name__ == "__main__":

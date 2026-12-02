@@ -12,8 +12,9 @@ from typing import Any, Mapping
 
 import yaml
 
-from .contracts import DocumentLoader, GraphValidator, PlanCompiler, SemanticInterpreter, TradePlan
-from .semantics import AcyclicPlanValidator, QktYamlPlanCompiler, QktYamlSemanticInterpreter
+from .core import DocumentLoader, Strategy
+from .resolver import ContractResolver
+from .semantics import StrategyCompiler, TradePlanSemanticError
 
 
 class DocumentLoadError(ValueError):
@@ -82,11 +83,7 @@ def _primitive_tree(value: Any, *, max_depth: int, max_nodes: int) -> Any:
 
 
 class YamlDocumentLoader(DocumentLoader):
-    """Produce a validated TradePlan from YAML *text*, never a path.
-
-    Parsing, semantic interpretation, compilation and graph validation remain
-    independently testable strategies. No orders or network calls occur here.
-    """
+    """Load a nested Strategy from YAML text without any broker I/O."""
 
     def __init__(
         self,
@@ -94,18 +91,14 @@ class YamlDocumentLoader(DocumentLoader):
         max_bytes: int = 1_048_576,
         max_depth: int = 64,
         max_nodes: int = 100_000,
-        interpreter: SemanticInterpreter | None = None,
-        compiler: PlanCompiler | None = None,
-        validator: GraphValidator | None = None,
+        resolver: ContractResolver | None = None,
     ) -> None:
         if any(type(x) is not int or x <= 0 for x in (max_bytes, max_depth, max_nodes)):
             raise ValueError("Loader limits must be positive integers")
         self.max_bytes = max_bytes
         self.max_depth = max_depth
         self.max_nodes = max_nodes
-        self.interpreter = interpreter if interpreter is not None else QktYamlSemanticInterpreter()
-        self.compiler = compiler if compiler is not None else QktYamlPlanCompiler()
-        self.validator = validator if validator is not None else AcyclicPlanValidator()
+        self.compiler = StrategyCompiler(resolver=resolver)
 
     def _parse_mapping(self, source: str) -> Mapping[str, Any]:
         if type(source) is not str:
@@ -122,13 +115,17 @@ class YamlDocumentLoader(DocumentLoader):
         except (yaml.YAMLError, RecursionError, OverflowError) as exc:
             raise DocumentLoadError(f"Invalid YAML document: {exc}") from exc
 
-    def load(self, source: str) -> TradePlan:
-        """Load and validate a typed TradePlan from a supported YAML document."""
+    def load(self, source: str) -> Strategy:
+        """Parse, marshal and validate the Strategy/Step/Rule/Action hierarchy."""
         document = self._parse_mapping(source)
-        strategy = self.interpreter.interpret(document)
-        plan = self.compiler.compile(strategy, document)
-        self.validator.validate(plan)
-        return plan
+        try:
+            strategy = self.compiler.compile(document)
+            strategy.validate_rules(check_style=False).raise_for_errors()
+            return strategy
+        except (TypeError, ValueError) as exc:
+            if isinstance(exc, TradePlanSemanticError):
+                raise
+            raise TradePlanSemanticError(str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -142,8 +139,8 @@ class FileDocumentLoader:
     path: Path
     document_loader: DocumentLoader
 
-    def load(self) -> TradePlan:
-        """Read a bounded UTF-8 file and return a validated TradePlan."""
+    def load(self) -> Strategy:
+        """Read a bounded UTF-8 file and return a validated Strategy."""
         limit = getattr(self.document_loader, "max_bytes", 1_048_576)
         if type(limit) is not int or limit <= 0:
             raise ValueError("Document loader max_bytes must be a positive integer")
