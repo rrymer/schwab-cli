@@ -24,7 +24,6 @@ strategy:
       destination: stop
       rules:
         - repeat: ONCE
-          repeat: ONCE
           when: {op: ">", args: [{ref: spy.close}, 500]}
           actions:
             - {action: BUY, target: shares, sizing: 1,
