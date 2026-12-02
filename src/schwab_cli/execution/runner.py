@@ -14,9 +14,8 @@ from decimal import Decimal
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OrderInstruction, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
-from .order_request import OrderRequest
 
 
 class StrategyRunner:
@@ -35,7 +34,7 @@ class StrategyRunner:
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
-        order_factory: Callable[[OrderRequest], Any] | None = None,
+        order_factory: Callable[[OrderInstruction], Any] | None = None,
         poll_seconds: float = 5.0,
     ) -> None:
         if not isinstance(strategy, Strategy):
@@ -139,7 +138,7 @@ class StrategyRunner:
             raise ValueError(f"Undeclared order target: {action.target!r}")
 
         if isinstance(action, Cancel):
-            request = OrderRequest(
+            request = OrderInstruction(
                 action=action, position=position, cancel_scope=action.scope,
             )
         else:
@@ -159,7 +158,7 @@ class StrategyRunner:
                     raise PlanConditionError("Order price must be a finite positive number")
                 return Decimal(str(value))
 
-            request = OrderRequest(
+            request = OrderInstruction(
                 action=action,
                 position=position,
                 quantity=quantity,
@@ -200,18 +199,18 @@ class StrategyRunner:
                 status = order.get_status()
                 order.record_status(status)
 
-                if status == "FILLED":
+                if status is OrderStatus.FILLED:
                     order.filled()
                     return True
-                if status == "REJECTED":
+                if status is OrderStatus.REJECTED:
                     order.rejected()
                     return False
-                if status in {"CANCELED", "EXPIRED"}:
+                if status in {OrderStatus.CANCELED, OrderStatus.EXPIRED}:
                     order.closed()
                     return False
                 if status not in {
-                    "NEW", "PENDING_ACTIVATION", "WORKING",
-                    "PARTIALLY_FILLED", "PENDING_CANCEL",
+                    OrderStatus.NEW, OrderStatus.PENDING_ACTIVATION, OrderStatus.WORKING,
+                    OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL,
                 }:
                     raise RuntimeError(f"Unrecognized order status: {status!r}")
                 self.wait()
