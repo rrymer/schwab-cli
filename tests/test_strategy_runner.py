@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock, patch
 
 from schwab_cli.execution import StrategyRunner
+from schwab_cli.tradeplans.core import Advance, Cancel, CancelScope, Log, Repeat
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 from schwab_cli.tradeplans.monitor import PlanConditionError, observe_step
 
@@ -81,11 +82,59 @@ class StrategyRunnerTests(unittest.TestCase):
         runner.update({"spy.close": 550})
         self.assertEqual([a.message for a in runner.actions], ["first", "next"])
 
-    def test_default_act_fails_closed(self):
+    def test_log_action_uses_process_log(self):
         runner = StrategyRunner(self.strategy)
+        with patch.object(runner, "process_log") as process_log, patch.object(
+            runner, "process_order"
+        ) as process_order:
+            self.assertFalse(runner.update({"spy.close": 550}))
+            process_log.assert_called_once()
+            self.assertIsInstance(process_log.call_args.args[0], Log)
+            process_order.assert_not_called()
+
+    def test_process_log_emits_message(self):
+        runner = StrategyRunner(self.strategy)
+        with self.assertLogs("schwab_cli.execution.runner", level="INFO") as logs:
+            runner.update({"spy.close": 550})
+        self.assertEqual(logs.output, ["INFO:schwab_cli.execution.runner:demo_runner: first"])
+
+    def test_trade_action_dispatches_to_process_order(self):
+        plan = YamlDocumentLoader().load(PLAN.replace(
+            '- {action: LOG, message: "first", repeat: ONCE}',
+            '- {action: BUY, target: shares, sizing: 1, repeat: ONCE, '
+            'order: {type: MARKET, tif: DAY}}',
+        ))
+        runner = StrategyRunner(plan)
+        with patch.object(runner, "process_order") as process_order, patch.object(
+            runner, "process_log"
+        ) as process_log:
+            runner.update({"spy.close": 550})
+            process_order.assert_called_once()
+            self.assertEqual(process_order.call_args.args[0].verb, "BUY")
+            process_log.assert_not_called()
+
+    def test_default_process_order_fails_closed(self):
+        plan = YamlDocumentLoader().load(PLAN.replace(
+            '- {action: LOG, message: "first", repeat: ONCE}',
+            '- {action: BUY, target: shares, sizing: 1, repeat: ONCE, '
+            'order: {type: MARKET, tif: DAY}}',
+        ))
+        runner = StrategyRunner(plan)
         with self.assertRaisesRegex(NotImplementedError, "SQLite reservations"):
             runner.update({"spy.close": 550})
         self.assertEqual(runner.active_step_key, "enter")
+
+    def test_cancel_uses_order_management_not_log(self):
+        runner = StrategyRunner(self.strategy)
+        action = Cancel(target="shares", repeat=Repeat.ONCE, scope=CancelScope.PLAN_POSITION)
+        with patch.object(runner, "process_order") as process_order:
+            runner.act(action)
+            process_order.assert_called_once_with(action)
+
+    def test_unknown_action_fails_closed(self):
+        runner = StrategyRunner(self.strategy)
+        with self.assertRaisesRegex(TypeError, "Unsupported strategy action"):
+            runner.act(Advance())
 
     def test_no_matching_rule_does_not_act(self):
         runner = StrategyRunner(self.strategy)
