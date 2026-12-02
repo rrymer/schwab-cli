@@ -714,18 +714,63 @@ then:
   next: END
 ```
 
-For an offline test or injected loader, a lookup returns validated `Option`
-objects keyed by the full broker symbol:
+For an offline test or notebook, define each option with full contract
+metadata and inject a lookup that returns the matching `Option`. The timestamp
+and convention values below are **illustrative fixture values**, not verified
+Schwab contract metadata. For live trading, replace them with authoritative
+contract terms.
 
 ```python
+from datetime import datetime, timezone
+from decimal import Decimal
+from pathlib import Path
+
+from schwab_cli.tradeplans import get_loader
+from schwab_cli.tradeplans.contracts import Option, Symbol
 from schwab_cli.tradeplans.resolver import ContractResolver
-from schwab_cli.tradeplans.semantics import ActionCompiler, QktYamlPlanCompiler
+
+expiry = datetime(2026, 12, 18, 21, 0, tzinfo=timezone.utc)
+underlying = Symbol("SPX")
+
+metadata = {
+    "SPXW  261218P06000000": Option(
+        name="SPXW  261218P06000000",
+        underlying=underlying,
+        expiration=expiry,
+        strike=Decimal("6000"),
+        right=Option.Right.PUT,
+        multiplier=Decimal("100"),
+        settlement_type=Option.Settlement.CASH,
+        exercise_type=Option.Exercise.EUROPEAN,
+    ),
+    "SPXW  261218P05950000": Option(
+        name="SPXW  261218P05950000",
+        underlying=underlying,
+        expiration=expiry,
+        strike=Decimal("5950"),
+        right=Option.Right.PUT,
+        multiplier=Decimal("100"),
+        settlement_type=Option.Settlement.CASH,
+        exercise_type=Option.Exercise.EUROPEAN,
+    ),
+}
+
+resolver = ContractResolver(metadata.get)
+strategy = get_loader(Path("spx_put_credit.yaml"), resolver=resolver).load()
+
+print(strategy.name)
+print([leg.contract.strike for leg in strategy.positions["credit_spread"].legs])
+# [Decimal('6000'), Decimal('5950')]
+```
+
+The YAML file must define `strategy.positions.credit_spread` with the same
+two option symbols, as shown in the multileg example above. You can also
+load already-read YAML **text** directly:
+
+```python
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 
-# contracts: dict[str, Option], populated from trusted fixture metadata
-resolver = ContractResolver(contracts.get)
-compiler = QktYamlPlanCompiler(actions=ActionCompiler(resolver=resolver))
-plan = YamlDocumentLoader(compiler=compiler).load(yaml_text)
+strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 ```
 
 This deliberately does **not** infer SPX contract conventions from the root,
