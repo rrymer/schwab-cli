@@ -1,5 +1,7 @@
 """Offline contract resolution and inconsistency tests."""
 import unittest
+import tempfile
+from pathlib import Path
 from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
@@ -9,6 +11,7 @@ from schwab_cli.tradeplans.contracts import (
 )
 from schwab_cli.tradeplans.resolver import ContractResolutionError, ContractResolver
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from schwab_cli.tradeplans import get_loader
 from schwab_cli.tradeplans.semantics import TradePlanSemanticError
 from schwab_cli.tradeplans.core import Open, OptionsPosition
 
@@ -102,6 +105,20 @@ strategy:
         self.assertEqual(tuple(leg.contract.strike for leg in position.legs),
                          (Decimal("6000"), Decimal("5950")))
         self.assertIsInstance(result.steps["enter"].rules[0].actions[0], Open)
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "spread.yaml"
+            path.write_text(source, encoding="utf-8")
+            by_path = get_loader(path, resolver=resolver).load()
+            self.assertEqual(
+                tuple(leg.contract.strike for leg in by_path.positions["put_spread"].legs),
+                (Decimal("6000"), Decimal("5950")),
+            )
+            by_class = get_loader(path, loader=YamlDocumentLoader, resolver=resolver).load()
+            self.assertEqual(by_class.id, "spread")
+            with self.assertRaisesRegex(ValueError, "loader instance"):
+                get_loader(path, loader=YamlDocumentLoader(), resolver=resolver)
+            with self.assertRaisesRegex(TradePlanSemanticError, "requires an injected"):
+                get_loader(path).load()
         with self.assertRaisesRegex(TradePlanSemanticError, "requires an injected"):
             YamlDocumentLoader().load(source)
 
