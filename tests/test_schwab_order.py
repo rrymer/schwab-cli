@@ -2,7 +2,7 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock
 
-from schwab_cli.execution.broker import ExecutionContext, ReservationJournal
+from schwab_cli.execution.broker import ExecutionContext, ReservationJournal, order_factory
 from schwab_cli.execution.schwab import SchwabOrder, build_payload, schwab_order_factory
 from schwab_cli.execution.state import EventKind, StdoutJournal
 from schwab_cli.tradeplans.contracts import Equity
@@ -53,6 +53,43 @@ class SchwabOrderTests(unittest.TestCase):
         self.assertEqual(self.journal.events, [])
         self.assertEqual(self.transport.mock_calls, [])
         self.assertEqual(self.ownership.mock_calls, [])
+
+    def test_decorator_resolves_context_per_invocation(self):
+        second = replace(self.context, invocation_id="two")
+        provider = Mock(side_effect=[self.context, second])
+        builder = Mock(side_effect=lambda instruction, journal, identity:
+                       SchwabOrder(instruction, journal=journal, context=identity,
+                                   transport=self.transport, ownership=self.ownership))
+        factory = order_factory(provider)(builder)
+        provider.assert_not_called()
+        builder.assert_not_called()
+        first_order = factory(self.instruction, self.journal)
+        second_order = factory(self.instruction, self.journal)
+        self.assertIs(first_order.context, self.context)
+        self.assertIs(second_order.context, second)
+        self.assertEqual(provider.call_count, 2)
+        builder.assert_any_call(self.instruction, self.journal, self.context)
+        builder.assert_called_with(self.instruction, self.journal, second)
+
+    def test_decorator_rejects_invalid_context_before_build(self):
+        builder = Mock()
+        factory = order_factory(lambda _: None)(builder)
+        with self.assertRaisesRegex(TypeError, "Expected ExecutionContext"):
+            factory(self.instruction, self.journal)
+        builder.assert_not_called()
+
+    def test_decorator_rejects_non_order(self):
+        factory = order_factory(lambda _: self.context)(lambda *_: object())
+        with self.assertRaisesRegex(TypeError, "Expected Order"):
+            factory(self.instruction, self.journal)
+
+    def test_decorator_rejects_journal_mismatch(self):
+        other = MemoryReservationJournal()
+        factory = order_factory(lambda _: self.context)(
+            lambda instruction, journal, identity: self.factory(instruction, other)
+        )
+        with self.assertRaisesRegex(ValueError, "Journal mismatch"):
+            factory(self.instruction, self.journal)
 
     def test_equity_payload(self):
         self.assertEqual(build_payload(self.instruction), {
