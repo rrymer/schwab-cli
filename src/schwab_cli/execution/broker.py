@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import wraps
 from typing import Callable, Protocol
 
 from ..tradeplans.core import Order, OrderInstruction
@@ -44,24 +45,28 @@ class OwnershipResolver(Protocol):
         ...
 
 
+OrderFactory = Callable[[OrderInstruction, Journal], Order]
 OrderBuilder = Callable[[OrderInstruction, Journal, ExecutionContext], Order]
+ContextProvider = Callable[[OrderInstruction], ExecutionContext]
 
 
-def order_factory(
-    builder: OrderBuilder,
-    context: Callable[[OrderInstruction], ExecutionContext],
-) -> Callable[[OrderInstruction, Journal], Order]:
-    """Bind an approved broker builder and a local invocation context provider.
+def order_factory(context: ContextProvider) -> Callable[[OrderBuilder], OrderFactory]:
+    """Decorate a broker builder with context injection and contract checks.
 
     Providers and builders must not perform broker I/O during construction.
     The provider must supply the pinned action identity, not guess it.
     """
-    def build(instruction: OrderInstruction, journal: Journal) -> Order:
-        identity = context(instruction)
-        if not isinstance(identity, ExecutionContext):
-            raise TypeError("Expected ExecutionContext")
-        order = builder(instruction, journal, identity)
-        if not isinstance(order, Order) or order.journal is not journal:
-            raise TypeError("Builder must return an Order sharing the journal")
-        return order
-    return build
+    def decorate(builder: OrderBuilder) -> OrderFactory:
+        @wraps(builder)
+        def build(instruction: OrderInstruction, journal: Journal) -> Order:
+            identity = context(instruction)
+            if not isinstance(identity, ExecutionContext):
+                raise TypeError("Expected ExecutionContext")
+            order = builder(instruction, journal, identity)
+            if not isinstance(order, Order):
+                raise TypeError("Expected Order")
+            if order.journal is not journal:
+                raise ValueError("Journal mismatch")
+            return order
+        return build
+    return decorate
