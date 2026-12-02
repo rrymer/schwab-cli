@@ -9,7 +9,10 @@ from ..tradeplans.core import (
     LegSide, Order, OrderInstruction, OrderKind, OrderStatus, PriceEffect,
     TimeInForce,
 )
-from .broker import ExecutionContext, OwnershipResolver, ReservationJournal, order_factory
+from .broker import (
+    ContextProvider, ExecutionContext, OrderFactory, OwnershipResolver,
+    ReservationJournal, order_factory,
+)
 from .state import EventKind, Journal, StrategyEvent
 
 
@@ -223,9 +226,19 @@ class SchwabOrder(Order):
         self._resolve({OrderStatus.CANCELED, OrderStatus.EXPIRED})
 
 
-def schwab_order_factory(*, transport: SchwabTransport, ownership: OwnershipResolver, context):
+def schwab_order_factory(
+    *,
+    transport: SchwabTransport,
+    ownership: OwnershipResolver,
+    context: ContextProvider,
+) -> OrderFactory:
     """Configure the runner-compatible Schwab factory."""
-    def build(instruction, journal, identity):
+    @order_factory(context)
+    def build(
+        instruction: OrderInstruction,
+        journal: Journal,
+        identity: ExecutionContext,
+    ) -> SchwabOrder:
         return SchwabOrder(instruction, journal=journal, context=identity,
                            transport=transport, ownership=ownership)
-    return order_factory(build, context)
+    return build
