@@ -11,7 +11,7 @@ from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
 from ..tradeplans.core import Action, Advance, Rule, Strategy, StrategyStep
-from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator
+from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
 
 
 class StrategyRunner:
@@ -39,9 +39,21 @@ class StrategyRunner:
             raise ValueError(f"Unknown active step: {resolved_step}")
         self.strategy = strategy
         self.active_step_key = resolved_step
-        self.observations = observations
+        self._observation_source = observations or (lambda: schwab_snapshot(self.strategy))
         self.evaluator = evaluator or SnapshotConditionEvaluator()
         self._context: Mapping[str, Any] | None = None
+
+    def update_stream(self) -> None:
+        """Refresh this runner's observation context before rule evaluation.
+
+        Uses the shared read-only Monitor snapshot adapter until a richer
+        execution observation source is implemented. This alone does not
+        establish broker order or position ownership for live trading.
+        """
+        context = self._observation_source()
+        if not isinstance(context, Mapping):
+            raise TypeError("observation context must be a mapping")
+        self._context = context
 
     def get_step(self) -> StrategyStep:
         """Return the active step, restored by startup or explicitly selected."""
@@ -98,18 +110,23 @@ class StrategyRunner:
         self.active_step_key = destination
 
     def update(self, context: Mapping[str, Any] | None = None) -> bool:
-        """Perform one linear pass; True means the strategy has completed."""
-        if context is None:
-            if self.observations is None:
-                raise ValueError("update requires context or an observation provider")
-            context = self.observations()
-        if not isinstance(context, Mapping):
-            raise TypeError("observation context must be a mapping")
-        self._context = context
+        """Run one sequential pass. Return True if already at a terminal step.
+
+        `context` is an optional test-only override; normal operation obtains
+        fresh observations through update_stream().
+        """
+        step = self.get_step()
+        if step.is_terminal:
+            return True
+        self._context = None
         try:
-            step = self.get_step()
-            if step.is_terminal:
-                return True
+            if context is None:
+                self.update_stream()
+            else:
+                if not isinstance(context, Mapping):
+                    raise TypeError("observation context must be a mapping")
+                self._context = context
+
             rule = self.evaluate_rules(step)
             if rule is not None:
                 actions = self.get_actions(rule)
@@ -120,4 +137,5 @@ class StrategyRunner:
                         self.act(action)
         finally:
             self._context = None
+        # An ADVANCE to a terminal step is observed on the next update().
         return False
