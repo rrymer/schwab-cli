@@ -27,7 +27,7 @@ class MainEntrypointTests(unittest.TestCase):
     def test_run_loop_can_stop_without_any_ticks(self):
         class Runner:
             def tick(self):
-                self.fail("should never tick")
+                raise AssertionError("should never tick")
 
         run_loop(Runner(), should_stop=lambda: True)
 
