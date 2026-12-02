@@ -1,7 +1,7 @@
 """Sequential strategy evaluation and explicit recovery startup boundary."""
 
 from .runner import StrategyRunner
-from .state import EventKind, Journal, StrategyEvent
+from .state import EventKind, Journal, StdoutJournal, StrategyEvent
 from .startup import (
     BrokerReconciler,
     RecoveredInstance,
@@ -18,6 +18,7 @@ __all__ = [
     "StrategyRunner",
     "EventKind",
     "Journal",
+    "StdoutJournal",
     "StrategyEvent",
     "StrategyRunnerStartup",
 ]
