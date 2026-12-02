@@ -1,12 +1,12 @@
 # Strategy runner: execution lifecycle and persistence
 
-**Design proposal, not implemented.** This document supplements [the existing TradePlan contract](tradeplan-loading.md). The immutable Strategy / StrategyStep / Rule / Action hierarchy is implemented. The runner, journal, broker adapter, instance lease and schema below are proposed. Scope for v1: a single strategy instance, one underlying (possibly several option legs), one active step, and serialized decisions.
+**Design proposal, not implemented.** This document supplements [the existing TradePlan contract](tradeplan-loading.md). The immutable Strategy / StrategyStep / Rule / Action hierarchy is implemented. The runner, journal, broker adapter, instance lease and schema below are proposed. **V1 is one long-lived, monolithic, synchronous Python process with a linear event loop**: no asyncio, cron/launchd scheduling, message queue, thread pool, or concurrent rule execution. The initial runner owns one strategy instance, one underlying (possibly several option legs), and one active step. A future event-driven implementation may reuse the same contracts.
 
 An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
 
 ## 1. Idealized event loop
 
-A tick means a logical evaluation cycle, triggered by a market update, broker notification, or periodic poll. Notifications may be coalesced, but dispatch for one instance is serialized. Recovery is a distinct mode and must finish before the first active tick.
+A tick means **one complete, synchronous pass** through reconciliation, fresh observation, rule selection, and (when eligible) a single ordered decision/dispatch sequence. The process remains running and calls `tick()` itself inside a plain `while` loop. It sleeps between passes to limit polling and API requests; it does not depend on an external scheduler, an event queue, callbacks, or background tasks. In v1, a later event-driven source can replace the simple polling/wait policy without changing `tick()`. Startup recovery is a distinct phase and must complete before any active tick.
 
 ~~~mermaid
 flowchart TD
@@ -15,8 +15,8 @@ flowchart TD
     C --> D["Reconcile broker orders, fills, positions, unknown submissions"]
     D --> E{"Reconciliation complete?"}
     E -- No --> S["Journal RUN_SUSPENDED; notify; block trading"]
-    E -- Yes --> F["Wait for a tick"]
-    F --> G["Fetch coherent market + broker snapshot"]
+    E -- Yes --> F["Synchronous wait / poll interval"]
+    F --> G["Run next linear tick: fetch market + broker snapshot"]
     G --> H{"Fresh, complete, consistent?"}
     H -- No --> X["No decision; do not infer FALSE"]
     X --> F
@@ -47,6 +47,32 @@ flowchart TD
     AB -- No --> F
 ~~~
 
+### V1 application skeleton (illustrative)
+
+The entire program is a normal blocking application. **One function owns control flow.** No worker scheduler, actor system, subscription bus, or task framework is needed.
+
+~~~python
+import time
+
+
+def run_forever(runner, *, poll_seconds: float = 5.0):
+    runner.acquire_lock()
+    try:
+        runner.restore()
+        runner.reconcile()  # May suspend instead of authorizing new orders.
+
+        while not runner.should_stop:
+            runner.tick()    # One finite, synchronous decision pass.
+            time.sleep(poll_seconds)
+    finally:
+        runner.close()
+~~~
+
+The example illustrates **control flow**, not production-ready exception handling. Real code should use an interruptible monotonic-time wait, classify read errors separately from ambiguous submissions, honor Schwab API throttling, and ensure `close()` never substitutes for **durable reservation-before-submit**. Shutdown may initiate an optional private Git backup, but trading safety depends on completed local durable writes during the loop.
+
+**A broker order may live longer than a tick.** `tick()` submits at most an authorized instruction, journals its correlation, and returns. A later tick observes the still-working order. It must not wait inside an action for a fill or resubmit while unresolved.
+
+**Sequential means one decision owner, not one blocking transaction lasting until fill.** Each new decision uses a fresh observation. A failed quote/broker fetch produces no new trading action, and an ambiguous submission is never retried blindly.
 ### Loop contract
 
 1. **Lock and restore.** One runner may own an instance's submission path. Load the exact saved strategy definition and version/hash; replay durable events to recover the active step, action eligibility, ongoing selected-rule sequence, outstanding reservations and broker order IDs. Reconstruct handles, not mutable order status.
@@ -54,7 +80,7 @@ flowchart TD
 3. **Observe.** Build a coherent snapshot for all required rule references and order/position checks. Invalid/stale/missing observations are **unknown**, never Boolean false and never rearm ON_FALSE.
 4. **Update repeat policy.** Read every relevant rule predicate even if an earlier rule wins, to capture false observations. ONCE may reserve once per instance/version/action; ON_FALSE requires a new observed false after invocation and then true; ALWAYS may initiate again only after the previous invocation resolves. A rearmed action with a working earlier order is **not executable**.
 5. **Select a rule.** Check the current step's rules in authored order. Choose the first true rule with eligible work. A true rule with all actions consumed cannot shadow later eligible rules. No selected rule means remain on the same step.
-6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. Do not begin a dependent action until the previous outcome is reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized.
+6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. **Do not block the loop until a working order fills.** Record its linkage, then return to another synchronous tick to poll broker state; resume dependent actions only after their prerequisites are reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized.
 7. **Advance explicitly.** Only argument-free ADVANCE, last in its rule, can select the declared destination. Persist STEP_ADVANCED before changing the active pointer. A working order or unknown submission may block progression. Trade actions never auto-advance. A terminal step ends the instance.
 8. **Wait or suspend.** Working orders remain working even if a predicate turns false. No automatic cancel, retry, order splitting, or recovery trade. Suspended instances require reconciliation and potentially an operator decision.
 
@@ -80,7 +106,7 @@ flowchart TD
 
 ## 2. UML class diagram
 
-**Existing:** Strategy, StrategyStep, Rule, Action, ConditionEvaluator, Order and OrderInstruction (last two currently live in tradeplans.core). **Proposed:** StrategyRunner, journal, broker gateway, observation source, lease, Schwab concrete types and event record. The Order and OrderInstruction abstract interfaces should **move** to the execution module rather than be duplicated there. OrderSpec remains in declarative strategy definitions.
+**Existing:** Strategy, StrategyStep, Rule, Action, ConditionEvaluator, Order and OrderInstruction (last two currently live in tradeplans.core). **Proposed:** a synchronous StrategyRunner, journal, broker gateway, observation source, instance lock, Schwab concrete types and event record. The Order and OrderInstruction abstract interfaces should **move** to the execution module rather than be duplicated there. OrderSpec remains in declarative strategy definitions.
 
 ~~~mermaid
 classDiagram
@@ -337,7 +363,7 @@ A matching order is not automatically an unambiguous order: account, full legs, 
 
 ## 5. Implementation and verification order
 
-Implement a deterministic runner tick with fixed snapshots and a fake broker **without live side effects**. Add a durable journal, exact-version replay and exclusive instance ownership next. Then enable reservation-before-submit and build Schwab order instructions/handles, followed by cancellation, partial fills, repeat eligibility, multi-leg mismatch handling and explicit version migration.
+Implement the single-process synchronous `run_forever()` loop and a deterministic, **finite** `tick()` with fixed snapshots and a fake broker, without live side effects. Add a durable journal, exact-version replay and exclusive instance ownership next. Then enable reservation-before-submit and build Schwab order instructions/handles, followed by cancellation, partial fills, repeat eligibility, multi-leg mismatch handling and explicit version migration. A later asyncio or event-driven adapter is optional, not a v1 prerequisite.
 
 Tests use **unittest** and unittest.mock with broker, clock and persistence dependencies injected or patched; no pytest, no live account actions. In particular, test each crash boundary, idempotency of journal replay, strict priority/eligibility behavior and suspension on ambiguous submissions.
 
