@@ -6,10 +6,13 @@ An immutable **Strategy** defines permission and intent. A **StrategyRunner** ow
 
 ## Implementation status: linear StrategyRunner
 
-`src/schwab_cli/execution/runner.py` implements the first synchronous orchestration slice. `StrategyRunner.update(context=None) -> bool` directly follows the strategy's hierarchy, with no `RunnerDecision` wrapper or separately maintained decision object. It returns **True** when the active step is terminal (including immediately after an `ADVANCE` reaches a terminal step), otherwise **False**:
+`src/schwab_cli/execution/runner.py` implements the first synchronous orchestration slice. `StrategyRunner.update(context=None) -> bool` refreshes its own observation stream with `update_stream()` and then follows the strategy's hierarchy, with no `RunnerDecision` wrapper or separately maintained decision object. It returns **True** when the step is already terminal at the beginning of a pass; **False** for an ordinary active pass, including a pass that advances into a terminal step. Completion is reported on the following `update()`:
 
 ~~~python
 step = self.get_step()
+if step.is_terminal:
+    return True
+self.update_stream()  # Refreshes self._context using the observation source.
 rule = self.evaluate_rules(step)
 if rule is not None:
     actions = self.get_actions(rule)
@@ -20,7 +23,7 @@ if rule is not None:
             self.act(action)
 ~~~
 
-`get_step()` returns the restored active `StrategyStep`; `runner.step` exposes that same step and `StrategyStep.is_terminal` identifies a step with no destination. The runner checks terminal status before fetching observations, and again after processing any actions. A terminal step returns `True` without market or broker calls and does not execute its own rules. A nonterminal step with no matching rule returns `False`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. The in-progress observation snapshot is scoped to one `update()` call, and invalid/missing observations fail closed before any action is considered.
+`get_step()` returns the restored active `StrategyStep`; `runner.step` exposes that same step and `StrategyStep.is_terminal` identifies a step with no destination. The runner checks terminal status before fetching observations, preserving the current implementation's next-pass completion signal after ADVANCE. A terminal step returns `True` without market or broker calls and does not execute its own rules. A nonterminal step with no matching rule returns `False`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. `update_stream()` owns the observation refresh and writes the in-progress `self._context`, defaulting to Monitor's `schwab_snapshot(strategy)` for the currently supported read-only quote/equity snapshot. A custom observation provider can be injected at construction, and `update(context=...)` remains a test override that skips the fetch. This preview adapter does **not** establish broker/plan ownership and cannot authorize live trading. The context is scoped to one update and cleared after failures; missing/invalid observations fail closed.
 
 **Execution still gated:** The base `act(action)` raises `NotImplementedError` until SQLite-backed reservation, repeat eligibility and broker reconciliation are implemented. The explicit `advance_step()` now follows `StrategyStep.destination` and changes `active_step_key` **in memory**; it rejects missing or unknown destinations. This is usable only in the current execution-disabled slice. Before enabling live orders, the runner must reconcile pending broker effects and durably commit `STEP_ADVANCED` **before** changing the pointer; the current in-memory implementation does not satisfy crash-recovery guarantees. It does not submit to Schwab or silently log a successful action. Test subclasses can override `act()` to record the sequence without external side effects. Selecting the first true rule is not yet first-*eligible*-true selection; that distinction will be implemented when journal-derived eligibility is available.
 
