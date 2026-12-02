@@ -3,6 +3,7 @@
 import unittest
 
 from schwab_cli.execution import StrategyRunner
+from schwab_cli.tradeplans.core import Order, OrderStatus
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 
 
@@ -27,12 +28,26 @@ strategy:
 """
 
 
-class FakeOrder:
+class FakeOrder(Order):
     def __init__(self, statuses, *, fail_reserve=False, fail_submit=False):
         self.statuses = iter(statuses)
         self.events = []
         self.fail_reserve = fail_reserve
         self.fail_submit = fail_submit
+
+    @property
+    def source_action(self):
+        return self._action
+
+    def get_state(self):
+        self.events.append("get_status")
+        return {"status": next(self.statuses)}
+
+    def _interpret_status(self, state):
+        return OrderStatus(state["status"])
+
+    def cancel(self):
+        self.events.append("cancel")
 
     def reserve(self):
         self.events.append("reserve")
@@ -43,10 +58,6 @@ class FakeOrder:
         self.events.append("submit")
         if self.fail_submit:
             raise TimeoutError("ambiguous broker timeout")
-
-    def get_status(self):
-        self.events.append("get_status")
-        return next(self.statuses)
 
     def record_status(self, status):
         self.events.append(("record", status))
@@ -67,6 +78,7 @@ class OrderProcessingTests(unittest.TestCase):
         self.action = self.strategy.entry.rules[0].actions[0]
 
     def runner(self, order):
+        order._action = self.action
         runner = StrategyRunner(self.strategy, order_factory=lambda _: order)
         runner.wait = lambda: order.events.append("wait")
         return runner
@@ -77,15 +89,15 @@ class OrderProcessingTests(unittest.TestCase):
         self.assertTrue(runner.process_order(self.action))
         self.assertEqual(order.events, [
             "reserve", "submit",
-            "get_status", ("record", "WORKING"), "wait",
-            "get_status", ("record", "FILLED"), "filled",
+            "get_status", ("record", OrderStatus.WORKING), "wait",
+            "get_status", ("record", OrderStatus.FILLED), "filled",
         ])
         self.assertFalse(runner.suspended)
 
     def test_partial_fill_is_observed_before_complete_fill(self):
         order = FakeOrder(["PARTIALLY_FILLED", "FILLED"])
         self.assertTrue(self.runner(order).process_order(self.action))
-        self.assertIn(("record", "PARTIALLY_FILLED"), order.events)
+        self.assertIn(("record", OrderStatus.PARTIALLY_FILLED), order.events)
         self.assertEqual(order.events[-1], "filled")
 
     def test_rejected_order_returns_false(self):
@@ -119,7 +131,7 @@ class OrderProcessingTests(unittest.TestCase):
     def test_unknown_status_suspends(self):
         order = FakeOrder(["INDETERMINATE"])
         runner = self.runner(order)
-        with self.assertRaisesRegex(RuntimeError, "Unrecognized order status"):
+        with self.assertRaisesRegex(ValueError, "INDETERMINATE"):
             runner.process_order(self.action)
         self.assertTrue(runner.suspended)
         self.assertEqual(order.events, [
