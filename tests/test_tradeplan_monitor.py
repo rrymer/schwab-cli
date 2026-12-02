@@ -88,8 +88,8 @@ class ConditionTests(unittest.TestCase):
         self.assertEqual(schwab_snapshot(plan), {"positions.shares.quantity": 5})
 
     def test_candle_timeframe_is_not_silently_treated_as_quote(self):
-        plan = YamlDocumentLoader().load(PLAN.replace('timeframe: "quote"',
-                                                       'timeframe: "1h"'))
+        plan = YamlDocumentLoader().load(PLAN.replace('timeframe: quote',
+                                                       'timeframe: 1h'))
         with self.assertRaisesRegex(PlanConditionError, "timeframe: quote"):
             schwab_snapshot(plan)
 
