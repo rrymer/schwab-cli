@@ -20,14 +20,18 @@ strategy:
     enter:
       destination: manage
       rules:
-        - when: {op: "*", args: []}
+        - repeat: ONCE
+          repeat: ONCE
+          when: {op: "*", args: []}
           actions:
-            - {action: LOG, message: "hello", repeat: ONCE}
+            - {action: LOG, message: "hello"}
     manage:
       rules:
-        - when: {op: "*", args: []}
+        - repeat: ALWAYS
+          repeat: ONCE
+          when: {op: "*", args: []}
           actions:
-            - {action: LOG, message: "world", repeat: ALWAYS}
+            - {action: LOG, message: "world"}
 """
 
 
