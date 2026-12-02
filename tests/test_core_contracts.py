@@ -120,9 +120,9 @@ def test_option_position_uses_contracts_and_preserves_ratios():
     expiration = datetime(2026, 12, 18, tzinfo=timezone.utc)
     def option(name, strike):
         return Option(name=name, underlying=underlying, expiration=expiration,
-                      strike=Decimal(strike), right=OptionRight.PUT,
-                      multiplier=Decimal("100"), settlement_type=SettlementType.CASH,
-                      exercise_type=ExerciseType.EUROPEAN)
+                      strike=Decimal(strike), right=Option.Right.PUT,
+                      multiplier=Decimal("100"), settlement_type=Option.Settlement.CASH,
+                      exercise_type=Option.Exercise.EUROPEAN)
     position = OptionsPosition(alias="credit", legs=(
         OptionLeg(contract=option("SPXW_6000P", "6000"), side=LegSide.SELL),
         OptionLeg(contract=option("SPXW_5950P", "5950"), side=LegSide.BUY),
@@ -146,3 +146,9 @@ def test_strategy_maps_are_immutable():
         plan.steps["extra"] = StrategyStep(key="extra", rules=())
     with pytest.raises(TypeError):
         plan.positions["other"] = plan.positions["short_xyz"]
+
+
+def test_option_categories_are_nested_with_legacy_imports_preserved():
+    assert Option.Right.PUT is OptionRight.PUT
+    assert Option.Settlement.CASH is SettlementType.CASH
+    assert Option.Exercise.EUROPEAN is ExerciseType.EUROPEAN
