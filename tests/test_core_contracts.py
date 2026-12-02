@@ -95,7 +95,7 @@ class CoreContractTests(unittest.TestCase):
         ))
         assert "LIMIT + DAY + ONCE" in " ".join(invalid.validate_rules().errors)
         valid = equity_plan(manage_rules=(
-            rule(Close(target="short_xyz", order=limit(TimeInForce.DAY))),
+            rule(Close(target="short_xyz", order=limit(TimeInForce.DAY)), repeat=Repeat.ON_FALSE),
         ))
         assert valid.validate_rules().valid
         assert equity_plan(manage_rules=(
