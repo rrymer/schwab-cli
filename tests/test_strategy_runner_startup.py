@@ -60,6 +60,17 @@ class StartupTests(unittest.TestCase):
         self.journal.recover.assert_called_once_with("instance-1")
         self.broker.reconcile.assert_called_once_with(self.record)
 
+    def test_factory_selected_at_startup_is_injected_into_runner(self):
+        factory = Mock()
+        runner = self.startup.resume(
+            "instance-1",
+            strategy=self.strategy,
+            definition_hash="hash-1",
+            order_factory=factory,
+        )
+        self.assertIs(runner.order_factory, factory)
+        factory.assert_not_called()
+
     def test_missing_instance_never_becomes_fresh_entry(self):
         self.journal.recover.return_value = None
         with self.assertRaisesRegex(StartupReconciliationError, "cannot resume"):
