@@ -83,19 +83,19 @@ class StrategyRunner:
         )
 
     def advance_step(self) -> None:
-        """Advance to the declared destination after durable confirmation.
+        """Move to the active step's declared destination in memory.
 
-        The active pointer cannot change until STEP_ADVANCED is committed
-        and outstanding broker effects have been reconciled. This safety
-        boundary is not yet implemented.
+        This is only an in-memory transition while trading is disabled.
+        Before live execution, the transition must be reconciled and
+        STEP_ADVANCED durably committed prior to changing this pointer.
         """
         step = self.get_step()
-        if step.destination is None:
+        destination = step.destination
+        if destination is None:
             raise ValueError(f"Step {step.key!r} has no destination")
-        raise NotImplementedError(
-            "Cannot advance step: SQLite STEP_ADVANCED journaling and "
-            "broker reconciliation are not implemented"
-        )
+        if destination not in self.strategy.steps:
+            raise ValueError(f"Unknown destination step: {destination!r}")
+        self.active_step_key = destination
 
     def update(self, context: Mapping[str, Any] | None = None) -> None:
         """Make one finite, sequential pass through the active step."""
