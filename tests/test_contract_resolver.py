@@ -9,7 +9,8 @@ from schwab_cli.tradeplans.contracts import (
 )
 from schwab_cli.tradeplans.resolver import ContractResolutionError, ContractResolver
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
-from schwab_cli.tradeplans.semantics import ActionCompiler, QktYamlPlanCompiler, OpenOptions, TradePlanSemanticError
+from schwab_cli.tradeplans.semantics import TradePlanSemanticError
+from schwab_cli.tradeplans.core import Open, OptionsPosition
 
 
 NAME = "SPXW  261218P06000000"
@@ -65,42 +66,42 @@ class ContractResolverTests(unittest.TestCase):
         with self.assertRaisesRegex(ContractResolutionError, "lookup failed"):
             ContractResolver(broken).resolve(NAME)
 
-    def test_full_yaml_plan_resolves_options_from_symbols(self):
+    def test_full_yaml_strategy_resolves_option_legs(self):
         metadata = {NAME: contract()}
         other_name = "SPXW  261218P05950000"
         metadata[other_name] = contract(name=other_name, strike=Decimal("5950"))
         source = """
 strategy:
+  id: spread
   name: uat_spx_spread
   version: 1
-  symbols:
+  streams:
     spx: {source: "SCHWAB:SPX", timeframe: quote}
-plan:
-  id: hold_to_expiry
-  entry: open
-  blocks:
-    open:
-      when: {op: "*"}
-      then:
-        action: OPEN
-        target: put_spread
-        sizing: 1
-        legs:
-          - {side: SELL, symbol: "SPXW  261218P06000000"}
-          - {side: BUY, symbol: "SPXW  261218P05950000"}
-        next: END
-    END:
-      when: {op: "*"}
-      then: {action: STOP}
+  positions:
+    put_spread:
+      type: OPTIONS
+      legs:
+        - {side: SELL, symbol: "SPXW  261218P06000000", ratio: 1}
+        - {side: BUY, symbol: "SPXW  261218P05950000", ratio: 1}
+  entry: enter
+  steps:
+    enter:
+      destination: done
+      rules:
+        - when: {op: '*'}
+          actions:
+            - {action: OPEN, target: put_spread, sizing: 1, repeat: ONCE,
+               order: {type: LIMIT, tif: GTC, limit_price: 5, price_effect: CREDIT}}
+    done:
+      rules: []
 """
-        compiler = QktYamlPlanCompiler(
-            actions=ActionCompiler(resolver=ContractResolver(metadata.get))
-        )
-        plan = YamlDocumentLoader(compiler=compiler).load(source)
-        trade = plan.steps[0].actions[0]
-        self.assertIsInstance(trade, OpenOptions)
-        self.assertEqual(tuple(leg.target.strike for leg in trade.legs),
+        resolver = ContractResolver(metadata.get)
+        result = YamlDocumentLoader(resolver=resolver).load(source)
+        position = result.positions["put_spread"]
+        self.assertIsInstance(position, OptionsPosition)
+        self.assertEqual(tuple(leg.contract.strike for leg in position.legs),
                          (Decimal("6000"), Decimal("5950")))
+        self.assertIsInstance(result.steps["enter"].rules[0].actions[0], Open)
         with self.assertRaisesRegex(TradePlanSemanticError, "requires an injected"):
             YamlDocumentLoader().load(source)
 
