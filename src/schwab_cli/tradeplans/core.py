@@ -291,7 +291,7 @@ class ValidationReport:
 
 
 def _check_ids(items: tuple[Any, ...], path: str, ordered: bool, errors: list[str]) -> None:
-    effective = [item.id if item.id is not None else index for index, item in enumerate(items)]
+    effective = [getattr(item, "id", None) if getattr(item, "id", None) is not None else index for index, item in enumerate(items)]
     if len(set(effective)) != len(effective):
         errors.append(f"{path}: duplicate effective IDs {effective}")
     if ordered and any(a >= b for a, b in zip(effective, effective[1:])):
@@ -299,7 +299,7 @@ def _check_ids(items: tuple[Any, ...], path: str, ordered: bool, errors: list[st
 
 
 def _check_names(items: tuple[Any, ...], path: str, errors: list[str]) -> None:
-    names = [item.name for item in items if item.name is not None]
+    names = [getattr(item, "name", None) for item in items if getattr(item, "name", None) is not None]
     if len(names) != len(set(names)):
         errors.append(f"{path}: duplicate names")
 
@@ -369,3 +369,35 @@ class Strategy:
                     if isinstance(action, Open) and not isinstance(self.positions.get(action.target), OptionsPosition):
                         errors.append(f"{path}: OPEN requires an options position")
         return ValidationReport(tuple(errors))
+
+class DocumentLoader(ABC):
+    """Marshals source text to the immutable v2 Strategy; never uses a broker."""
+
+    @abstractmethod
+    def load(self, source: str) -> Strategy:
+        """Read, marshal, and structurally validate a strategy."""
+
+
+class Order(ABC):
+    """Reconstructible broker order handle, not stored in the plan."""
+
+    @property
+    @abstractmethod
+    def source_action(self) -> Action:
+        """Immutable definition that originated this order."""
+
+    @abstractmethod
+    def get_state(self) -> Mapping[str, Any]:
+        """Fetch one authoritative, consistent order snapshot."""
+
+    @abstractmethod
+    def cancel(self) -> None:
+        """Request cancellation; success does not imply canceled."""
+
+
+class OrderInstruction(ABC):
+    """Broker submission specification derived from an action and snapshot."""
+
+    @abstractmethod
+    def to_payload(self) -> Mapping[str, Any]:
+        """Return a broker-specific, serializable submission payload."""
