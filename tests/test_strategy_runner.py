@@ -66,6 +66,42 @@ class StrategyRunnerTests(unittest.TestCase):
                 )
         self.assertEqual(runner.get_step().key, "enter")
 
+    def test_rule_once_consumes_complete_action_sequence(self):
+        runner = RecordingRunner(self.strategy)
+        runner.update({"spy.close": 550})
+        runner.update({"spy.close": 550})
+        self.assertEqual([a.message for a in runner.actions], ["first"])
+
+    def test_consumed_true_rule_does_not_shadow_lower_rule(self):
+        plan = YamlDocumentLoader().load(PLAN.replace(
+            'when: {op: "<", args: [{ref: spy.close}, 400]}',
+            'when: {op: ">", args: [{ref: spy.close}, 400]}',
+        ))
+        runner = RecordingRunner(plan)
+        runner.update({"spy.close": 550})
+        runner.update({"spy.close": 550})
+        self.assertEqual([a.message for a in runner.actions], ["first", "second"])
+
+    def test_rule_on_false_requires_fresh_false_then_true(self):
+        plan = YamlDocumentLoader().load(PLAN.replace(
+            "- repeat: ONCE", "- repeat: ON_FALSE", 1
+        ))
+        runner = RecordingRunner(plan)
+        runner.update({"spy.close": 550})
+        runner.update({"spy.close": 550})
+        runner.update({"spy.close": 450})  # Observed FALSE, rearms the rule.
+        runner.update({"spy.close": 550})
+        self.assertEqual([a.message for a in runner.actions], ["first", "first"])
+
+    def test_rule_always_repeats_after_prior_resolved_pass(self):
+        plan = YamlDocumentLoader().load(PLAN.replace(
+            "- repeat: ONCE", "- repeat: ALWAYS", 1
+        ))
+        runner = RecordingRunner(plan)
+        runner.update({"spy.close": 550})
+        runner.update({"spy.close": 550})
+        self.assertEqual([a.message for a in runner.actions], ["first", "first"])
+
     def test_evaluates_lower_priority_predicates(self):
         evaluator = Mock()
         evaluator.evaluate.side_effect = [True, False]
