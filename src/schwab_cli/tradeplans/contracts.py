@@ -14,10 +14,6 @@ from enum import Enum
 from typing import Any, Mapping
 
 
-# The semantic tree contains data, not arbitrary callables or executable code.
-# Python's native dict/list/scalar types are the interchange format.
-
-
 class Expression(ABC):
     """Pure syntax for a value or condition; evaluation belongs to a runtime."""
 
