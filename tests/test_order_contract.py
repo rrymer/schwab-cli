@@ -1,11 +1,15 @@
 """Order ABC contract tests: status interpretation belongs to broker adapters."""
 import unittest
+from unittest.mock import Mock
+
+from schwab_cli.execution.state import Journal, EventKind, StrategyEvent
 
 from schwab_cli.tradeplans.core import Order, OrderStatus
 
 
 class StatusOrder(Order):
     def __init__(self, state, interpreter=lambda state: state["status"]):
+        super().__init__(journal=Mock(spec=Journal))
         self.state = state
         self.interpreter = interpreter
         self.reads = 0
@@ -53,6 +57,17 @@ class OrderContractTests(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             MissingInterpreter({"status": OrderStatus.FILLED})
+
+    def test_order_emits_events_to_injected_journal(self):
+        from dataclasses import replace
+        order = StatusOrder({"status": OrderStatus.WORKING})
+        event = StrategyEvent(kind=EventKind.ORDER_OBSERVED,
+                              instance_id="inst-1", definition_hash="hash-1",
+                              invocation_id="inv-1", data={"status": "WORKING"})
+        saved = replace(event, sequence=1)
+        order.journal.append.return_value = saved
+        self.assertIs(order.emit_event(event), saved)
+        order.journal.append.assert_called_once_with(event)
 
     def test_get_status_delegates_to_interpreter(self):
         order = StatusOrder({"status": "broker-filled"},
