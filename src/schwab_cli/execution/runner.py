@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import logging
+import time
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
@@ -31,6 +32,8 @@ class StrategyRunner:
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
+        order_factory: Callable[[Trade | Cancel], Any] | None = None,
+        poll_seconds: float = 5.0,
     ) -> None:
         if not isinstance(strategy, Strategy):
             raise TypeError("strategy must be a Strategy")
@@ -42,6 +45,12 @@ class StrategyRunner:
         self.active_step_key = resolved_step
         self._observation_source = observations or (lambda: schwab_snapshot(self.strategy))
         self.evaluator = evaluator or SnapshotConditionEvaluator()
+        self.order_factory = order_factory
+        if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
+            raise ValueError("poll_seconds must be between 0 and 3600")
+        self.poll_seconds = float(poll_seconds)
+        self.suspended = False
+        self.suspend_reason: str | None = None
         self._context: Mapping[str, Any] | None = None
 
     def update_stream(self) -> None:
@@ -92,17 +101,63 @@ class StrategyRunner:
         else:
             raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
 
-    def process_order(self, action: Trade | Cancel) -> None:
-        """Manage an order or cancellation once durable execution is available.
+    def build_order(self, action: Trade | Cancel) -> Any:
+        """Create an order handle from the configured execution adapter.
 
-        The eventual blocking order lifecycle belongs here: build, commit
-        reservation, submit, reconcile status, then resolve or suspend.
-        Never send a broker request before a SQLite reservation is committed.
+        Production adapters must provide durable SQLite reservation and broker
+        correlation. No default live adapter is provided at this stage.
         """
-        raise NotImplementedError(
-            f"Cannot execute {action.verb}: SQLite reservations, repeat "
-            "eligibility and broker reconciliation are not implemented"
-        )
+        if self.order_factory is None:
+            raise NotImplementedError(
+                f"Cannot execute {action.verb}: SQLite reservations, repeat "
+                "eligibility and broker reconciliation are not implemented"
+            )
+        return self.order_factory(action)
+
+    def wait(self) -> None:
+        """Wait between broker status polls; replaceable in deterministic tests."""
+        time.sleep(self.poll_seconds)
+
+    def suspend(self, reason: str) -> None:
+        """Block further strategy updates after an uncertain order outcome."""
+        self.suspended = True
+        self.suspend_reason = reason
+
+    def process_order(self, action: Trade | Cancel) -> bool:
+        """Reserve, submit, and synchronously reconcile one order.
+
+        The injected handle owns durable event writes and broker status
+        normalization. Neither a submission response nor a timeout proves a
+        fill or a rejection. Never retry an ambiguous submission.
+        """
+        order = self.build_order(action)
+        order.reserve()  # Must durably commit before ANY broker request.
+
+        try:
+            order.submit()
+            while True:
+                status = order.get_status()
+                order.record_status(status)
+
+                if status == "FILLED":
+                    order.filled()
+                    return True
+                if status == "REJECTED":
+                    order.rejected()
+                    return False
+                if status in {"CANCELED", "EXPIRED"}:
+                    order.closed()
+                    return False
+                if status not in {
+                    "NEW", "PENDING_ACTIVATION", "WORKING",
+                    "PARTIALLY_FILLED", "PENDING_CANCEL",
+                }:
+                    raise RuntimeError(f"Unrecognized order status: {status!r}")
+                self.wait()
+        except Exception as exc:
+            self.suspend(f"Unresolved {action.verb} {action.target}: {exc}")
+            raise
+
 
     def process_log(self, action: Log) -> None:
         """Emit a log action (repeat eligibility is not implemented yet)."""
@@ -129,6 +184,8 @@ class StrategyRunner:
         `context` is an optional test-only override; normal operation obtains
         fresh observations through update_stream().
         """
+        if self.suspended:
+            raise RuntimeError(f"Strategy suspended: {self.suspend_reason}")
         step = self.get_step()
         if step.is_terminal:
             return True
