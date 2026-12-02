@@ -48,12 +48,16 @@ class StrategyRunner:
         *,
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
+        active_step_key: str | None = None,
     ) -> None:
         if not isinstance(strategy, Strategy):
             raise TypeError("strategy must be a Strategy")
         strategy.validate_rules(check_style=False).raise_for_errors()
         self.strategy = strategy
-        self.active_step_key = strategy.entry.key
+        resolved_step = strategy.entry.key if active_step_key is None else active_step_key
+        if resolved_step not in strategy.steps:
+            raise ValueError(f"Unknown active step: {resolved_step}")
+        self.active_step_key = resolved_step
         self.observations = observations
         self.evaluator = evaluator or SnapshotConditionEvaluator()
         self.last_decision: RunnerDecision | None = None
