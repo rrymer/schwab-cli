@@ -369,19 +369,26 @@ class Strategy:
         for key in self.steps:
             walk(key)
 
-    def validate_rules(self) -> ValidationReport:
-        """Optional author-facing checks; never reorder execution."""
+    def validate_rules(self, *, check_style: bool = True) -> ValidationReport:
+        """Validate actions/refs; optionally lint authored ID order and names.
+
+        Duplicate effective IDs are always unsafe because they make event
+        locators ambiguous. Style checks are a separate, user-invoked pass.
+        """
         errors: list[str] = []
         steps = tuple(self.steps.values())
         _check_ids(steps, "steps", False, errors)
-        _check_names(steps, "steps", errors)
+        if check_style:
+            _check_names(steps, "steps", errors)
         for step in steps:
-            _check_ids(step.rules, f"{step.key}.rules", True, errors)
-            _check_names(step.rules, f"{step.key}.rules", errors)
+            _check_ids(step.rules, f"{step.key}.rules", check_style, errors)
+            if check_style:
+                _check_names(step.rules, f"{step.key}.rules", errors)
             for index, rule in enumerate(step.rules):
                 path = f"{step.key}.rule[{index}].actions"
-                _check_ids(rule.actions, path, True, errors)
-                _check_names(rule.actions, path, errors)
+                _check_ids(rule.actions, path, check_style, errors)
+                if check_style:
+                    _check_names(rule.actions, path, errors)
                 for action in rule.actions:
                     if isinstance(action, (Trade, Cancel)) and action.target not in self.positions:
                         errors.append(f"{path}: undeclared position {action.target!r}")
