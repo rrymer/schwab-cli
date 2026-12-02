@@ -14,9 +14,9 @@ from decimal import Decimal
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OrderInstruction, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, Order, OrderInstruction, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
-from .state import Journal, StrategyEvent
+from .state import Journal, StrategyEvent, append_checked
 
 
 class StrategyRunner:
@@ -35,7 +35,7 @@ class StrategyRunner:
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
-        order_factory: Callable[[OrderInstruction], Any] | None = None,
+        order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         journal: Journal | None = None,
         poll_seconds: float = 5.0,
     ) -> None:
@@ -63,29 +63,8 @@ class StrategyRunner:
         self._context: Mapping[str, Any] | None = None
 
     def emit_event(self, event: StrategyEvent) -> StrategyEvent:
-        """Emit one event and return its journal acknowledgment.
-
-        A diagnostic journal may return an ephemeral sequence; it is NOT a
-        durable reservation. Order submission requires a durable journal.
-        """
-        if not isinstance(event, StrategyEvent):
-            raise TypeError("emit_event requires a StrategyEvent")
-        if self.journal is None:
-            raise RuntimeError("No durable execution journal configured")
-        committed = self.journal.append(event)
-        if (
-            not isinstance(committed, StrategyEvent)
-            or committed.sequence is None
-            or committed.instance_id != event.instance_id
-            or committed.definition_hash != event.definition_hash
-            or committed.kind is not event.kind
-            or committed.action_path != event.action_path
-            or committed.invocation_id != event.invocation_id
-            or committed.step_key != event.step_key
-            or dict(committed.data) != dict(event.data)
-        ):
-            raise RuntimeError("Journal did not acknowledge the expected durable event")
-        return committed
+        """Emit through the journal shared with concrete order handles."""
+        return append_checked(self.journal, event)
 
     def update_stream(self) -> None:
         """Refresh this runner's observation context before rule evaluation.
@@ -197,9 +176,13 @@ class StrategyRunner:
                 price_effect=action.order.price_effect,
             )
 
-        order = self.order_factory(request)
-        if order is None:
-            raise TypeError("Order factory returned no concrete order")
+        if self.journal is None:
+            raise RuntimeError("Cannot construct an order without an execution journal")
+        order = self.order_factory(request, self.journal)
+        if not isinstance(order, Order):
+            raise TypeError("Order factory must return a concrete Order")
+        if order.journal is not self.journal:
+            raise ValueError("Order must use the runner's execution journal")
         return order
 
     def wait(self) -> None:
