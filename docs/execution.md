@@ -46,7 +46,7 @@ The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with inje
 
 **Progression still in memory:** `advance_step()` follows `StrategyStep.destination` and changes `active_step_key` without persistence. Before live execution it must reconcile pending broker effects and durably commit `STEP_ADVANCED` before moving the pointer. The existing monitor remains read-only.
 
-Eventually `main` may retain active command objects and invoke each object's `update()` sequentially. The dispatcher and later task-runner conversion remain deferred; the runner itself does not require cron, an event queue or asyncio.
+The CLI dispatcher now constructs finite monitoring tasks and drives them through `TaskGroup`. StrategyRunner conversion remains deferred; the runner itself does not require cron, an event queue or asyncio.
 ## Startup and recovery: construct a coherent runner
 
 Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/tradeplans/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
@@ -513,3 +513,23 @@ is not automatically wired into the CLI or runner startup. Durable reservation,
 ownership reconciliation and recovery remain prerequisites for live strategy
 execution. The legacy manual submission path is unchanged. All new transport
 tests mock HTTP and authentication; no live writes are used for verification.
+
+
+### Cooperative CLI task dispatch
+
+```bash
+tradeplans group positions monitor --interval 15 --next monitor alert --symbol SPY --above 500 --stdout --interval 5
+```
+
+Each monitor returns a finite update callable and polling interval. A True
+result retires that task; False schedules its next update after the interval.
+The main dispatcher runs due updates sequentially using monotonic time and
+sleeps only until the next due task. Single monitor commands use the same
+scheduler. Legacy Python monitor functions and direct command dispatch remain
+compatible. Grouped commands must all be monitors; --in-place is incompatible
+with multiple tasks. Ctrl-C stops the group. An unhandled task error stops the
+group without retrying. HTTP and notification I/O remain synchronous.
+
+This does not convert StrategyRunner.process_order into a finite continuation.
+Do not schedule live strategy execution until the blocking order loop,
+durable eligibility, ownership reconciliation and startup gates are addressed.
