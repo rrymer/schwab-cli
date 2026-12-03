@@ -195,6 +195,9 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", help="Simulate immediate fills with stdout journal; no broker writes")
     mode.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
 
+    output = strategy_run.add_mutually_exclusive_group()
+    output.add_argument("--pretty", dest="pretty", action="store_true", default=None, help="Pretty-print dry-run journal JSON (default on a terminal)")
+    output.add_argument("--jsonl", dest="pretty", action="store_false", help="Emit compact one-event-per-line JSON")
     data = strategy_run.add_mutually_exclusive_group()
     data.add_argument("--data", help="Inline JSON snapshot or array of snapshots (dry run only)")
     data.add_argument("--data-file", help="JSON or JSONL snapshots, optionally gzip-compressed (dry run only)")

@@ -42,7 +42,7 @@ def run_task(args: argparse.Namespace) -> Task:
         if Path(args.path).suffix.lower() not in (".yaml", ".yml"):
             raise CommandError("Dry run requires a YAML strategy")
         plan = YamlDocumentLoader().load(source.decode("utf-8"))
-        journal = StdoutJournal()
+        journal = StdoutJournal(pretty=(args.pretty if args.pretty is not None else sys.stdout.isatty()))
         identity = RecoveredInstance(str(uuid4()), sha256(source).hexdigest(), plan.entry.key, 0)
         runner = SimulatedRunner(plan, poll_seconds=args.interval, journal=journal, rule_recovery=identity)
         if args.data is not None or args.data_file is not None:

@@ -66,6 +66,14 @@ class JournalTests(unittest.TestCase):
         # The writer has no stable state after a restart.
         self.assertEqual(StdoutJournal(io.StringIO()).append(event()).sequence, 1)
 
+    def test_pretty_stdout_journal_preserves_event_fields(self):
+        stream = io.StringIO()
+        journal = StdoutJournal(stream, pretty=True)
+        journal.append(event())
+        output = stream.getvalue()
+        self.assertIn('\n  "kind": "ACTION_RESERVED",\n', output)
+        self.assertEqual(json.loads(output)["data"], {"order": "BUY", "size": 2})
+
     def test_runner_can_emit_diagnostic_event_without_pretending_durability(self):
         stream = io.StringIO()
         journal = StdoutJournal(stream)
