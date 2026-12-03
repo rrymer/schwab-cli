@@ -17,7 +17,7 @@ from typing import Any
 
 from tradeplans.execution.broker import ExecutionContext, ReservationJournal
 from tradeplans.execution.order import OrderInstruction
-from tradeplans.execution.startup import RecoveredInstance
+from tradeplans.execution.startup import RecoveredInstance, ReservedOrder
 from tradeplans.execution.state import EventKind, StrategyEvent
 from tradeplans.execution.rule_state import RULE_EVENTS, RuleState
 from tradeplans.strategy.core import EquityPosition, OptionsPosition, LegSide
@@ -377,9 +377,15 @@ class SQLiteJournal(ReservationJournal):
             if instance["suspended"]:
                 raise JournalError("Instance is durably suspended")
             rules = self._rule_state(db)
+            pending = self._pending(db)
+            reservation = None
+            if pending is not None:
+                reservation = ReservedOrder(pending["invocation_id"], pending["step_key"],
+                                            pending["action_path"], pending["action"], pending["target"],
+                                            json.loads(pending["payload_json"]), pending["order_id"])
             return RecoveredInstance(instance_id, self.definition_hash,
                                      instance["active_step_key"], last, unresolved,
-                                     tuple(sorted(rules.invoked)), tuple(sorted(rules.rearmed)), rules.active)
+                                     tuple(sorted(rules.invoked)), tuple(sorted(rules.rearmed)), rules.active, reservation)
 
     def events(self) -> tuple[StrategyEvent, ...]:
         with self._transaction() as db:
