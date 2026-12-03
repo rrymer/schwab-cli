@@ -5,8 +5,9 @@ import smtplib
 
 from tradeplans import conf
 from tradeplans.integrations.provider import (
-    EmailDeliveryError, Gmail, Message, Provider, gmail_provider, send_email,
+    EmailDeliveryError, Message, Provider, send_email,
 )
+from tradeplans.integrations.gmail import Gmail, gmail_provider
 
 
 class EmailTests(unittest.TestCase):
@@ -31,7 +32,7 @@ class EmailTests(unittest.TestCase):
 
     def test_gmail_sends_over_tls(self):
         provider = Gmail("sender@gmail.com", "recipient@example.com", "secret")
-        with patch("tradeplans.integrations.provider.smtplib.SMTP_SSL") as factory:
+        with patch("tradeplans.integrations.gmail.smtplib.SMTP_SSL") as factory:
             smtp = factory.return_value.__enter__.return_value
             smtp.send_message.return_value = {}
             provider.send(Message("Test", "Hello"))
@@ -47,7 +48,7 @@ class EmailTests(unittest.TestCase):
 
     def test_no_retry_on_ambiguous_failure(self):
         provider = Gmail("sender@gmail.com", "recipient@example.com", "secret")
-        with patch("tradeplans.integrations.provider.smtplib.SMTP_SSL") as factory:
+        with patch("tradeplans.integrations.gmail.smtplib.SMTP_SSL") as factory:
             smtp = factory.return_value.__enter__.return_value
             smtp.send_message.side_effect = smtplib.SMTPServerDisconnected("secret response")
             with self.assertRaises(EmailDeliveryError) as error:
@@ -67,7 +68,7 @@ class EmailTests(unittest.TestCase):
         with (patch.object(conf, "GMAIL_SENDER", "sender@gmail.com"),
               patch.object(conf, "EMAIL_RECIPIENT", ""),
               patch.dict("os.environ", {}, clear=True),
-              patch("tradeplans.integrations.provider.sys.platform", "win32")):
+              patch("tradeplans.integrations.gmail.sys.platform", "win32")):
             with self.assertRaises(EmailDeliveryError):
                 gmail_provider()
         with self.assertRaises(EmailDeliveryError):
@@ -77,7 +78,7 @@ class EmailTests(unittest.TestCase):
         with (patch.object(conf, "GMAIL_SENDER", "sender@gmail.com"),
               patch.object(conf, "EMAIL_RECIPIENT", ""),
               patch.dict("os.environ", {}, clear=True),
-              patch("tradeplans.integrations.provider.sys.platform", "darwin"),
+              patch("tradeplans.integrations.gmail.sys.platform", "darwin"),
               patch("tradeplans.brokers.schwab.auth._keychain", return_value="test-password") as lookup):
             provider = gmail_provider()
         lookup.assert_called_once_with(conf.KEYCHAIN_SERVICE_GMAIL_APP_PASSWORD)

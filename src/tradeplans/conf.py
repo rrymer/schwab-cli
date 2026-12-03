@@ -1,6 +1,6 @@
 """Validated flat YAML configuration with non-secret application defaults.
 
-Only documented scalar settings from ~/.schwab/config.yaml are supported.
+Only documented scalar settings from ~/.tradeplans/config.yaml are supported.
 Credentials remain in macOS Keychain, not in YAML.
 """
 
@@ -78,15 +78,15 @@ GMAIL_PASSWORD_ENV = "SCHWAB_GMAIL_APP_PASSWORD"
 KEYCHAIN_SERVICE_GMAIL_APP_PASSWORD = "gmail_app_password"
 
 # SQLite persistence (paths expand ~, relative paths resolve from cwd).
-DB_PATH = "~/.schwab/positions.sqlite3"
-DB_BACKUP_DIR = "~/.schwab/backups"
+DB_PATH = "~/.tradeplans/positions.sqlite3"
+DB_BACKUP_DIR = "~/.tradeplans/backups"
 DB_TIMEOUT_SECONDS = 15
 DB_JOURNAL_MODE = "WAL"
 
 # Configuration is read through PyYAML safe_load; only scalar settings are accepted.
 # Configuration is loaded once at process import; restart a long-running
-# monitor after modifying ~/.schwab/config.yaml.
-CONFIG_PATH = Path.home() / ".schwab" / "config.yaml"
+# monitor after modifying ~/.tradeplans/config.yaml.
+CONFIG_PATH = Path.home() / ".tradeplans" / "config.yaml"
 _DEFAULTS = {
     name: value for name, value in tuple(globals().items())
     if name.isupper() and not name.startswith("_")
@@ -186,7 +186,7 @@ def ensure_config_file(path: Path | str | None = None) -> bool:
         return False
     config_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     content = (
-        "# Schwab CLI local configuration. Restart the CLI to apply changes.\n"
+        "# TradePlans local configuration. Restart the CLI to apply changes.\n"
         "# Only Keychain lookup identifiers are stored here, never secrets.\n"
         + yaml.safe_dump(_DEFAULTS, sort_keys=False, default_flow_style=False)
     )

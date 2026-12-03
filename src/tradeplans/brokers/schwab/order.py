@@ -6,9 +6,10 @@ from typing import Any, Mapping
 
 from tradeplans.strategy.core import (
     Buy, Sell, Open, Close, Cancel, EquityPosition, OptionsPosition,
-    LegSide, Order, OrderInstruction, OrderKind, OrderStatus, PriceEffect,
+    LegSide, OrderKind, PriceEffect,
     TimeInForce,
 )
+from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.execution.broker import (
     ContextProvider, ExecutionContext, OrderFactory, OwnershipResolver,
     ReservationJournal, order_factory,

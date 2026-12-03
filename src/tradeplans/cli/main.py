@@ -1,9 +1,4 @@
-"""Application entry point; future command dispatch is not implemented.
-
-The installed `schwab` command continues to delegate to the existing CLI.
-The execution loop is deliberately not wired to live trading until the
-StrategyRunner and journal contracts are implemented.
-"""
+"""Application entry point for both TradePlans and the legacy schwab executable."""
 
 from __future__ import annotations
 

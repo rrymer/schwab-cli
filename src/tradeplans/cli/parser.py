@@ -1,0 +1,170 @@
+"""Argument parser for TradePlans."""
+from __future__ import annotations
+
+import argparse
+from importlib.metadata import version
+from tradeplans import conf
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="tradeplans",
+        description="Trading strategies, portfolio monitoring and broker services",
+    )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('tradeplans')}")
+    commands = parser.add_subparsers(dest="command", required=True)
+    commands.add_parser("init", help="Create ~/.tradeplans/config.yaml and positions.sqlite3 if missing")
+
+    db = commands.add_parser("db", help="Manage local SQLite storage")
+    db_commands = db.add_subparsers(dest="db_command", required=True)
+    db_commands.add_parser("init", help="Initialize a new database")
+    db_commands.add_parser("status", help="Show path and schema version")
+    db_commands.add_parser("migrate", help="Apply schema migrations")
+    db_commands.add_parser("schema", help="Print current SQL schema")
+    db_backup = db_commands.add_parser("backup", help="Create a consistent database snapshot")
+    db_backup.add_argument("destination", nargs="?", help="Destination file or directory")
+    db_backup.add_argument("--source", help="Source database path; defaults to DB_PATH")
+
+    auth = commands.add_parser("auth", help="Manage Schwab authorization")
+    auth_commands = auth.add_subparsers(dest="auth_command", required=True)
+    auth_commands.add_parser("login", help="Authorize interactively")
+    auth_commands.add_parser("status", help="Show local authorization status")
+    auth_commands.add_parser(
+        "refresh",
+        help="Force an access-token refresh using the stored refresh token",
+    )
+
+    positions = commands.add_parser("positions", help="Work with account positions")
+    positions_commands = positions.add_subparsers(dest="positions_command", required=True)
+    positions_list_parser = positions_commands.add_parser("list", help="List positions")
+    positions_list_parser.add_argument("--json", action="store_true")
+    positions_list_parser.add_argument("--include-ids", action="store_true", help="Show locally assigned position UUIDs")
+    positions_list_parser.add_argument("--technicals", action="store_true", help="Include 5m RSI, session volume and 10-day ADV")
+
+    positions_funds = positions_commands.add_parser("funds", help="Display account cash and buying power")
+    positions_funds.add_argument("--json", action="store_true", help="Return labeled USD balances")
+
+    positions_add = positions_commands.add_parser(
+        "add",
+        help="Preview a YAML TradePlan or preview/submit a single-leg order",
+    )
+
+    positions_add.add_argument("symbol", nargs="?")
+    positions_add.add_argument("instruction", nargs="?")
+    positions_add.add_argument("quantity", nargs="?", type=float)
+    positions_add.add_argument("--plan", metavar="PATH", help="Path to a YAML TradePlan (preview only)")
+
+    positions_add.add_argument(
+        "--asset-type",
+        choices=["EQUITY", "OPTION"],
+        default=conf.DEFAULT_ASSET_TYPE,
+    )
+    positions_add.add_argument(
+        "--order-type",
+        choices=["LIMIT", "MARKET"],
+        default=conf.DEFAULT_ORDER_TYPE,
+    )
+    positions_add.add_argument("--price", type=float)
+    positions_add.add_argument("--session", default=conf.DEFAULT_SESSION)
+    positions_add.add_argument("--duration", default=conf.DEFAULT_DURATION)
+    positions_add.add_argument(
+        "--submit",
+        action="store_true",
+        help="Transmit a live order to Schwab",
+    )
+    positions_add.add_argument("--gmail-notify", action="store_true", help="Wait for execution and email confirmed fills (with --submit)")
+    positions_monitor = positions_commands.add_parser(
+        "monitor",
+        help="Monitor Schwab positions",
+    )
+
+    positions_monitor.add_argument(
+        "position_id",
+        nargs="?",
+        default=None,
+        help="UUID of the position to monitor (omit for all positions)",
+    )
+
+    positions_monitor.add_argument(
+        "--interval",
+        type=float,
+        default=conf.POSITION_POLL_SECONDS,
+        help=f"Polling interval in seconds (default: {conf.POSITION_POLL_SECONDS:g})",
+    )
+
+    positions_monitor.add_argument("--include-ids", action="store_true", help="Show position UUIDs")
+    positions_monitor.add_argument("--technicals", action="store_true", help="Include 5m RSI, session volume and 10-day ADV")
+    positions_monitor.add_argument("--in-place", action="store_true", help="Clear and redraw the same terminal area on each refresh")
+
+    positions_monitor.add_argument(
+        "--once",
+        action="store_true",
+        help="Fetch one snapshot instead of continuous monitoring",
+    )
+    monitor_group = commands.add_parser("monitor", help="Monitoring services and alerts")
+    monitor_commands = monitor_group.add_subparsers(dest="monitor_command", required=True)
+    monitor_plan = monitor_commands.add_parser(
+        "plan", help="Evaluate TradePlan WHEN conditions (read-only)"
+    )
+    monitor_plan.add_argument("--plan", required=True, metavar="PATH")
+    monitor_plan.add_argument("--step", help="Named step to observe (default: entry)")
+    monitor_plan.add_argument("--interval", type=float, default=conf.ALERT_POLL_SECONDS)
+    monitor_plan.add_argument("--once", action="store_true", help="Evaluate a single snapshot")
+
+    monitor_alert = monitor_commands.add_parser(
+        "alert", help="Notify when a monitored metric reaches a threshold"
+    )
+    monitor_target = monitor_alert.add_mutually_exclusive_group(required=True)
+    monitor_target.add_argument("--symbol", help="Market ticker to monitor")
+    monitor_target.add_argument("--position-id", help="Active local position UUID")
+    monitor_alert.add_argument("--metric", default=conf.DEFAULT_ALERT_METRIC, help="Registered metric (currently: price)")
+    monitor_level = monitor_alert.add_mutually_exclusive_group(required=True)
+    monitor_level.add_argument("--above", type=float, help="Notify at or above this level")
+    monitor_level.add_argument("--below", type=float, help="Notify at or below this level")
+    monitor_alert.add_argument("--interval", type=float, default=conf.ALERT_POLL_SECONDS, help="Poll interval in seconds")
+    monitor_alert.add_argument("--stdout", action="store_true", help="Print triggered alerts to stdout")
+    monitor_alert.add_argument("--notify", action="store_true", help="Request a terminal system notification")
+    monitor_alert.add_argument("--gmail-notify", action="store_true", help="Email triggered alerts via Gmail")
+    monitor_alert.add_argument("--once", action="store_true", help="Evaluate only one sample instead of waiting for a trigger")
+
+    analytics = commands.add_parser("analytics", help="Price history and market indicators")
+    analytics_commands = analytics.add_subparsers(dest="analytics_command", required=True)
+    calculate = analytics_commands.add_parser("calculate", help="Calculate live position metrics")
+    calculate.add_argument("--position-id", required=True, help="Active local position UUID")
+    calculate.add_argument("--metric", choices=("pnl",), required=True, help="Position metric (pnl)")
+
+    history = analytics_commands.add_parser("history", help="Price candles or a technical indicator")
+    history.add_argument("symbol")
+    history.add_argument("--metric", default=conf.DEFAULT_HISTORY_METRIC, help="price (default), rsi_N, atr_N, or vwap_session")
+    history.add_argument("--period-type", choices=("day", "month", "year", "ytd"), default=conf.HISTORY_PERIOD_TYPE)
+    history.add_argument("--period", type=int, default=conf.HISTORY_PERIOD)
+    history.add_argument("--frequency-type", choices=("minute", "daily", "weekly", "monthly"), default=conf.HISTORY_FREQUENCY_TYPE)
+    history.add_argument("--frequency", type=int, default=conf.HISTORY_FREQUENCY)
+    history.add_argument("--start", help="UTC start date YYYY-MM-DD")
+    history.add_argument("--end", help="UTC end date YYYY-MM-DD")
+    history.add_argument("--extended-hours", action="store_true")
+    history.add_argument("--limit", type=int, default=conf.HISTORY_DISPLAY_LIMIT, help="Display last N candles")
+    history_output = history.add_mutually_exclusive_group()
+    history_output.add_argument("--json", action="store_true", help="Print the complete API response")
+    history_output.add_argument("--fields", help="Comma-separated candle fields to print as CSV")
+
+    options = commands.add_parser("options", help="Read option chain data")
+    option_commands = options.add_subparsers(dest="options_command", required=True)
+    expirations = option_commands.add_parser("expirations", help="List contract expirations")
+    expirations.add_argument("symbol")
+    expirations.add_argument("--include-0dte", action="store_true")
+    expiration_output = expirations.add_mutually_exclusive_group()
+    expiration_output.add_argument("--json", action="store_true")
+    expiration_output.add_argument("--fields", help="Comma-separated expiration fields to print as CSV")
+    chain = option_commands.add_parser("chain", help="Retrieve an option chain")
+    chain.add_argument("symbol")
+    chain.add_argument("--type", choices=("CALL", "PUT", "ALL"), default=conf.DEFAULT_CONTRACT_TYPE, dest="contract_type")
+    chain.add_argument("--from-date", help="First expiration YYYY-MM-DD")
+    chain.add_argument("--to-date", help="Last expiration YYYY-MM-DD")
+    chain.add_argument("--strike-count", type=int, help="Number of strikes around ATM")
+    chain.add_argument("--limit", type=int, default=conf.CHAIN_DISPLAY_LIMIT, help="Display up to N contracts")
+    chain_output = chain.add_mutually_exclusive_group()
+    chain_output.add_argument("--json", action="store_true", help="Print the complete API response")
+    chain_output.add_argument("--fields", help="Comma-separated contract fields to print as CSV")
+
+    return parser

@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from functools import wraps
 from typing import Callable, Protocol
 
-from tradeplans.strategy.core import Order, OrderInstruction
+from tradeplans.execution.order import Order, OrderInstruction
 from tradeplans.execution.state import Journal, StrategyEvent
 
 
