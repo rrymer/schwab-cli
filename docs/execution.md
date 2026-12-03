@@ -485,3 +485,31 @@ Implement the single-process synchronous `run_forever()` loop and a deterministi
 Tests use **unittest** and unittest.mock with broker, clock and persistence dependencies injected or patched; no pytest, no live account actions. In particular, test each crash boundary, idempotency of journal replay, strict priority/eligibility behavior and suspension on ambiguous submissions.
 
 Open choices to resolve during implementation: exact SQLite durability settings for the host filesystem, broker-specific order-tree identifiers and fill deduplication, coherent quote timestamps, verified correlation support, handling of operator-approved recovery, and whether cross-host fencing is required. None should weaken the durable-reservation-before-submit rule.
+
+
+## Schwab HTTP transport
+
+`tradeplans.brokers.schwab.transport.SchwabHTTPTransport` implements the
+`SchwabTransport` protocol. Construct it with a specific encrypted account
+identifier, or explicitly resolve the unique configured account with
+`SchwabHTTPTransport.from_unique_account()`. The account binding is fixed
+for subsequent requests; each request obtains a current access token.
+
+The saved Schwab Trader API documentation specifies POST orders (201 with
+Location), GET order by ID (200 with JSON), and DELETE order by ID (200 with
+an empty body). The transport validates these response contracts, including
+the account and positive int64 order ID in the creation Location header.
+It does not follow redirects, retry writes, or log response bodies.
+
+Documented HTTP client rejections raise `SchwabRequestRejected`. Network
+failures, unexpected write responses, server failures, and missing or invalid
+creation identifiers raise `SchwabOutcomeUnknown`. Neither exception is a
+normalized order lifecycle status. The runner currently suspends on both;
+no exception authorizes a blind retry. DELETE success is not terminal fill
+or cancellation evidence; the order adapter must still observe status.
+
+The transport is injectable through the existing Schwab order factory but
+is not automatically wired into the CLI or runner startup. Durable reservation,
+ownership reconciliation and recovery remain prerequisites for live strategy
+execution. The legacy manual submission path is unchanged. All new transport
+tests mock HTTP and authentication; no live writes are used for verification.
