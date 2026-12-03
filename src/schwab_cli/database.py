@@ -121,6 +121,18 @@ def _apply_migrations(db: sqlite3.Connection) -> int:
         raise
 
 
+def _configure_journal_mode(db: sqlite3.Connection) -> None:
+    """Apply the configured mode before concurrent application connections."""
+    mode = conf.DB_JOURNAL_MODE
+    if mode not in {"WAL", "DELETE"}:
+        raise DatabaseError("Invalid configured journal mode")
+    current = db.execute("PRAGMA journal_mode").fetchone()[0]
+    if current.upper() != mode:
+        actual = db.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
+        if actual.upper() != mode:
+            raise DatabaseError("Could not apply configured journal mode")
+
+
 def initialize(path: str | Path | None = None) -> int:
     """Explicitly create a new database or verify an already initialized one."""
     target = _path(path)
@@ -130,6 +142,7 @@ def initialize(path: str | Path | None = None) -> int:
             if version != SCHEMA_VERSION:
                 raise DatabaseError("Database needs migration; run schwab db migrate")
             _validate_v1(db)
+            _configure_journal_mode(db)
             return version
     _guard_missing(target)
     target.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -141,7 +154,9 @@ def initialize(path: str | Path | None = None) -> int:
     else:
         os.close(fd)
     with closing(_open(target)) as db:
-        return _apply_migrations(db)
+        version = _apply_migrations(db)
+        _configure_journal_mode(db)
+        return version
 
 
 def migrate(path: str | Path | None = None) -> int:
@@ -174,14 +189,7 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
         version = _check_version(db)
         if version != SCHEMA_VERSION:
             raise DatabaseError("Database needs migration; run schwab db migrate")
-        mode = conf.DB_JOURNAL_MODE
-        if mode not in {"WAL", "DELETE"}:
-            raise DatabaseError("Invalid configured journal mode")
-        current = db.execute("PRAGMA journal_mode").fetchone()[0]
-        if current.upper() != mode:
-            actual = db.execute(f"PRAGMA journal_mode={mode}").fetchone()[0]
-            if actual.upper() != mode:
-                raise DatabaseError("Could not apply configured journal mode")
+        _configure_journal_mode(db)
         db.execute("PRAGMA foreign_keys=ON")
         return db
     except BaseException:

@@ -23,24 +23,28 @@ strategy:
       rules:
         - id: 10
           name: flat
+          repeat: ONCE
           when: {ref: positions.short_xyz.is_flat}
           actions: [{action: ADVANCE}]
         - id: 20
           name: take_profit
+          repeat: ONCE
           when: {op: '<=', args: [{ref: xyz.ask}, 80]}
           actions:
-            - {action: CLOSE, target: short_xyz, quantity: 25, repeat: ONCE,
+            - {action: CLOSE, target: short_xyz, quantity: 25,
                order: {type: MARKET, tif: DAY}}
     done:
       rules: []
     entry:
       destination: manage
       rules:
-        - when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
+        - repeat: ONCE
+          when: {op: '<', args: [{ref: positions.short_xyz.quantity}, 0]}
           actions: [{action: ADVANCE}]
-        - when: {op: '<=', args: [{ref: xyz.bid}, 100]}
+        - repeat: ONCE
+          when: {op: '<=', args: [{ref: xyz.bid}, 100]}
           actions:
-            - {action: SELL, target: short_xyz, sizing: 100, repeat: ONCE,
+            - {action: SELL, target: short_xyz, sizing: 100,
                order: {type: MARKET, tif: DAY}}
 """
 
@@ -55,7 +59,7 @@ class StrategyHierarchyTests(unittest.TestCase):
         assert len(result.steps["manage"].rules) == 2
         assert isinstance(result.steps["manage"].rules[0].actions[0], Advance)
         assert isinstance(result.steps["manage"].rules[1].actions[0], Close)
-        assert result.steps["manage"].rules[1].actions[0].repeat is Repeat.ONCE
+        assert result.steps["manage"].rules[1].repeat is Repeat.ONCE
         assert "take_profit" in str(result)
 
 
@@ -135,7 +139,7 @@ class StrategyHierarchyTests(unittest.TestCase):
 
 
     def test_parser_reports_nested_location_for_malformed_action(self):
-        source = SHORT.replace("sizing: 100, repeat: ONCE", "sizing: false, repeat: ONCE")
+        source = SHORT.replace("sizing: 100", "sizing: false")
         with self.assertRaisesRegex(TradePlanSemanticError, r"strategy\.steps\.entry\.rules\[1\]\.actions\[0\]\.sizing"):
             YamlDocumentLoader().load(source)
 
@@ -162,13 +166,12 @@ class StrategyHierarchyTests(unittest.TestCase):
 
 
     def test_parser_rejects_missing_repeat_without_inference(self):
-        source = SHORT.replace("sizing: 100, repeat: ONCE", "sizing: 100")
-        with self.assertRaisesRegex(TradePlanSemanticError, "requires explicit repeat"):
+        source = SHORT.replace("        - repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "        - when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
+        with self.assertRaisesRegex(TradePlanSemanticError, "rule requires explicit repeat"):
             YamlDocumentLoader().load(source)
 
-
     def test_parse_rejects_explicit_null_repeat_and_bad_order_enum(self):
-        source = SHORT.replace("sizing: 100, repeat: ONCE", "sizing: 100, repeat: null")
+        source = SHORT.replace("        - repeat: ONCE\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}", "        - repeat: null\n          when: {op: '<=', args: [{ref: xyz.bid}, 100]}")
         with self.assertRaisesRegex(TradePlanSemanticError, "repeat"):
             YamlDocumentLoader().load(source)
 

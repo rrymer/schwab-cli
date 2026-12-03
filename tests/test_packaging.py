@@ -21,7 +21,7 @@ class PackagingTests(unittest.TestCase):
     def test_console_script_declared(self):
         self.assertEqual(
             self.metadata["project"]["scripts"]["schwab"],
-            "schwab_cli.cli:main",
+            "schwab_cli.main:main",
         )
 
     def test_pep_621_dependencies_are_a_list(self):

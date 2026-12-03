@@ -21,13 +21,26 @@ if rule is not None:
             self.advance_step()
         else:
             self.act(action)
+            if self.suspended:
+                break
 ~~~
 
 `get_step()` returns the restored active `StrategyStep`; `runner.step` exposes that same step and `StrategyStep.is_terminal` identifies a step with no destination. The runner checks terminal status before fetching observations, preserving the current implementation's next-pass completion signal after ADVANCE. A terminal step returns `True` without market or broker calls and does not execute its own rules. A nonterminal step with no matching rule returns `False`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. `update_stream()` owns the observation refresh and writes the in-progress `self._context`, defaulting to Monitor's `schwab_snapshot(strategy)` for the currently supported read-only quote/equity snapshot. A custom observation provider can be injected at construction, and `update(context=...)` remains a test override that skips the fetch. This preview adapter does **not** establish broker/plan ownership and cannot authorize live trading. The context is scoped to one update and cleared after failures; missing/invalid observations fail closed.
 
-**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` to `process_order(action)`, and `Log` to `process_log(action)`. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
+**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` to `process_order(action)` and applies the action's `on_failure` policy to its typed outcome. It routes `Log` to `process_log(action)`. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
 
-**Blocking order lifecycle implemented:** `process_order()` now calls `build_order(action)`, requires `order.reserve()` to succeed before broker submission, calls `order.submit()`, and repeatedly reads and records normalized broker status. `FILLED` returns `True`; `REJECTED`, `CANCELED`, or `EXPIRED` return `False` after recording resolution. Working/partially filled statuses wait and poll. An exception or unknown status suspends the runner and propagates the error; there is no blind retry. The order handle, provided through an injected `order_factory`, is responsible for SQLite event commits, exact Schwab status normalization, order correlation, and cumulative fill accounting. There is **no production factory** yet: absent a factory, `build_order()` raises `NotImplementedError` before broker I/O. The runner's suspension flag is in-memory only until SQLite recovery is implemented, so this is **not live trading ready**.
+**Blocking order lifecycle implemented:** `process_order() -> OrderOutcome` calls `build_order(action)`, requires `order.reserve()` to succeed before submission, calls `order.submit()`, and repeatedly reads and records normalized broker status. Working/partially filled statuses wait and poll. An exception or unknown status suspends the runner and propagates the error; there is no blind retry.
+
+| Terminal OrderStatus | Trade OrderOutcome | CANCEL OrderOutcome |
+| --- | --- | --- |
+| FILLED | SUCCEEDED | ALREADY_FILLED |
+| CANCELED | CANCELED | SUCCEEDED |
+| EXPIRED | EXPIRED | EXPIRED |
+| REJECTED | REJECTED | REJECTED |
+
+Use `outcome.succeeded`, not Boolean coercion of an enum. `act()` logs and continues for a resolved unsuccessful outcome with `on_failure: accept`; with `on_failure: suspend` (the default), it logs the reason and stops the rule. Neither policy allows unresolved broker state or failed journal writes to be ignored.
+
+The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with injected transport, context provider and ownership resolver. The production transport, atomic durable reservation journal, durable ownership reconciliation and recovery remain incomplete. Suspension is in memory with error logging; external notifications are not wired. This is **not live trading ready**.
 
 **Rule-owned repeat:** `Rule.repeat` now defines `ONCE`, `ON_FALSE` or `ALWAYS` for the **whole ordered action list**. Actions have no repeat property. `evaluate_rules()` observes all predicates and selects the first eligible true rule; a consumed true rule does not hide later eligible rules. After invocation, `ONCE` disarms; `ON_FALSE` rearms only after a later observed false; `ALWAYS` can run again once the previous blocking pass is resolved. These eligibility flags currently exist in memory and **must be restored from the durable journal** before live submission. The runner marks a rule consumed before its first action so an exception does not immediately cause an in-process replay.
 
@@ -95,7 +108,9 @@ flowchart TD
     W -- Yes --> Z["Commit ORDER_LINKED / invocation result"]
     Z --> AA{"Prior action safely resolved?"}
     AA -- No --> F
-    AA -- Yes --> AB{"More actions in selected rule?"}
+    AA -- Yes --> AP{"Succeeded or on_failure: accept?"}
+    AP -- No --> S
+    AP -- Yes --> AB{"More actions in selected rule?"}
     AB -- Yes --> N
     AB -- No --> F
 ~~~
@@ -133,7 +148,7 @@ The example illustrates **control flow**, not production-ready exception handlin
 3. **Observe.** Build a coherent snapshot for all required rule references and order/position checks. Invalid/stale/missing observations are **unknown**, never Boolean false and never rearm ON_FALSE.
 4. **Update repeat policy.** Read every relevant rule predicate even if an earlier rule wins, to capture false observations. ONCE may reserve one invocation of a rule per instance/version; ON_FALSE requires a new observed false after invocation and then true; ALWAYS may initiate again only after the previous rule invocation resolves. A rearmed action with a working earlier order is **not executable**.
 5. **Select a rule.** Check the current step's rules in authored order. Choose the first true rule with eligible work. A true rule with all actions consumed cannot shadow later eligible rules. No selected rule means remain on the same step.
-6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. **Do not block the loop until a working order fills.** Record its linkage, then return to another synchronous tick to poll broker state; resume dependent actions only after their prerequisites are reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized.
+6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. **Do not block the loop until a working order fills.** Record its linkage, then return to another synchronous tick to poll broker state; resume dependent actions only after their prerequisites are reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized. Continue after a resolved unsuccessful action only if its declared policy is accept; otherwise suspend.
 7. **Advance explicitly.** Only argument-free ADVANCE, last in its rule, can select the declared destination. Persist STEP_ADVANCED before changing the active pointer. A working order or unknown submission may block progression. Trade actions never auto-advance. A terminal step ends the instance.
 8. **Wait or suspend.** Working orders remain working even if a predicate turns false. No automatic cancel, retry, order splitting, or recovery trade. Suspended instances require reconciliation and potentially an operator decision.
 
@@ -150,7 +165,10 @@ The example illustrates **control flow**, not production-ready exception handlin
 | Higher-priority true rule is exhausted | Evaluate lower rules normally |
 | Snapshot missing, invalid or stale | No invocation, no false observation |
 | Predicate becomes false with order working | Leave working until explicit CANCEL or broker expiry |
-| CANCEL followed by CLOSE | Confirm cancellation and reconcile fills before submitting residual close |
+| CANCEL followed by CLOSE | Reconcile terminal order and fills; proceed on success or explicitly accepted resolved failure, then size residual close |
+| Resolved unsuccessful action with on_failure: suspend (default) | Log reason and suspend before subsequent actions |
+| Resolved unsuccessful action with on_failure: accept | Log failure and continue, subject to independent safety checks |
+| Unknown broker state or failed journal commit | Suspend regardless of on_failure |
 | Still-working close plus proposed new close | Do not overclose owned exposure |
 | Spread left with an unmatched leg | Suspend, never automatically close one leg |
 | Crash after reservation / lost HTTP response | Discover broker order or suspend; never blind retry |
@@ -315,6 +333,29 @@ src/schwab_cli/
 ~~~
 
 Module names are proposed, not an indication that these implementations exist.
+
+### Diagnostic stdout journal (implemented)
+
+`execution/state.py` provides `StdoutJournal` as a deliberately **non-durable** first journal implementation. It writes one JSON object per line, flushes output, and assigns **process-local**, per-instance sequence numbers for inspecting the event flow. Those numbers restart from 1 when the process restarts and must never be used for replay, deduplication, durable reservations or order authorization.
+
+```python
+from schwab_cli.execution import EventKind, StdoutJournal, StrategyEvent
+
+journal = StdoutJournal()  # stdout; or StdoutJournal(stream) for testing
+event = StrategyEvent(
+    kind=EventKind.LOG_EMITTED,
+    instance_id="demo-instance",
+    definition_hash="demo-definition",
+    data={"message": "strategy started"},
+)
+journal.append(event)
+```
+
+`StrategyRunner(..., journal=StdoutJournal())` can also emit diagnostic events through `runner.emit_event(event)`. This is an **output acknowledgment, not a durable commit**. A runner configured with a non-durable journal rejects `process_order()` before constructing or submitting an order.
+
+**macOS Console option (manual, no new dependency):** pipe a diagnostic CLI's stdout through the built-in `logger` utility, for example `python your_diagnostic_script.py | tee >(logger -t schwab-cli)` in zsh. This displays the output while forwarding it to the macOS logging facility; visibility and retention in Console.app can vary with OS logging configuration. Native, filterable Unified Logging integration with an explicit subsystem can be added later through an optional macOS-specific adapter, not by treating system logs as an execution database.
+
+Never send tokens, account identifiers, or other secrets in diagnostic event data.
 
 ## 3. Database schema ERD
 

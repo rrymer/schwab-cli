@@ -23,9 +23,10 @@ strategy:
     entry:
       destination: done
       rules:
-        - when: true
+        - repeat: ONCE
+          when: true
           actions:
-            - {action: BUY, target: shares, sizing: 1, repeat: ONCE,
+            - {action: BUY, target: shares, sizing: 1,
                order: {type: MARKET, tif: DAY}}
     done:
       rules: []

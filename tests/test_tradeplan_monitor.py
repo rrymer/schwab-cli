@@ -23,9 +23,10 @@ strategy:
     enter:
       destination: stop
       rules:
-        - when: {op: ">", args: [{ref: spy.close}, 500]}
+        - repeat: ONCE
+          when: {op: ">", args: [{ref: spy.close}, 500]}
           actions:
-            - {action: BUY, target: shares, sizing: 1, repeat: ONCE,
+            - {action: BUY, target: shares, sizing: 1,
                order: {type: MARKET, tif: DAY}}
     stop:
       rules: []
