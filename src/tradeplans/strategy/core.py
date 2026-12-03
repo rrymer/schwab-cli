@@ -259,6 +259,22 @@ class Cancel(NamedAction):
 
 
 @dataclass(frozen=True, kw_only=True)
+class Adopt(NamedAction):
+    """Attribute existing account exposure without placing an order."""
+    target: str
+    quantity: int
+    verb: ClassVar[str] = "ADOPT"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _nonempty(self.target, "adoption target")
+        if type(self.quantity) is not int or self.quantity <= 0:
+            raise ValueError("ADOPT requires a positive integer quantity")
+        if self.on_failure is not OnFailure.SUSPEND:
+            raise ValueError("ADOPT failure must suspend")
+
+
+@dataclass(frozen=True, kw_only=True)
 class Log(NamedAction):
     message: str
     verb: ClassVar[str] = "LOG"
@@ -425,8 +441,10 @@ class Strategy:
                 if check_style:
                     _check_names(rule.actions, path, errors)
                 for action in rule.actions:
-                    if isinstance(action, (Trade, Cancel)) and action.target not in self.positions:
+                    if isinstance(action, (Trade, Cancel, Adopt)) and action.target not in self.positions:
                         errors.append(f"{path}: undeclared position {action.target!r}")
+                    if isinstance(action, Adopt) and (step.key != self.entry.key or rule.repeat is not Repeat.ONCE):
+                        errors.append(f"{path}: ADOPT requires an ONCE entry rule")
                     if isinstance(action, Trade):
                         if (action.order.kind is OrderKind.LIMIT
                             and action.order.tif is TimeInForce.DAY
@@ -444,7 +462,10 @@ class Strategy:
             for rule_index, rule in enumerate(step.rules):
                 for reference in rule.condition.references():
                     parts = reference.split(".")
-                    if len(parts) == 3 and parts[0] == "positions":
+                    if len(parts) == 4 and parts[:2] == ["account", "positions"]:
+                        if parts[2] not in self.positions or parts[3] not in {"quantity", "is_flat"}:
+                            errors.append(f"{step.key}.rule[{rule_index}]: unknown account reference {reference!r}")
+                    elif len(parts) == 3 and parts[0] == "positions":
                         alias, attribute = parts[1:]
                         position = self.positions.get(alias)
                         valid_attributes = {"quantity", "is_flat", "pnl", "market_value"}

@@ -10,11 +10,12 @@ from collections.abc import Callable, Mapping
 import logging
 import math
 import time
+from uuid import uuid4
 from decimal import Decimal
 from typing import Any
 
 from tradeplans.strategy.contracts import ConditionEvaluator
-from tradeplans.strategy.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from tradeplans.strategy.core import Action, Adopt, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
@@ -172,10 +173,30 @@ class StrategyRunner:
                     self.suspend(reason)
                 else:
                     logging.getLogger(__name__).warning("Accepted action failure: %s", reason)
+        elif isinstance(action, Adopt):
+            self.adopt_position(action)
         elif isinstance(action, Log):
             self.process_log(action)
         else:
             raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
+
+    def adopt_position(self, action: Adopt) -> None:
+        """Only a configured durable adoption service may claim holdings."""
+        adopter = getattr(self, "adopter", None)
+        if adopter is None or self.journal is None or not self.journal.durable:
+            self.suspend("ADOPT requires explicit durable adoption mode")
+            raise ValueError(self.suspend_reason)
+        rule = self.active_rule
+        if rule is None or self.active_action is not action:
+            raise ValueError("ADOPT requires the active action")
+        step = self.get_step()
+        ri = next(i for i, item in enumerate(step.rules) if item is rule)
+        ai = next(i for i, item in enumerate(rule.actions) if item is action)
+        try:
+            adopter.adopt(action, step.key, f"{step.key}/rule[{ri}]/action[{ai}]", str(uuid4()))
+        except Exception as exc:
+            self.suspend(f"Adoption failed: {exc}")
+            raise
 
     def resolve_instruction(self, action: Trade | Cancel) -> OrderInstruction:
         """Resolve immutable strategy intent and delegate to the selected broker.

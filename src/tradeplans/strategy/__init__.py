@@ -2,7 +2,7 @@
 
 from tradeplans.strategy import core
 from tradeplans.strategy.core import (
-    Action, ActionOutcome, Advance, Buy, Cancel, Close, DocumentLoader, EquityPosition,
+    Action, ActionOutcome, Adopt, Advance, Buy, Cancel, Close, DocumentLoader, EquityPosition,
     OnFailure, Open, OptionsPosition, OrderOutcome, Repeat, Rule,
     Sell, Strategy, StrategyStep,
 )
@@ -11,7 +11,7 @@ from tradeplans.strategy.resolver import ContractResolutionError, ContractResolv
 from tradeplans.strategy.utils import get_loader
 
 __all__ = [
-    "Action", "ActionOutcome", "Advance", "Buy", "Cancel", "Close",
+    "Action", "ActionOutcome", "Adopt", "Advance", "Buy", "Cancel", "Close",
     "ContractResolutionError", "ContractResolver",
     "DocumentLoadError", "DocumentLoader", "EquityPosition",
     "FileDocumentLoader", "OnFailure", "Open", "OptionsPosition", "OrderOutcome",

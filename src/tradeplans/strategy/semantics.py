@@ -10,7 +10,7 @@ from typing import Any, Mapping, TypeVar
 
 from tradeplans.strategy.contracts import Equity, Expression, Literal, Operation, Reference, Stream
 from tradeplans.strategy.core import (
-    Action, Advance, Buy, Cancel, CancelScope, Close, EquityPosition,
+    Action, Adopt, Advance, Buy, Cancel, CancelScope, Close, EquityPosition,
     LegSide, Log, OnFailure, Open, OptionLeg, OptionsPosition, OrderKind, OrderSpec,
     PositionDefinition, PriceEffect, Repeat, Rule, Sell, Strategy, StrategyStep,
     TimeInForce,
@@ -194,6 +194,12 @@ class ActionCompiler:
                 ),
                 **metadata,
             )
+
+        if verb == "ADOPT":
+            _fields(data, self._ACTION_FIELDS | {"target", "quantity"}, path)
+            return Adopt(target=_text(data.get("target"), f"{path}.target"),
+                         quantity=_integer(data.get("quantity"), f"{path}.quantity", min_value=1),
+                         **metadata)
 
         if verb == "CANCEL":
             _fields(data, self._ACTION_FIELDS | {"target", "scope"}, path)
