@@ -84,7 +84,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise CommandError("Live strategy execution is not enabled")
         if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard:
             raise CommandError("--dry-run and --dashboard cannot share JSON output")
-        if args.command not in ("init", "strategy") or _is_task(args):
+        offline = (args.command == "strategy" and args.strategy_command == "run"
+                   and (args.data is not None or args.data_file is not None))
+        if offline and not args.dry_run:
+            raise CommandError("Synthetic data requires --dry-run")
+        if not offline and (args.command not in ("init", "strategy") or _is_task(args)):
             conf.ensure_config_file()
         if args.command == "strategy" and args.strategy_command == "run":
             strategy.run_group(args, primary=build_task(args))

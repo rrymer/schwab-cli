@@ -31,6 +31,8 @@ class DiagnosticRunner(StrategyRunner):
 def run_task(args: argparse.Namespace) -> Task:
     if args.submit:
         raise CommandError("Live strategy execution is not enabled")
+    if (args.data is not None or args.data_file is not None) and not args.dry_run:
+        raise CommandError("Synthetic data requires --dry-run")
     if args.dry_run:
         from tradeplans.execution.simulation import SimulatedRunner
         from tradeplans.execution.state import StdoutJournal, EventKind
@@ -43,6 +45,9 @@ def run_task(args: argparse.Namespace) -> Task:
         journal = StdoutJournal()
         identity = RecoveredInstance(str(uuid4()), sha256(source).hexdigest(), plan.entry.key, 0)
         runner = SimulatedRunner(plan, poll_seconds=args.interval, journal=journal, rule_recovery=identity)
+        if args.data is not None or args.data_file is not None:
+            from tradeplans.execution.playback import playback_task
+            return playback_task(runner, inline=args.data, path=args.data_file, once=args.once)
         runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"simulated": True, "plan": plan.id})
         print("DRY RUN: immediate synthetic fills; starts flat, no live orders or database journal.", file=sys.stderr)
         def simulate_update():
@@ -70,6 +75,12 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
     """Dashboard is a companion task, never an independent process lifetime."""
     if args.submit:
         raise CommandError("Live strategy execution is not enabled")
+    if args.data is not None or args.data_file is not None:
+        if not args.dry_run or args.dashboard:
+            raise CommandError("Synthetic data requires --dry-run without --dashboard")
+        from tradeplans.execution.playback import run_playback
+        run_playback(primary if primary is not None else run_task(args))
+        return
     if args.dashboard:
         if args.dry_run:
             raise CommandError("--dry-run emits JSON lines; use dashboard separately for actual account positions")

@@ -538,3 +538,11 @@ the loop. HTTP remains synchronous.
 `tradeplans strategy run plan.yaml --dry-run` emits JSON lines through StdoutJournal. Each run starts with empty synthetic holdings, a unique instance ID and SHA-256 of the loaded YAML bytes. It uses live read-only quotes but never account holdings for strategy position references. Supported trades validate resolved Schwab payloads and assume immediate complete fills; no prices, liquidity, slippage, working orders or partial fills are simulated. CANCEL reports NO_TARGET. The journal is ephemeral and no real order IDs are generated. Plain strategy run retains its stop-at-trade diagnostic behavior. --dry-run and --submit are mutually exclusive; dashboard output is separate to preserve JSON lines.
 
 `tradeplans db tail INSTANCE_ID -n 20 -f` reads committed SQLite events for one instance, using a read-only connection per poll and sequence cursors. Omit -f for a snapshot; use -n 0 -f for new events only. --source selects a database and --interval controls polling. No execution lock, migration or database creation is performed.
+
+### Offline synthetic playback
+
+`tradeplans strategy run plan.yaml --dry-run --data '{"xyz.bid":99,"xyz.ask":99.05}'`
+
+`tradeplans strategy run plan.yaml --dry-run --data-file scenario.json.gz`
+
+Inline data accepts a JSON object or array of objects. Files accept .json, .jsonl or .ndjson, with optional .gz suffix. JSON Lines files are streamed one snapshot at a time, including gzip files; ordinary JSON arrays are loaded in memory. Each flat snapshot contains finite numeric or boolean values keyed by reference name. Position references default to synthetic holdings; explicit position observations override the predicate snapshot only, never the simulated ownership ledger used for CLOSE. No live quote, account, credential or database access is required. Playback runs without polling sleeps, stops at terminal step or input exhaustion (or --once), and emits snapshot indices and a completion reason. Exhaustion does not imply completion of the strategy. Immediate assumed fills remain the simulation model; no resting limit orders or actual short-sale execution are tested.
