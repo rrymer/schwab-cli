@@ -591,12 +591,14 @@ from schwab_cli.tradeplans import get_loader
 plan = get_loader("./plans/example.yaml").load()
 ```
 
-TradePlans use named blocks with `when` and `then`. Every block requires
-`when`. Use `when: {op: "*"}` for unconditional execution and pair it with
-`then: {action: STOP}` to terminate a workflow. The zero-argument `*` condition
-is distinct from two-operand arithmetic multiplication. There is no terminal
-`type` field or terminal-type alias normalization. A STOP block cannot specify
-`next` or additional action arguments.
+TradePlans declare positions and named steps under `strategy`. Each step
+contains ordered rules with a `when` expression, explicit `repeat` policy,
+and an ordered `actions` list. Use `when: {op: "*"}` for unconditional
+evaluation (distinct from two-operand multiplication). Only
+`{action: ADVANCE}`, last in a rule, follows the step's declared destination;
+a step without a destination is terminal. Ordinary actions accept
+`on_failure: accept` or `on_failure: suspend` (default). Unresolved broker
+effects cannot be accepted. Legacy blocks, then/next and STOP are unsupported.
 The loader safely parses, compiles and validates the finite plan graph.
 No TradePlan orders are submitted, and `--plan ... --submit` is rejected until
 execution safeguards and idempotency are implemented. See
