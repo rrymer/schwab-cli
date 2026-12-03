@@ -12,7 +12,7 @@ from typing import Any, Protocol
 
 from tradeplans.strategy.contracts import ConditionEvaluator
 from tradeplans.strategy.core import Strategy
-from tradeplans.strategy.core import Order, OrderInstruction
+from tradeplans.execution.order import Order, OrderInstruction
 from tradeplans.execution.runner import StrategyRunner
 from tradeplans.execution.state import Journal
 

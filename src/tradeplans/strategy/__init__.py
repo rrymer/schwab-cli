@@ -3,7 +3,7 @@
 from tradeplans.strategy import core
 from tradeplans.strategy.core import (
     Action, ActionOutcome, Advance, Buy, Cancel, Close, DocumentLoader, EquityPosition,
-    OnFailure, Open, OptionsPosition, Order, OrderInstruction, OrderOutcome, Repeat, Rule,
+    OnFailure, Open, OptionsPosition, OrderOutcome, Repeat, Rule,
     Sell, Strategy, StrategyStep,
 )
 from tradeplans.strategy.loader import DocumentLoadError, FileDocumentLoader, YamlDocumentLoader
@@ -14,7 +14,15 @@ __all__ = [
     "Action", "ActionOutcome", "Advance", "Buy", "Cancel", "Close",
     "ContractResolutionError", "ContractResolver",
     "DocumentLoadError", "DocumentLoader", "EquityPosition",
-    "FileDocumentLoader", "OnFailure", "Open", "OptionsPosition", "Order", "OrderInstruction", "OrderOutcome",
+    "FileDocumentLoader", "OnFailure", "Open", "OptionsPosition", "OrderOutcome",
     "Repeat", "Rule", "Sell", "Strategy", "StrategyStep",
     "YamlDocumentLoader", "core", "get_loader",
 ]
+
+
+# Retain direct imports used by earlier clients.
+def __getattr__(name: str):
+    if name in ("Order", "OrderInstruction", "OrderStatus"):
+        from tradeplans.execution import order
+        return getattr(order, name)
+    raise AttributeError(name)

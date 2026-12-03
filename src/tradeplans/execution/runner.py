@@ -14,7 +14,8 @@ from decimal import Decimal
 from typing import Any
 
 from tradeplans.strategy.contracts import ConditionEvaluator
-from tradeplans.strategy.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, Order, OrderInstruction, OrderOutcome, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from tradeplans.strategy.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
 from tradeplans.execution.state import Journal, StrategyEvent, append_checked
