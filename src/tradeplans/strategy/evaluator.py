@@ -12,7 +12,7 @@ class PlanConditionError(ValueError):
     """A condition or its input snapshot cannot be evaluated safely."""
 
 
-_ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv}
+_ARITHMETIC = {"+": operator.add, "-": operator.sub, "*": operator.mul, "/": operator.truediv, "MIN": min, "MAX": max}
 _COMPARE = {"=": operator.eq, "==": operator.eq, "!=": operator.ne,
             "<": operator.lt, "<=": operator.le, ">": operator.gt, ">=": operator.ge}
 

@@ -280,7 +280,17 @@ class SQLiteJournal(ReservationJournal):
                 if set(owned) != {(a, s) for a, s, _, _ in legs}:
                     raise JournalError("Close does not cover the owned leg set")
             elif owned:
-                raise JournalError("Entry into an already owned target is not supported yet")
+                # Only increase a matching option structure; never reverse exposure.
+                if (action != "OPEN" or set(owned) != {(a, s) for a, s, _, _ in legs}
+                        or any(a != "OPTION" or side not in ("BUY_TO_OPEN", "SELL_TO_OPEN")
+                               or owned[(a, s)] * _SIGNS[side] <= 0
+                               for a, s, side, _ in legs)):
+                    raise JournalError("Entry conflicts with owned exposure")
+                # Existing and new quantities must have identical leg proportions.
+                a0, s0, _, q0 = legs[0]
+                if any(abs(owned[(a, s)]) * q0 != abs(owned[(a0, s0)]) * qty
+                       for a, s, _, qty in legs):
+                    raise JournalError("Entry changes owned leg proportions")
             db.execute("INSERT INTO action_invocation(instance_id,invocation_id,step_key,action_path,action,target,payload_json) VALUES (?,?,?,?,?,?,?)",
                        (self.instance_id, event.invocation_id, event.step_key, event.action_path,
                         action, target, _json(payload)))

@@ -100,7 +100,7 @@ class AccountAdopter:
         account = {alias: holdings.get(key, 0) for alias, key in self.keys.items()}
         return schwab_snapshot(self.strategy, simulated_positions=owned, account_positions=account)
 
-    def adopt(self, action, step, action_path, invocation_id):
+    def adopt(self, action, step, action_path, invocation_id, *, quantity):
         key = self.keys[action.target]
         self.check_orders()
         holdings = self.holdings()
@@ -109,6 +109,6 @@ class AccountAdopter:
             instance_id=self.journal.instance_id, definition_hash=self.journal.definition_hash,
             step_key=step, action_path=action_path, invocation_id=invocation_id,
             data={"target": action.target, "legs": [
-                {"asset_type": key[0], "symbol": key[1], "quantity": action.quantity}],
+                {"asset_type": key[0], "symbol": key[1], "quantity": quantity}],
                 "observed_quantity": holdings.get(key, 0)})
-        self.journal.adopt_position(event, holdings=holdings, requested={key: action.quantity})
+        self.journal.adopt_position(event, holdings=holdings, requested={key: quantity})

@@ -205,8 +205,8 @@ class OrderSpec:
 class Trade(NamedAction, ABC):
     target: str
     order: OrderSpec
-    quantity: int | None = None
-    sizing: int | None = None
+    quantity: int | Expression | None = None
+    sizing: int | Expression | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -214,7 +214,7 @@ class Trade(NamedAction, ABC):
         if not isinstance(self.order, OrderSpec):
             raise TypeError("Trade order must be an OrderSpec")
         for name, value in (("quantity", self.quantity), ("sizing", self.sizing)):
-            if value is not None and (type(value) is not int or value <= 0):
+            if value is not None and not isinstance(value, Expression) and (type(value) is not int or value <= 0):
                 raise ValueError(f"{name} must be a positive integer")
         if self.quantity is not None and self.sizing is not None:
             raise ValueError("Specify sizing for entry or quantity for closing, not both")
@@ -262,13 +262,13 @@ class Cancel(NamedAction):
 class Adopt(NamedAction):
     """Attribute existing account exposure without placing an order."""
     target: str
-    quantity: int
+    quantity: int | Expression
     verb: ClassVar[str] = "ADOPT"
 
     def __post_init__(self) -> None:
         super().__post_init__()
         _nonempty(self.target, "adoption target")
-        if type(self.quantity) is not int or self.quantity <= 0:
+        if not isinstance(self.quantity, Expression) and (type(self.quantity) is not int or self.quantity <= 0):
             raise ValueError("ADOPT requires a positive integer quantity")
         if self.on_failure is not OnFailure.SUSPEND:
             raise ValueError("ADOPT failure must suspend")
@@ -420,6 +420,9 @@ class Strategy:
         for key in self.steps:
             walk(key)
 
+    def parameter_context(self) -> dict[str, Any]:
+        return {f"parameters.{key}": value for key, value in self.parameters.items()}
+
     def validate_rules(self, *, check_style: bool = True) -> ValidationReport:
         """Validate actions/refs; optionally lint authored ID order and names.
 
@@ -460,9 +463,15 @@ class Strategy:
         stream_aliases = {stream.alias for stream in self.streams}
         for step in steps:
             for rule_index, rule in enumerate(step.rules):
-                for reference in rule.condition.references():
+                expressions = [rule.condition]
+                for action in rule.actions:
+                    expressions.extend(action_expressions(action))
+                for reference in set().union(*(expr.references() for expr in expressions)):
                     parts = reference.split(".")
-                    if len(parts) == 4 and parts[:2] == ["account", "positions"]:
+                    if len(parts) == 2 and parts[0] == "parameters":
+                        if parts[1] not in self.parameters or type(self.parameters[parts[1]]) not in (int, float, bool, str):
+                            errors.append(f"Unknown or non-scalar parameter {reference!r}")
+                    elif len(parts) == 4 and parts[:2] == ["account", "positions"]:
                         if parts[2] not in self.positions or parts[3] not in {"quantity", "is_flat"}:
                             errors.append(f"{step.key}.rule[{rule_index}]: unknown account reference {reference!r}")
                     elif len(parts) == 3 and parts[0] == "positions":
@@ -487,6 +496,14 @@ class Strategy:
     def __str__(self) -> str:
         from tradeplans.strategy.formatting import format_strategy
         return format_strategy(self)
+
+def action_expressions(action: Action) -> tuple[Expression, ...]:
+    values = [getattr(action, "quantity", None), getattr(action, "sizing", None)]
+    order = getattr(action, "order", None)
+    if order is not None:
+        values.extend((order.limit_price, order.stop_price))
+    return tuple(value for value in values if isinstance(value, Expression))
+
 
 class DocumentLoader(ABC):
     """Marshals source text to the immutable v2 Strategy; never uses a broker."""

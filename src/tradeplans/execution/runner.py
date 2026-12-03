@@ -14,7 +14,7 @@ from uuid import uuid4
 from decimal import Decimal
 from typing import Any
 
-from tradeplans.strategy.contracts import ConditionEvaluator
+from tradeplans.strategy.contracts import ConditionEvaluator, Expression
 from tradeplans.strategy.core import Action, Adopt, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
@@ -193,10 +193,21 @@ class StrategyRunner:
         ri = next(i for i, item in enumerate(step.rules) if item is rule)
         ai = next(i for i, item in enumerate(rule.actions) if item is action)
         try:
-            adopter.adopt(action, step.key, f"{step.key}/rule[{ri}]/action[{ai}]", str(uuid4()))
+            quantity = self.resolve_quantity(action.quantity)
+            adopter.adopt(action, step.key, f"{step.key}/rule[{ri}]/action[{ai}]", str(uuid4()), quantity=quantity)
         except Exception as exc:
             self.suspend(f"Adoption failed: {exc}")
             raise
+
+    def resolve_quantity(self, expression: int | Expression | None) -> int | None:
+        if expression is None:
+            return None
+        context = {**(self._context or {}), **self.strategy.parameter_context()}
+        value = self.evaluator.evaluate(expression, context) if isinstance(expression, Expression) else expression
+        if (type(value) not in (int, float) or not 0 < value < 2**63
+                or int(value) != value):
+            raise PlanConditionError("Resolved quantity must be a positive integral int64")
+        return int(value)
 
     def resolve_instruction(self, action: Trade | Cancel) -> OrderInstruction:
         """Resolve immutable strategy intent and delegate to the selected broker.
@@ -221,14 +232,14 @@ class StrategyRunner:
                 raise ValueError(f"{action.verb} requires an equity position")
             if isinstance(action, Open) and not isinstance(position, OptionsPosition):
                 raise ValueError("OPEN requires an options position")
-            quantity = action.sizing if action.sizing is not None else action.quantity
+            quantity = self.resolve_quantity(action.sizing if action.sizing is not None else action.quantity)
             if isinstance(action, (Buy, Sell, Open)) and quantity is None:
                 raise ValueError(f"{action.verb} requires explicit sizing")
 
             def resolve_price(expression: Any) -> Decimal | None:
                 if expression is None:
                     return None
-                value = self.evaluator.evaluate(expression, self._context or {})
+                value = self.evaluator.evaluate(expression, {**(self._context or {}), **self.strategy.parameter_context()})
                 if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
                     raise PlanConditionError("Order price must be a finite positive number")
                 return Decimal(str(value))
@@ -374,6 +385,7 @@ class StrategyRunner:
                     raise TypeError("observation context must be a mapping")
                 self._context = context
 
+            self._context = {**self._context, **self.strategy.parameter_context()}
             rule = self.evaluate_rules(step)
             if rule is not None:
                 # Consume the whole rule before the first action; an interrupted

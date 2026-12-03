@@ -85,7 +85,7 @@ class ExpressionCompiler:
 
     _OPERATORS = frozenset({
         "AND", "OR", "NOT", "=", "==", "!=", "<", "<=", ">", ">=",
-        "+", "-", "*", "/",
+        "+", "-", "*", "/", "MIN", "MAX",
     })
 
     def compile(self, value: Any, *, path: str = "expression") -> Expression:
@@ -140,6 +140,12 @@ class ActionCompiler:
     def __init__(self, expressions: ExpressionCompiler | None = None):
         self.expressions = expressions if expressions is not None else ExpressionCompiler()
 
+    def _quantity(self, value: Any, path: str) -> int | Expression:
+        # Preserve the existing integer API; mappings compile to expressions.
+        if isinstance(value, dict):
+            return self.expressions.compile(value, path=path)
+        return _integer(value, path, min_value=1)
+
     def _order(self, value: Any, path: str) -> OrderSpec:
         data = _mapping(value, path)
         _fields(data, {"type", "tif", "limit_price", "stop_price", "price_effect"}, path)
@@ -185,11 +191,11 @@ class ActionCompiler:
                     f"{path}.order",
                 ),
                 sizing=(
-                    _integer(data["sizing"], f"{path}.sizing", min_value=1)
+                    self._quantity(data["sizing"], f"{path}.sizing")
                     if "sizing" in data else None
                 ),
                 quantity=(
-                    _integer(data["quantity"], f"{path}.quantity", min_value=1)
+                    self._quantity(data["quantity"], f"{path}.quantity")
                     if "quantity" in data else None
                 ),
                 **metadata,
@@ -198,7 +204,7 @@ class ActionCompiler:
         if verb == "ADOPT":
             _fields(data, self._ACTION_FIELDS | {"target", "quantity"}, path)
             return Adopt(target=_text(data.get("target"), f"{path}.target"),
-                         quantity=_integer(data.get("quantity"), f"{path}.quantity", min_value=1),
+                         quantity=self._quantity(data.get("quantity"), f"{path}.quantity"),
                          **metadata)
 
         if verb == "CANCEL":

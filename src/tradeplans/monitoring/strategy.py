@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 from tradeplans.strategy.contracts import ConditionEvaluator
-from tradeplans.strategy.core import Strategy
+from tradeplans.strategy.core import Strategy, action_expressions
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 
 
@@ -35,6 +35,7 @@ def observe_step(
         raise PlanConditionError(f"Unknown strategy step: {name}")
     step = strategy.steps[name]
     evaluator = evaluator or SnapshotConditionEvaluator()
+    context = {**context, **strategy.parameter_context()}
     for rule in step.rules:
         outcome = evaluator.evaluate(rule.condition, context)
         if type(outcome) is not bool:
@@ -68,16 +69,16 @@ def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int
         for step in strategy.steps.values():
             for rule in step.rules:
                 for action in rule.actions:
-                    order = getattr(action, "order", None)
-                    for field in ("limit_price", "stop_price"):
-                        expr = getattr(order, field, None)
-                        if expr is not None:
-                            refs.update(expr.references())
+                    for expr in action_expressions(action):
+                        refs.update(expr.references())
     streams = {stream.alias: stream for stream in strategy.streams}
     result: dict[str, float | bool] = {}
     quote_requests: dict[str, tuple[str, str]] = {}
     position_requests: dict[str, tuple[str, str]] = {}
     for ref in refs:
+        if ref in strategy.parameter_context():
+            result[ref] = strategy.parameter_context()[ref]
+            continue
         if ref.startswith("account.positions."):
             _, _, alias, attr = ref.split(".")
             if account_positions is None or alias not in account_positions or attr not in ("quantity", "is_flat"):
