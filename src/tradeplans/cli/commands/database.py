@@ -13,7 +13,7 @@ def run(args: argparse.Namespace) -> int:
 
         if args.db_command == "init":
             version = database.initialize()
-            print(f"Database initialized: {database.default_db_path()} (schema {version})")
+            print(f"Database ready: {database.default_db_path()} (schema {version})")
         elif args.db_command == "status":
             print(json.dumps(database.status(), indent=2))
         elif args.db_command == "migrate":

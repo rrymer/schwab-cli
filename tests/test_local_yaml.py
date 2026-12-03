@@ -77,7 +77,7 @@ POSITION_POLL_SECONDS: 3.5
                 conf.load_overrides(self.write(invalid))
 
     def test_first_run_writes_complete_private_file_without_secrets(self):
-        config_path = Path(self.tmp.name) / ".schwab" / "config.yaml"
+        config_path = Path(self.tmp.name) / ".tradeplans" / "config.yaml"
         self.assertTrue(conf.ensure_config_file(config_path))
         self.assertEqual(config_path.stat().st_mode & 0o777, 0o600)
         self.assertEqual(config_path.parent.stat().st_mode & 0o777, 0o700)
@@ -92,7 +92,7 @@ POSITION_POLL_SECONDS: 3.5
         self.assertEqual(config_path.read_text(encoding="utf-8"), text)
 
     def test_cli_creates_config_only_if_absent(self):
-        target = Path(self.tmp.name) / ".schwab" / "config.yaml"
+        target = Path(self.tmp.name) / ".tradeplans" / "config.yaml"
         with (patch.object(conf, "CONFIG_PATH", target),
               patch("tradeplans.cli.dispatcher.dispatch", return_value=0) as dispatch):
             self.assertEqual(main(["positions", "list"]), 0)
@@ -110,7 +110,7 @@ POSITION_POLL_SECONDS: 3.5
         from tradeplans.cli.dispatcher import build_parser
         from tradeplans.store.positions import PositionStore
 
-        target = Path(self.tmp.name) / ".schwab" / "config.yaml"
+        target = Path(self.tmp.name) / ".tradeplans" / "config.yaml"
         db_path = target.parent / "positions.sqlite3"
         self.assertEqual(build_parser().parse_args(["init"]).command, "init")
         with (patch.object(conf, "CONFIG_PATH", target),
@@ -128,6 +128,7 @@ POSITION_POLL_SECONDS: 3.5
             with redirect_stdout(StringIO()) as output:
                 self.assertEqual(main(["init"]), 0)
             self.assertIn("Already exists", output.getvalue())
+            self.assertIn("Database ready:", output.getvalue())
             self.assertEqual(target.read_text(encoding="utf-8"), "POSITION_POLL_SECONDS: 33\n")
             with PositionStore() as store:
                 self.assertIsNotNone(store.pending(tracking))
@@ -136,7 +137,7 @@ POSITION_POLL_SECONDS: 3.5
         from contextlib import redirect_stdout, redirect_stderr
         from io import StringIO
 
-        target = Path(self.tmp.name) / ".schwab" / "config.yaml"
+        target = Path(self.tmp.name) / ".tradeplans" / "config.yaml"
         db_path = target.parent / "positions.sqlite3"
         legacy = Path(self.tmp.name) / "legacy.sqlite3"
         legacy.touch()
@@ -159,7 +160,7 @@ POSITION_POLL_SECONDS: 3.5
 
     def test_fresh_python_process_reads_default_home_yaml(self):
         home = Path(self.tmp.name)
-        directory = home / ".schwab"
+        directory = home / ".tradeplans"
         directory.mkdir()
         (directory / "config.yaml").write_text(
             "POSITION_POLL_SECONDS: 27\nKEYCHAIN_ACCOUNT: custom-keychain\n",

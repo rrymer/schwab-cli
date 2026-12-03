@@ -24,6 +24,9 @@ def default_db_path() -> Path:
 
 def legacy_db_path() -> Path:
     base = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
+    previous = (Path.home() / ".schwab" / "positions.sqlite3").resolve()
+    if previous.exists():
+        return previous
     return (base / "schwab-cli" / "positions.sqlite3").resolve()
 
 
@@ -87,8 +90,8 @@ def _guard_missing(path: Path) -> None:
     if not path.exists() and legacy != path and legacy.exists():
         raise DatabaseError(
             f"Legacy database exists at {legacy}. Stop running CLI processes, "
-            f"then use schwab db backup '{path}' --source '{legacy}' "
-            "and schwab db migrate. Refusing to create an empty database."
+            f"then use tradeplans db backup '{path}' --source '{legacy}' "
+            "and tradeplans db migrate. Refusing to create an empty database."
         )
 
 
@@ -140,7 +143,7 @@ def initialize(path: str | Path | None = None) -> int:
         with closing(_open(target)) as db:
             version = _check_version(db)
             if version != SCHEMA_VERSION:
-                raise DatabaseError("Database needs migration; run schwab db migrate")
+                raise DatabaseError("Database needs migration; run tradeplans db migrate")
             _validate_v1(db)
             _configure_journal_mode(db)
             return version
@@ -162,7 +165,7 @@ def initialize(path: str | Path | None = None) -> int:
 def migrate(path: str | Path | None = None) -> int:
     target = _path(path)
     if not target.exists():
-        raise DatabaseError("Database missing; run schwab db init or relocate an existing database")
+        raise DatabaseError("Database missing; run tradeplans db init or relocate an existing database")
     with closing(_open(target)) as db:
         return _apply_migrations(db)
 
@@ -188,7 +191,7 @@ def connect(path: str | Path | None = None) -> sqlite3.Connection:
     try:
         version = _check_version(db)
         if version != SCHEMA_VERSION:
-            raise DatabaseError("Database needs migration; run schwab db migrate")
+            raise DatabaseError("Database needs migration; run tradeplans db migrate")
         _configure_journal_mode(db)
         db.execute("PRAGMA foreign_keys=ON")
         return db
@@ -216,7 +219,7 @@ def backup(destination: str | Path | None = None, *,
     if dest == src or dest.exists():
         raise DatabaseError(f"Backup destination already exists: {dest}")
     dest.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(prefix=".schwab-backup-", dir=dest.parent)
+    fd, temp_name = tempfile.mkstemp(prefix=".tradeplans-backup-", dir=dest.parent)
     os.close(fd)
     temp = Path(temp_name)
     try:

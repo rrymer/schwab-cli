@@ -14,6 +14,6 @@ def run(args: argparse.Namespace) -> int:
         from tradeplans.store import database
 
         version = database.initialize()
-        print(f"Database initialized: {database.default_db_path()} (schema {version})")
+        print(f"Database ready: {database.default_db_path()} (schema {version})")
         return 0
     raise CommandError("Unknown command")

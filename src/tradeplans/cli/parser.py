@@ -13,7 +13,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {version('tradeplans')}")
     commands = parser.add_subparsers(dest="command", required=True)
-    commands.add_parser("init", help="Create ~/.schwab/config.yaml and positions.sqlite3 if missing")
+    commands.add_parser("init", help="Create ~/.tradeplans/config.yaml and positions.sqlite3 if missing")
 
     db = commands.add_parser("db", help="Manage local SQLite storage")
     db_commands = db.add_subparsers(dest="db_command", required=True)

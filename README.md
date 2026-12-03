@@ -75,7 +75,14 @@ Further documentation:
 
 The Python distribution and import namespace are now `tradeplans`. Update old `schwab_cli` imports to the corresponding package above. Both the new `tradeplans` executable and the existing `schwab` executable invoke the same CLI.
 
-The rename does not change the existing `~/.schwab/config.yaml`, database locations, Keychain identifiers, environment variable names, or `[SCHWAB-CLI]` email prefix. Existing command arguments remain supported. No database migration is required solely because of the package rename.
+The default local directory is now `~/.tradeplans/`. Existing installations should stop all TradePlans/Schwab CLI processes, back up the old directory, and move it once (only if the destination does not exist):
+
+```bash
+test ! -e ~/.tradeplans && cp -Rp ~/.schwab ~/.schwab-pre-tradeplans
+test ! -e ~/.tradeplans && mv ~/.schwab ~/.tradeplans
+```
+
+Then edit `~/.tradeplans/config.yaml`: change the old default `DB_PATH` and `DB_BACKUP_DIR` values from `~/.schwab/...` to `~/.tradeplans/...`. Preserve any intentionally customized paths and all other settings. Run `tradeplans init` and `tradeplans db status` to verify the existing database. No schema migration is required solely for this rename. Keychain identifiers, environment variable names, email prefix and command arguments are unchanged.
 
 ## Prerequisites
 
@@ -303,7 +310,7 @@ user configuration. The existing command-line overrides remain available.
 Broker protocol enum sets and invariant validation still belong to the
 respective API modules.
 
-### Local configuration (`~/.schwab/config.yaml`)
+### Local configuration (`~/.tradeplans/config.yaml`)
 
 Run `uv run schwab init` to initialize the default configuration and configured
 SQLite database without contacting Schwab or reading Keychain. Existing config
@@ -312,7 +319,7 @@ use the explicit backup/relocation and migration workflow below when needed.
 The ordinary first-run initialization remains available as well.
 
 Override application defaults without modifying Python source. On the first
-normal CLI execution, the application creates `~/.schwab/config.yaml` with
+normal CLI execution, the application creates `~/.tradeplans/config.yaml` with
 all default settings in an editable YAML mapping (directory mode `0700`,
 file mode `0600`). An existing configuration file is **never overwritten**.
 For example, customize these entries:
@@ -506,7 +513,7 @@ from tradeplans.integrations.provider import send_email
 send_email("Test alert", "TradePlans notification test.")
 ```
 
-Add these settings to your existing `~/.schwab/config.yaml`:
+Add these settings to your existing `~/.tradeplans/config.yaml`:
 
 ```yaml
 GMAIL_SENDER: "your-address@gmail.com"
@@ -579,12 +586,12 @@ because monitoring or email failed.
 ## Local SQLite database
 
 Database configuration is loaded through `conf.py` and optional overrides in
-`~/.schwab/config.yaml`. Existing configuration files are not overwritten;
+`~/.tradeplans/config.yaml`. Existing configuration files are not overwritten;
 missing settings use defaults.
 
 ```yaml
-DB_PATH: "~/.schwab/positions.sqlite3"
-DB_BACKUP_DIR: "~/.schwab/backups"
+DB_PATH: "~/.tradeplans/positions.sqlite3"
+DB_BACKUP_DIR: "~/.tradeplans/backups"
 DB_TIMEOUT_SECONDS: 15
 DB_JOURNAL_MODE: "WAL"
 ```
@@ -611,12 +618,12 @@ schema upgrades.
 ### Upgrade from the original database location
 
 Stop all TradePlans workers before relocating. Run `tradeplans db status` to
-find the old database (XDG_DATA_HOME/schwab-cli/positions.sqlite3,
+find the old database (the previous ~/.schwab/positions.sqlite3 if present, otherwise XDG_DATA_HOME/schwab-cli/positions.sqlite3,
 otherwise ~/.local/share/schwab-cli/positions.sqlite3). With the default
 new path, run:
 
 ```bash
-tradeplans db backup ~/.schwab/positions.sqlite3 --source ~/.local/share/schwab-cli/positions.sqlite3
+tradeplans db backup ~/.tradeplans/positions.sqlite3 --source ~/.local/share/schwab-cli/positions.sqlite3
 tradeplans db migrate
 tradeplans db status
 ```
