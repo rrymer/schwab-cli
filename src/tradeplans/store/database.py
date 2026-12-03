@@ -11,7 +11,7 @@ import tempfile
 
 from tradeplans import conf
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
 
 
 class DatabaseError(RuntimeError):
@@ -59,7 +59,7 @@ def _signature(db: sqlite3.Connection) -> list:
 def _validate_v1(db: sqlite3.Connection) -> None:
     # Compare structural metadata rather than SQL whitespace or legacy IF NOT EXISTS.
     with closing(sqlite3.connect(":memory:")) as expected:
-        expected.executescript(schema_sql())
+        expected.executescript(files("tradeplans.store").joinpath("schema", "migrations", "001_initial.sql").read_text(encoding="utf-8"))
         if _signature(db) != _signature(expected):
             raise DatabaseError("Unexpected database schema; refusing to modify it")
         for table in ("positions", "pending_orders"):
@@ -76,6 +76,28 @@ def _validate_v1(db: sqlite3.Connection) -> None:
             predicate = actual_sql.upper().partition("WHERE")[2].replace(" ", "").strip()
             if predicate != "ACTIVE=1":
                 raise DatabaseError("Unexpected active_instrument predicate")
+
+
+def _validate_v2(db: sqlite3.Connection) -> None:
+    with closing(sqlite3.connect(":memory:")) as expected:
+        expected.executescript(schema_sql())
+        if _signature(db) != _signature(expected):
+            raise DatabaseError("Unexpected database schema; refusing to modify it")
+        # Compare all table columns, indexes, foreign keys and normalized DDL.
+        for row in expected.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+            name = row[0]
+            for pragma in ("table_info", "index_list", "foreign_key_list"):
+                actual = [tuple(r) for r in db.execute(f"PRAGMA {pragma}({name})")]
+                wanted = [tuple(r) for r in expected.execute(f"PRAGMA {pragma}({name})")]
+                if actual != wanted:
+                    raise DatabaseError(f"Unexpected {name} schema")
+        def normalize(value: str) -> str:
+            return "".join(value.split()).lower().replace("ifnotexists", "")
+
+        for name, ddl in expected.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"):
+            actual = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
+            if normalize(actual) != normalize(ddl):
+                raise DatabaseError(f"Unexpected {name} definition")
 
 
 def _check_version(db: sqlite3.Connection) -> int:
@@ -117,6 +139,21 @@ def _apply_migrations(db: sqlite3.Connection) -> int:
                     raise DatabaseError("Incomplete migration SQL")
                 _validate_v1(db)
             db.execute("PRAGMA user_version=1")
+            version = 1
+        if version == 1:
+            _validate_v1(db)
+            sql = files("tradeplans.store").joinpath(
+                "schema", "migrations", "002_execution.sql").read_text(encoding="utf-8")
+            statement = ""
+            for line in sql.splitlines(keepends=True):
+                statement += line
+                if sqlite3.complete_statement(statement):
+                    db.execute(statement)
+                    statement = ""
+            if statement.strip():
+                raise DatabaseError("Incomplete migration SQL")
+            db.execute("PRAGMA user_version=2")
+        _validate_v2(db)
         db.commit()
         return _version(db)
     except BaseException:
@@ -144,7 +181,7 @@ def initialize(path: str | Path | None = None) -> int:
             version = _check_version(db)
             if version != SCHEMA_VERSION:
                 raise DatabaseError("Database needs migration; run tradeplans db migrate")
-            _validate_v1(db)
+            _validate_v2(db)
             _configure_journal_mode(db)
             return version
     _guard_missing(target)

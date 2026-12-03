@@ -1,0 +1,398 @@
+"""Durable, single-host execution journal and conservative ownership projection.
+
+One journal session owns an instance using a non-expiring OS file lock.
+No automatic recovery of uncertain submissions; no account holdings are adopted.
+"""
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from datetime import datetime
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+from typing import Any
+
+from tradeplans.execution.broker import ExecutionContext, ReservationJournal
+from tradeplans.execution.order import OrderInstruction
+from tradeplans.execution.startup import RecoveredInstance
+from tradeplans.execution.state import EventKind, StrategyEvent
+from tradeplans.strategy.core import EquityPosition, OptionsPosition, LegSide
+from . import database
+
+
+class JournalError(RuntimeError):
+    """Journal evidence is missing, conflicting, or unsafe."""
+
+
+_TERMINAL = {"FILLED", "CANCELED", "EXPIRED", "REJECTED"}
+_ORDER_EVENTS = {EventKind.ACTION_RESERVED, EventKind.ORDER_LINKED,
+                 EventKind.ORDER_OBSERVED, EventKind.ACTION_RESOLVED}
+_SIGNS = {"BUY": 1, "BUY_TO_COVER": 1, "SELL": -1, "SELL_SHORT": -1,
+          "BUY_TO_OPEN": 1, "BUY_TO_CLOSE": 1, "SELL_TO_OPEN": -1, "SELL_TO_CLOSE": -1}
+
+
+def _json(value: Any) -> str:
+    return json.dumps(value, allow_nan=False, sort_keys=True, separators=(",", ":"))
+
+
+def _integer(value: Any, *, minimum: int = 0) -> int:
+    if type(value) not in (int, float) or not minimum <= value < 2**63 or int(value) != value:
+        raise JournalError("Expected an exact nonnegative integral quantity or ID")
+    return int(value)
+
+
+def _order_id(value: Any) -> int:
+    if type(value) is not int:
+        raise JournalError("Expected an integer broker order ID")
+    return _integer(value, minimum=1)
+
+
+def _legs(payload: dict) -> list[tuple[str, str, str, int]]:
+    result = []
+    if not isinstance(payload, dict) or not isinstance(payload.get("orderLegCollection"), list):
+        raise JournalError("Missing order legs")
+    for leg in payload["orderLegCollection"]:
+        if not isinstance(leg, dict) or not isinstance(leg.get("instrument"), dict):
+            raise JournalError("Invalid order leg")
+        instrument = leg["instrument"]
+        asset, symbol, side = instrument.get("assetType"), instrument.get("symbol"), leg.get("instruction")
+        if asset not in ("EQUITY", "OPTION") or not isinstance(symbol, str) or not symbol.strip() or side not in _SIGNS:
+            raise JournalError("Unsupported order leg")
+        result.append((asset, symbol, side, _integer(leg.get("quantity"), minimum=1)))
+    if not result or len({(a, s) for a, s, _, _ in result}) != len(result):
+        raise JournalError("Empty or duplicate order legs")
+    return result
+
+
+class SQLiteJournal(ReservationJournal):
+    """Explicitly acquired local instance session; FULL synchronous commits.
+
+    The account key is a SHA-256 digest of the encrypted account identifier.
+    A session is intentionally not transferable or renewable. A crashed process
+    releases the OS lock, but its unresolved reservations remain in SQLite.
+    """
+    durable = True
+
+    def __init__(self, instance_id: str, definition_hash: str, account_hash: str,
+                 *, path: str | Path | None = None):
+        for value in (instance_id, definition_hash, account_hash):
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError("Instance, definition and account identifiers required")
+        self.instance_id = instance_id
+        self.definition_hash = definition_hash
+        self.account_key = hashlib.sha256(account_hash.encode()).hexdigest()
+        self.path = database.default_db_path() if path is None else Path(path).expanduser().resolve()
+        self._fd: int | None = None
+        self._owner_pid: int | None = None
+
+    def __enter__(self):
+        if self._fd is not None:
+            raise JournalError("Session already acquired")
+        # Lock all strategy writers for this database, not merely one instance.
+        # This also prevents concurrent strategy ownership decisions for an account.
+        database.initialize(self.path)
+        fd = os.open(str(self.path) + ".execution.lock", os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BaseException:
+            os.close(fd)
+            raise JournalError("Another execution session owns this database") from None
+        self._fd = fd
+        self._owner_pid = os.getpid()
+        return self
+
+    def __exit__(self, *_):
+        if self._fd is not None:
+            os.close(self._fd)
+            self._fd = None
+            self._owner_pid = None
+
+    @contextmanager
+    def _transaction(self):
+        if self._fd is None or self._owner_pid != os.getpid():
+            raise JournalError("Acquire the execution session in this process first")
+        with closing(database.connect(self.path)) as db:
+            db.execute("PRAGMA synchronous=FULL")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
+    def _instance(self, db):
+        row = db.execute("SELECT * FROM strategy_instance WHERE instance_id=?",
+                         (self.instance_id,)).fetchone()
+        if row is None or row["definition_hash"] != self.definition_hash or row["account_key"] != self.account_key:
+            raise JournalError("Instance missing or pinned identity differs")
+        return row
+
+    def _check_event(self, event):
+        if not isinstance(event, StrategyEvent) or event.sequence is not None:
+            raise JournalError("Expected an unsequenced strategy event")
+        if event.instance_id != self.instance_id or event.definition_hash != self.definition_hash:
+            raise JournalError("Event identity differs from session")
+        _json(dict(event.data))
+
+    def _append(self, db, event):
+        sequence = db.execute(
+            "SELECT COALESCE(MAX(sequence),0)+1 FROM strategy_event WHERE instance_id=?",
+            (self.instance_id,)).fetchone()[0]
+        db.execute("INSERT INTO strategy_event VALUES (?,?,?,?,?,?,?,?)",
+                   (self.instance_id, sequence, event.kind.value, event.step_key,
+                    event.action_path, event.invocation_id, event.occurred_at.isoformat(),
+                    _json(dict(event.data))))
+        return replace(event, sequence=sequence)
+
+    def activate(self, entry_step: str) -> StrategyEvent:
+        """Explicit creation only; existing identities cannot be reactivated."""
+        if not isinstance(entry_step, str) or not entry_step.strip():
+            raise ValueError("Entry step required")
+        event = StrategyEvent(kind=EventKind.PLAN_VERSION_ACTIVATED,
+                              instance_id=self.instance_id, definition_hash=self.definition_hash,
+                              step_key=entry_step)
+        with self._transaction() as db:
+            if db.execute("SELECT 1 FROM strategy_instance WHERE instance_id=?",
+                          (self.instance_id,)).fetchone():
+                raise JournalError("Instance already exists")
+            db.execute("INSERT INTO strategy_instance(instance_id,definition_hash,account_key,active_step_key) VALUES (?,?,?,?)",
+                       (self.instance_id, self.definition_hash, self.account_key, entry_step))
+            return self._append(db, event)
+
+    def _pending(self, db):
+        return db.execute("SELECT * FROM action_invocation WHERE instance_id=? AND resolved=0",
+                          (self.instance_id,)).fetchone()
+
+    def _owned(self, db, target):
+        return {(r["asset_type"], r["symbol"]): r["quantity"] for r in db.execute(
+            "SELECT * FROM strategy_owned_leg WHERE instance_id=? AND target=? AND quantity<>0",
+            (self.instance_id, target))}
+
+    def reserve_order(self, event: StrategyEvent) -> StrategyEvent:
+        self._check_event(event)
+        if event.kind is not EventKind.ACTION_RESERVED or not all((event.step_key, event.action_path, event.invocation_id)):
+            raise JournalError("Complete reservation identity required")
+        data = event.data
+        action, target = data.get("action"), data.get("target")
+        if action not in ("BUY", "SELL", "OPEN", "CLOSE", "CANCEL") or not isinstance(target, str) or not target:
+            raise JournalError("Invalid reserved action")
+        with self._transaction() as db:
+            instance = self._instance(db)
+            if instance["suspended"] or instance["active_step_key"] != event.step_key or self._pending(db):
+                raise JournalError("Instance suspended, wrong step, or unresolved invocation")
+            if db.execute("SELECT 1 FROM action_invocation WHERE instance_id=? AND invocation_id=?",
+                          (self.instance_id, event.invocation_id)).fetchone():
+                raise JournalError("Duplicate invocation")
+            # This first slice does not restore repeat eligibility. Conservatively
+            # prohibit a second reservation for a previously invoked action path.
+            if db.execute("SELECT 1 FROM action_invocation WHERE instance_id=? AND step_key=? AND action_path=?",
+                          (self.instance_id, event.step_key, event.action_path)).fetchone():
+                raise JournalError("Repeat authorization has not been implemented")
+            payload, order_id = data.get("payload"), data.get("order_id")
+            if action == "CANCEL":
+                # The blocking runner cannot safely cancel a working invocation
+                # while retaining its unresolved reservation. Do not bypass it.
+                raise JournalError("Cancellation continuation is not implemented")
+            if order_id is not None:
+                raise JournalError("New reservation must not have a broker ID")
+            legs = _legs(payload)
+            owned = self._owned(db, target)
+            if action == "CLOSE":
+                for asset, symbol, side, qty in legs:
+                    current = owned.get((asset, symbol), 0)
+                    if not current or current * _SIGNS[side] >= 0 or qty > abs(current):
+                        raise JournalError("Close exceeds or conflicts with owned exposure")
+                if set(owned) != {(a, s) for a, s, _, _ in legs}:
+                    raise JournalError("Close does not cover the owned leg set")
+            elif owned:
+                raise JournalError("Entry into an already owned target is not supported yet")
+            db.execute("INSERT INTO action_invocation(instance_id,invocation_id,step_key,action_path,action,target,payload_json) VALUES (?,?,?,?,?,?,?)",
+                       (self.instance_id, event.invocation_id, event.step_key, event.action_path,
+                        action, target, _json(payload)))
+            return self._append(db, event)
+
+    def _match(self, db, event):
+        row = self._pending(db)
+        if row is None or (row["invocation_id"], row["step_key"], row["action_path"]) != (
+                event.invocation_id, event.step_key, event.action_path):
+            raise JournalError("Event has no matching unresolved reservation")
+        return row
+
+    def _apply_observation(self, db, row, event):
+        order_id = _order_id(event.data.get("order_id"))
+        snapshot = event.data.get("snapshot")
+        status = event.data.get("status")
+        if row["order_id"] != order_id or not isinstance(snapshot, dict) or _order_id(snapshot.get("orderId")) != order_id:
+            raise JournalError("Snapshot does not match linked order")
+        from tradeplans.brokers.schwab.order import _STATUS
+        raw_status = snapshot.get("status")
+        normalized = _STATUS.get(raw_status)
+        if normalized is None:
+            raise JournalError("Unknown broker status")
+        filled = _integer(snapshot.get("filledQuantity", 0))
+        expected_status = "PARTIALLY_FILLED" if normalized.value == "WORKING" and filled else normalized.value
+        if status != expected_status:
+            raise JournalError("Observation status mismatch")
+        requested = _legs(json.loads(row["payload_json"]))
+        observed = _legs(snapshot)
+        # Match by full leg identity, not array ordering.
+        if set(requested) != set(observed):
+            raise JournalError("Broker order legs differ from reserved payload")
+        ids = {}
+        for leg in snapshot["orderLegCollection"]:
+            key = (leg["instrument"]["assetType"], leg["instrument"]["symbol"], leg["instruction"], _integer(leg["quantity"], minimum=1))
+            leg_id = _integer(leg.get("legId"), minimum=1)
+            if leg_id in ids:
+                raise JournalError("Duplicate broker leg ID")
+            ids[leg_id] = requested.index(key)
+        totals = [0] * len(requested)
+        activities = snapshot.get("orderActivityCollection", [])
+        if not isinstance(activities, list):
+            raise JournalError("Invalid execution activity collection")
+        for activity in activities:
+            if not isinstance(activity, dict) or activity.get("activityType") != "EXECUTION":
+                raise JournalError("Unsupported broker activity")
+            executions = activity.get("executionLegs")
+            if not isinstance(executions, list) or not executions:
+                raise JournalError("Missing execution leg evidence")
+            for execution in executions:
+                if not isinstance(execution, dict):
+                    raise JournalError("Invalid execution leg")
+                leg_id = _integer(execution.get("legId"), minimum=1)
+                if leg_id not in ids:
+                    raise JournalError("Unknown execution leg ID")
+                totals[ids[leg_id]] += _integer(execution.get("quantity"), minimum=1)
+        if len(requested) == 1 and totals[0] != filled:
+            raise JournalError("Execution quantity differs from reported fill")
+        if filled and not any(totals):
+            raise JournalError("Reported fill lacks execution evidence")
+        if any(totals) and not filled:
+            raise JournalError("Execution evidence conflicts with zero filled quantity")
+        if status == "FILLED" and totals != [q for _, _, _, q in requested]:
+            raise JournalError("Filled order lacks complete leg evidence")
+        for i, (asset, symbol, side, qty) in enumerate(requested):
+            previous = db.execute("SELECT filled_quantity FROM broker_fill_projection WHERE account_key=? AND order_id=? AND leg_index=?",
+                                  (self.account_key, order_id, i)).fetchone()
+            old = previous[0] if previous else 0
+            total = totals[i]
+            if not old <= total <= qty:
+                raise JournalError("Broker cumulative fills regressed or exceed reservation")
+            delta = (total - old) * _SIGNS[side]
+            if delta:
+                db.execute("""INSERT INTO strategy_owned_leg VALUES (?,?,?,?,?)
+                    ON CONFLICT(instance_id,target,asset_type,symbol)
+                    DO UPDATE SET quantity=quantity+excluded.quantity""",
+                           (self.instance_id, row["target"], asset, symbol, delta))
+            db.execute("""INSERT INTO broker_fill_projection VALUES (?,?,?,?)
+                ON CONFLICT(account_key,order_id,leg_index)
+                DO UPDATE SET filled_quantity=excluded.filled_quantity""",
+                       (self.account_key, order_id, i, total))
+
+    def append(self, event: StrategyEvent) -> StrategyEvent:
+        self._check_event(event)
+        if event.kind in (EventKind.ACTION_RESERVED, EventKind.PLAN_VERSION_ACTIVATED):
+            raise JournalError("Use the explicit reservation or activation boundary")
+        with self._transaction() as db:
+            instance = self._instance(db)
+            if event.kind in _ORDER_EVENTS:
+                row = self._match(db, event)
+                if event.kind is EventKind.ORDER_LINKED:
+                    order_id = _order_id(event.data.get("order_id"))
+                    if row["order_id"] is not None:
+                        raise JournalError("Order already linked")
+                    if db.execute("SELECT 1 FROM broker_order_link WHERE account_key=? AND order_id=?",
+                                  (self.account_key, order_id)).fetchone():
+                        raise JournalError("Broker order already attributed")
+                    db.execute("INSERT INTO broker_order_link VALUES (?,?,?,?)",
+                               (self.account_key, order_id, self.instance_id, event.invocation_id))
+                    db.execute("UPDATE action_invocation SET order_id=? WHERE instance_id=? AND invocation_id=?",
+                               (order_id, self.instance_id, event.invocation_id))
+                else:
+                    if event.kind is EventKind.ACTION_RESOLVED:
+                        last = db.execute("""SELECT kind,data_json FROM strategy_event
+                            WHERE instance_id=? AND invocation_id=? ORDER BY sequence DESC LIMIT 1""",
+                                          (self.instance_id, event.invocation_id)).fetchone()
+                        if (event.data.get("status") not in _TERMINAL or last is None
+                                or last["kind"] != EventKind.ORDER_OBSERVED.value
+                                or json.loads(last["data_json"]) != dict(event.data)):
+                            raise JournalError("Resolution requires matching recorded terminal observation")
+                    self._apply_observation(db, row, event)
+                    if event.kind is EventKind.ACTION_RESOLVED:
+                        db.execute("UPDATE action_invocation SET resolved=1 WHERE instance_id=? AND invocation_id=?",
+                                   (self.instance_id, event.invocation_id))
+            elif event.kind is EventKind.RUN_SUSPENDED:
+                db.execute("UPDATE strategy_instance SET suspended=1 WHERE instance_id=?", (self.instance_id,))
+            elif event.kind is EventKind.STEP_ADVANCED:
+                destination = event.data.get("destination")
+                if instance["suspended"] or self._pending(db) or event.step_key != instance["active_step_key"] or not isinstance(destination, str) or not destination:
+                    raise JournalError("Unsafe step transition")
+                db.execute("UPDATE strategy_instance SET active_step_key=? WHERE instance_id=?",
+                           (destination, self.instance_id))
+            else:
+                raise JournalError("Durable rule and log continuation not implemented")
+            return self._append(db, event)
+
+    def recover(self, instance_id: str) -> RecoveredInstance | None:
+        if instance_id != self.instance_id:
+            raise JournalError("Recovery identity differs from session")
+        with self._transaction() as db:
+            if not db.execute("SELECT 1 FROM strategy_instance WHERE instance_id=?", (instance_id,)).fetchone():
+                return None
+            instance = self._instance(db)
+            last = db.execute("SELECT COALESCE(MAX(sequence),0) FROM strategy_event WHERE instance_id=?",
+                              (instance_id,)).fetchone()[0]
+            unresolved = tuple(r[0] for r in db.execute(
+                "SELECT invocation_id FROM action_invocation WHERE instance_id=? AND resolved=0",
+                (instance_id,)))
+            if instance["suspended"]:
+                raise JournalError("Instance is durably suspended")
+            return RecoveredInstance(instance_id, self.definition_hash,
+                                     instance["active_step_key"], last, unresolved)
+
+    def events(self) -> tuple[StrategyEvent, ...]:
+        with self._transaction() as db:
+            self._instance(db)
+            return tuple(StrategyEvent(kind=EventKind(r["kind"]), instance_id=self.instance_id,
+                                       definition_hash=self.definition_hash, step_key=r["step_key"],
+                                       action_path=r["action_path"], invocation_id=r["invocation_id"],
+                                       occurred_at=datetime.fromisoformat(r["occurred_at"]),
+                                       sequence=r["sequence"], data=json.loads(r["data_json"]))
+                         for r in db.execute("SELECT * FROM strategy_event WHERE instance_id=? ORDER BY sequence",
+                                             (self.instance_id,)))
+
+    def owned_legs(self, target: str) -> dict[tuple[str, str], int]:
+        with self._transaction() as db:
+            self._instance(db)
+            return self._owned(db, target)
+
+    def quantity(self, instruction: OrderInstruction, context: ExecutionContext) -> int:
+        if context.instance_id != self.instance_id or context.definition_hash != self.definition_hash:
+            raise JournalError("Ownership request identity differs")
+        position = instruction.position
+        with self._transaction() as db:
+            instance = self._instance(db)
+            if instance["suspended"] or self._pending(db) or instance["active_step_key"] != context.step_key:
+                raise JournalError("Ownership not available for a new action")
+            owned = self._owned(db, position.alias)
+            if isinstance(position, EquityPosition):
+                key = ("EQUITY", position.symbol.name)
+                if set(owned) != {key}:
+                    raise JournalError("No unambiguous owned equity position")
+                return owned[key]
+            if isinstance(position, OptionsPosition):
+                expected = {("OPTION", leg.contract.name): (leg.ratio if leg.side is LegSide.BUY else -leg.ratio)
+                            for leg in position.legs}
+                if len(expected) != len(position.legs) or set(owned) != set(expected):
+                    raise JournalError("Incomplete or mismatched owned option legs")
+                units = {owned[key] // ratio for key, ratio in expected.items()}
+                if len(units) != 1 or any(owned[key] % ratio for key, ratio in expected.items()) or min(units) <= 0:
+                    raise JournalError("Owned option legs are not a balanced spread")
+                return units.pop()
+            raise JournalError("Unsupported owned position")
+
+    def cancel_target(self, instruction: OrderInstruction, context: ExecutionContext) -> int:
+        raise JournalError("Cancellation continuation is not implemented")
