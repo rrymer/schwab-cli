@@ -49,7 +49,7 @@ class DryRunTests(unittest.TestCase):
         events = [json.loads(line) for line in out.getvalue().splitlines()]
         orders = [e["data"] for e in events if e["kind"] == "SIMULATED_ORDER"]
         self.assertEqual([o["quantity_after"] for o in orders], [1, 0])
-        self.assertEqual(events[-1]["kind"], "RULE_COMPLETED")
+        self.assertEqual(events[-1]["kind"], "PLAYBACK_FINISHED")
         self.assertEqual([e["sequence"] for e in events], list(range(1, len(events)+1)))
 
     def test_submit_conflicts_with_dry_run(self):
