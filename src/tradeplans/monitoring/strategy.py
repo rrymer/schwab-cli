@@ -49,7 +49,8 @@ def observe_step(
     return PlanObservation(strategy.id, name, False, "", None)
 
 
-def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int] | None = None) -> dict[str, float | bool]:
+def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int] | None = None,
+                    account_positions: Mapping[str, int] | None = None) -> dict[str, float | bool]:
     """Conservative read-only adapter for supported quote and equity holdings.
 
     This account-level snapshot is NOT plan ownership reconciliation. It must
@@ -77,6 +78,13 @@ def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int
     quote_requests: dict[str, tuple[str, str]] = {}
     position_requests: dict[str, tuple[str, str]] = {}
     for ref in refs:
+        if ref.startswith("account.positions."):
+            _, _, alias, attr = ref.split(".")
+            if account_positions is None or alias not in account_positions or attr not in ("quantity", "is_flat"):
+                raise PlanConditionError(f"Account observation unavailable: {ref}")
+            qty = account_positions[alias]
+            result[ref] = qty if attr == "quantity" else qty == 0
+            continue
         if ref.startswith("positions."):
             parts = ref.split(".")
             if len(parts) != 3:

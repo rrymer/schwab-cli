@@ -83,7 +83,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "strategy" and args.strategy_command == "run":
             if args.list_runs:
                 return strategy.list_runs(args)
-            if args.resume is not None:
+            if args.resume is not None and not args.adopt_only:
                 raise CommandError("Durable strategy resume is not enabled yet")
             if args.plan_path is not None:
                 raise CommandError("--plan requires --list; supply YAML as positional argument to run")
@@ -104,6 +104,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not offline and (args.command not in ("init", "strategy") or _is_task(args)):
             conf.ensure_config_file()
         if args.command == "strategy" and args.strategy_command == "run":
+            if args.adopt_only:
+                return strategy.run_adoption(args)
             strategy.run_group(args, primary=None if args.journal is not None else build_task(args))
             return 0
         if _is_task(args):

@@ -198,6 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     strategy_run.add_argument("--dashboard-interval", type=float, default=conf.POSITION_POLL_SECONDS, help="Dashboard refresh interval in seconds")
     mode = strategy_run.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Simulate immediate fills with stdout journal; no broker writes")
+    mode.add_argument("--adopt-only", action="store_true", help="Durable ownership adoption; no broker writes")
     mode.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
 
     strategy_run.add_argument("--journal", metavar="PATH", help="Write dry-run events to a new JSONL file instead of stdout")
