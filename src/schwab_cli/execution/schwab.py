@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from typing import Any, Mapping, Protocol
+from typing import Any, Mapping
 
 from ..tradeplans.core import (
     Buy, Sell, Open, Close, Cancel, EquityPosition, OptionsPosition,
@@ -14,13 +14,7 @@ from .broker import (
     ReservationJournal, order_factory,
 )
 from .state import EventKind, Journal, StrategyEvent
-
-
-class SchwabTransport(Protocol):
-    """Account-bound transport; writes must never retry automatically."""
-    def place_order(self, payload: Mapping[str, Any]) -> int: ...
-    def get_order(self, order_id: int) -> Mapping[str, Any]: ...
-    def cancel_order(self, order_id: int) -> None: ...
+from .transport import SchwabTransport
 
 
 def build_payload(instruction: OrderInstruction, *, owned: int | None = None) -> dict:
