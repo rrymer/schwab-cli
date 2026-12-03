@@ -11,7 +11,7 @@ def run(args: argparse.Namespace) -> int:
         import json
         import time
         from tradeplans.strategy import get_loader
-        from tradeplans.strategy.monitor import observe_step, schwab_snapshot
+        from tradeplans.monitoring.strategy import observe_step, schwab_snapshot
 
         if not 0.1 <= args.interval <= 3600:
             raise CommandError("--interval must be between 0.1 and 3600 seconds")
