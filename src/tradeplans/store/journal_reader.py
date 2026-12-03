@@ -32,6 +32,8 @@ def read_events(instance_id: str, *, path=None, after: int | None = None,
 
 
 def tail_task(instance_id: str, *, path=None, lines=20, follow=False, interval=1.0):
+    if type(lines) is not int or lines < 0:
+        raise ValueError("Line count must be nonnegative")
     cursor = None
 
     def update():

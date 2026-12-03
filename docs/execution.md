@@ -532,3 +532,9 @@ the loop. HTTP remains synchronous.
 ### Diagnostic strategy run
 
 `tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations are read-only account/quote snapshots, not ownership evidence. `--submit` is rejected before any task is dispatched. A diagnostic runner may display the account dashboard using `--dashboard`. Live startup, durable replay and nonblocking order continuation remain outstanding.
+
+### Dry run and journal inspection
+
+`tradeplans strategy run plan.yaml --dry-run` emits JSON lines through StdoutJournal. Each run starts with empty synthetic holdings, a unique instance ID and SHA-256 of the loaded YAML bytes. It uses live read-only quotes but never account holdings for strategy position references. Supported trades validate resolved Schwab payloads and assume immediate complete fills; no prices, liquidity, slippage, working orders or partial fills are simulated. CANCEL reports NO_TARGET. The journal is ephemeral and no real order IDs are generated. Plain strategy run retains its stop-at-trade diagnostic behavior. --dry-run and --submit are mutually exclusive; dashboard output is separate to preserve JSON lines.
+
+`tradeplans db tail INSTANCE_ID -n 20 -f` reads committed SQLite events for one instance, using a read-only connection per poll and sequence cursors. Omit -f for a snapshot; use -n 0 -f for new events only. --source selects a database and --interval controls polling. No execution lock, migration or database creation is performed.

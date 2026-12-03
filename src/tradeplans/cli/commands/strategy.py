@@ -45,7 +45,12 @@ def run_task(args: argparse.Namespace) -> Task:
         runner = SimulatedRunner(plan, poll_seconds=args.interval, journal=journal, rule_recovery=identity)
         runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"simulated": True, "plan": plan.id})
         print("DRY RUN: immediate synthetic fills; starts flat, no live orders or database journal.", file=sys.stderr)
-        return Task(lambda: runner.update() or args.once, args.interval)
+        def simulate_update():
+            finished = runner.update()
+            if runner.suspended:
+                raise CommandError(runner.suspend_reason)
+            return finished or args.once
+        return Task(simulate_update, args.interval)
     plan = get_loader(args.path).load()
     runner = DiagnosticRunner(plan, poll_seconds=args.interval)
     print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "

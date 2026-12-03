@@ -95,7 +95,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return dispatch(args)
     except KeyboardInterrupt:
         if _is_task(args):
-            print("\nMonitoring stopped.")
+            print("\nMonitoring stopped.", file=sys.stderr if (args.command == "db" or getattr(args, "dry_run", False)) else sys.stdout)
             return 0
         raise
     except (CommandError, ValueError, OSError, SchwabAPIError, AuthError, EmailDeliveryError, DatabaseError, SQLiteError) as exc:
