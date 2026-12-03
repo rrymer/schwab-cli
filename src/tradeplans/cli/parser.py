@@ -167,4 +167,9 @@ def build_parser() -> argparse.ArgumentParser:
     chain_output.add_argument("--json", action="store_true", help="Print the complete API response")
     chain_output.add_argument("--fields", help="Comma-separated contract fields to print as CSV")
 
+    strategy = commands.add_parser("strategy", help="Author strategy definitions")
+    strategy_commands = strategy.add_subparsers(dest="strategy_command", required=True)
+    scaffold = strategy_commands.add_parser("init", help="Create a validated starter YAML definition")
+    scaffold.add_argument("path", help="New .yaml or .yml file (never overwritten)")
+
     return parser

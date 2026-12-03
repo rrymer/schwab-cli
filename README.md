@@ -4,6 +4,15 @@ TradePlans is a Python library for defining, validating, monitoring and, ultimat
 
 **Development status:** YAML strategy loading, validation and read-only monitoring are implemented. The strategy execution engine and Schwab order adapter are under development; automated strategy trading is not enabled. Production transport, durable execution reservations, ownership reconciliation and recovery are still required.
 
+## Create a strategy
+
+```bash
+uv run tradeplans strategy init ./my-strategy.yaml
+uv run tradeplans positions add --plan ./my-strategy.yaml
+```
+
+The first command generates a commented, validated equity strategy with entry, stop, target and flat-position rules plus alternative order and option patterns. It refuses to overwrite existing files and performs no broker requests, database initialization or strategy activation. Edit the illustrative prices and symbol before use. The second command validates and previews the definition.
+
 ## Library quick start
 
 A strategy can be loaded without brokerage credentials:

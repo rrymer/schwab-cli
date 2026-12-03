@@ -14,6 +14,7 @@ from .commands import positions
 from .commands import monitor
 from .commands import analytics
 from .commands import options
+from .commands import strategy
 
 _HANDLERS = {
     "init": init.run,
@@ -23,6 +24,7 @@ _HANDLERS = {
     "monitor": monitor.run,
     "analytics": analytics.run,
     "options": options.run,
+    "strategy": strategy.run,
 }
 
 
@@ -42,7 +44,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     from tradeplans.store.database import DatabaseError
     from sqlite3 import Error as SQLiteError
     try:
-        if args.command != "init":
+        if args.command not in ("init", "strategy"):
             conf.ensure_config_file()
         return dispatch(args)
     except (CommandError, ValueError, OSError, SchwabAPIError, AuthError, EmailDeliveryError, DatabaseError, SQLiteError) as exc:
