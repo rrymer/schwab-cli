@@ -865,7 +865,7 @@ plan = YamlDocumentLoader().load(yaml_text)
 
 ### Adopt an existing position
 
-`ADOPT` is an ordinary named action, not a trade. It requires a declared target, positive integer quantity, an ONCE rule in the entry step, and the default SUSPEND failure policy. It accepts optional id/name but no order, sizing or price fields. For initial delivery, supported positions are long equities and single long standard American-style physically settled equity options (ratio 1). Account references resolve exact symbols, not underlying tickers or inferred spread structures.
+`ADOPT` is an ordinary named action, not a trade. It requires a declared target, positive integer quantity or quantity expression, an ONCE rule in the entry step, and the default SUSPEND failure policy. It accepts optional id/name but no order, sizing or price fields. For initial delivery, supported positions are long equities and single long standard American-style physically settled equity options (ratio 1). Account references resolve exact symbols, not underlying tickers or inferred spread structures.
 
 | Reference | Meaning in adoption mode |
 | --- | --- |
@@ -923,3 +923,54 @@ strategy:
 Run only the entry update with `tradeplans strategy run plan.yaml --adopt-only --once`. This reads broker holdings, checks outstanding orders and all existing local claims, records POSITION_ADOPTED and advances. Account exposure is unchanged. A second invocation without resume creates a different instance; it cannot claim already allocated contracts. To inspect or resume, use `tradeplans strategy run --list --plan plan.yaml` and `tradeplans strategy run plan.yaml --adopt-only --resume INSTANCE_ID --once`.
 
 The CLOSE rules above are future trading intent: if triggered in adoption mode, execution suspends without sending an order. A missing quote, contract metadata discrepancy, external holdings mismatch or conflicting order prevents safe continuation. The contract resolver uses exact chain metadata and rejects unsupported or missing terms. Manual trades can race account reads; local allocation is not tax-lot attribution or a broker-side lock. Ownership release is not implemented. Test with an isolated database before claiming real holdings.
+
+
+### Target quantity and dynamic sizing
+
+Declare a scalar parameter under `strategy.parameters`. Conditions, order prices, ADOPT quantity, OPEN/BUY/SELL sizing and CLOSE quantity may reference it. Existing integer quantity syntax is unchanged. Arithmetic uses the same pure expression evaluator as predicates, including binary MIN and MAX. Quantity results must be positive, finite, integral and within signed int64 range. Parameter values come from the pinned definition and cannot be overwritten by observation inputs. The resolved order quantity is frozen in the reserved payload; recovery never recomputes it.
+
+For a declared single long option position `long_put` and option quote stream `put`, the following entry fragment adopts up to the target and opens only the remainder. Place parameters inside strategy, and enter inside steps.
+
+```yaml
+parameters:
+  target_quantity: 4
+```
+
+```yaml
+enter:
+  destination: manage
+  rules:
+    - name: filled
+      repeat: ONCE
+      when: {op: ">=", args: [{ref: positions.long_put.quantity}, {ref: parameters.target_quantity}]}
+      actions:
+        - {action: ADVANCE}
+    - name: adopt_put
+      repeat: ONCE
+      when: {op: ">", args: [{ref: account.positions.long_put.quantity}, 0]}
+      actions:
+        - action: ADOPT
+          target: long_put
+          quantity:
+            op: MIN
+            args:
+              - ref: account.positions.long_put.quantity
+              - ref: parameters.target_quantity
+    - name: open_remaining
+      repeat: ONCE
+      when: {op: "<", args: [{ref: positions.long_put.quantity}, {ref: parameters.target_quantity}]}
+      actions:
+        - action: OPEN
+          target: long_put
+          sizing:
+            op: "-"
+            args:
+              - ref: parameters.target_quantity
+              - ref: positions.long_put.quantity
+          order:
+            type: LIMIT
+            tif: GTC
+            limit_price: {ref: put.ask}
+```
+
+Assumes a new instance and unallocated existing contracts. If holdings are already claimed, adoption fails closed. The reservation journal permits an OPEN into a matching owned option leg set with the same directions and proportional quantities; repeated action paths remain blocked. The OPEN action is not executable through the current CLI; adoption-only mode stops at it without submitting. A partial terminal fill requires operator review, not automatic replenishment. For adoption-only testing remove the OPEN rule.

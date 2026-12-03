@@ -105,3 +105,15 @@ class AdoptionTests(TestCase):
     def test_invalid_quantity(self):
         with self.assertRaises(ValueError):
             YamlDocumentLoader().load(PLAN.replace("quantity: 1}", "quantity: 0}"))
+
+
+    def test_dynamic_adoption_caps_quantity(self):
+        self.plan = YamlDocumentLoader().load(PLAN.replace("  positions:", "  parameters: {target_quantity: 4}\n  positions:").replace(
+            "quantity: 1}", 'quantity: {op: MIN, args: [{ref: parameters.target_quantity}, {ref: account.positions.shares.quantity}]}}'))
+        with patch("tradeplans.execution.adoption.api.get_positions", return_value=[
+                {"securitiesAccount": {"positions": [
+                    {"instrument": {"assetType": "EQUITY", "symbol": "SPY"},
+                     "longQuantity": 6, "shortQuantity": 0}]}}]):
+            with self.session("first") as journal:
+                self.start(journal).update()
+                self.assertEqual(journal.owned_legs("shares"), {("EQUITY", "SPY"): 4})
