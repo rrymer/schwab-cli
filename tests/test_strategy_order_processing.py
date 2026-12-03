@@ -117,7 +117,7 @@ class OrderProcessingTests(unittest.TestCase):
             with self.subTest(status=status):
                 order = FakeOrder([status])
                 runner = self.runner(order)
-                self.assertFalse(runner.process_order(self.action))
+                self.assertIs(runner.process_order(self.action), OrderOutcome(status))
                 self.assertEqual(order.events[-1], "closed")
                 self.assertFalse(runner.suspended)
 
