@@ -109,6 +109,32 @@ class OptionsPosition(PositionDefinition):
         return tuple(leg.contract for leg in self.legs)
 
 
+class OnFailure(str, Enum):
+    ACCEPT = "ACCEPT"
+    SUSPEND = "SUSPEND"
+
+
+class ActionOutcome(str, Enum):
+    """Memberless base: concrete outcome enums define success semantics."""
+
+    @property
+    def succeeded(self) -> bool:
+        raise NotImplementedError
+
+
+class OrderOutcome(ActionOutcome):
+    SUCCEEDED = "SUCCEEDED"
+    REJECTED = "REJECTED"
+    CANCELED = "CANCELED"
+    EXPIRED = "EXPIRED"
+    ALREADY_FILLED = "ALREADY_FILLED"
+    NO_TARGET = "NO_TARGET"
+
+    @property
+    def succeeded(self) -> bool:
+        return self is OrderOutcome.SUCCEEDED
+
+
 class Action(ABC):
     """Stateless instruction. Runtime eligibility belongs to the runner."""
 
@@ -120,11 +146,14 @@ class Action(ABC):
 
 @dataclass(frozen=True, kw_only=True)
 class NamedAction(Action):
+    on_failure: OnFailure = OnFailure.SUSPEND
     id: int | None = None
     name: str | None = None
 
     def __post_init__(self) -> None:
         _metadata(self.id, self.name)
+        if not isinstance(self.on_failure, OnFailure):
+            raise TypeError("on_failure must be OnFailure")
 
 
 @dataclass(frozen=True)
