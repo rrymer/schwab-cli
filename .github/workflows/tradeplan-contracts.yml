@@ -3,7 +3,7 @@ name: TradePlan contract tests
 on:
   pull_request:
     paths:
-      - 'src/schwab_cli/tradeplans/**'
+      - 'src/tradeplans/strategy/**'
       - 'tests/test_tradeplan_*.py'
       - 'tests/test_core_contracts.py'
       - 'tests/test_strategy_hierarchy.py'

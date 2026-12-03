@@ -3,10 +3,10 @@
 import unittest
 from unittest.mock import Mock
 
-from schwab_cli.execution import (
+from tradeplans.execution import (
     RecoveredInstance, StartupReconciliationError, StrategyRunnerStartup,
 )
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from tradeplans.strategy.loader import YamlDocumentLoader
 
 
 PLAN = """
@@ -102,7 +102,7 @@ class StartupTests(unittest.TestCase):
         factory.assert_not_called()
 
     def test_event_journal_is_injected_after_recovery(self):
-        from schwab_cli.execution import Journal
+        from tradeplans.execution import Journal
         event_journal = Mock(spec=Journal)
         runner = self.startup.resume(
             "instance-1",

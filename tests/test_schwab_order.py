@@ -2,11 +2,11 @@ import unittest
 from dataclasses import replace
 from unittest.mock import Mock
 
-from schwab_cli.execution.broker import ExecutionContext, ReservationJournal, order_factory
-from schwab_cli.execution.schwab import SchwabOrder, build_payload, schwab_order_factory
-from schwab_cli.execution.state import EventKind, StdoutJournal
-from schwab_cli.tradeplans.contracts import Equity
-from schwab_cli.tradeplans.core import (
+from tradeplans.execution.broker import ExecutionContext, ReservationJournal, order_factory
+from tradeplans.brokers.schwab.order import SchwabOrder, build_payload, schwab_order_factory
+from tradeplans.execution.state import EventKind, StdoutJournal
+from tradeplans.strategy.contracts import Equity
+from tradeplans.strategy.core import (
     Buy, EquityPosition, OrderInstruction, OrderKind, OrderSpec, OrderStatus,
     TimeInForce,
 )

@@ -7,10 +7,12 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from schwab_cli import funds, position_metrics, positions
-from schwab_cli.cli import build_parser, dispatch
-from schwab_cli.store import PositionStore
-from schwab_cli import store
+from tradeplans.portfolio import funds
+from tradeplans.portfolio import metrics as position_metrics
+from tradeplans.portfolio import positions
+from tradeplans.cli.dispatcher import build_parser, dispatch
+from tradeplans.store.positions import PositionStore
+from tradeplans.store import positions as store
 from tests.helpers import position, snapshot
 
 

@@ -6,7 +6,7 @@ An immutable **Strategy** defines permission and intent. A **StrategyRunner** ow
 
 ## Implementation status: linear StrategyRunner
 
-`src/schwab_cli/execution/runner.py` implements the first synchronous orchestration slice. `StrategyRunner.update(context=None) -> bool` refreshes its own observation stream with `update_stream()` and then follows the strategy's hierarchy, with no `RunnerDecision` wrapper or separately maintained decision object. It returns **True** when the step is already terminal at the beginning of a pass; **False** for an ordinary active pass, including a pass that advances into a terminal step. Completion is reported on the following `update()`:
+`src/tradeplans/execution/runner.py` implements the first synchronous orchestration slice. `StrategyRunner.update(context=None) -> bool` refreshes its own observation stream with `update_stream()` and then follows the strategy's hierarchy, with no `RunnerDecision` wrapper or separately maintained decision object. It returns **True** when the step is already terminal at the beginning of a pass; **False** for an ordinary active pass, including a pass that advances into a terminal step. Completion is reported on the following `update()`:
 
 ~~~python
 step = self.get_step()
@@ -49,7 +49,7 @@ The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with inje
 Eventually `main` may retain active command objects and invoke each object's `update()` sequentially. The dispatcher and later task-runner conversion remain deferred; the runner itself does not require cron, an event queue or asyncio.
 ## Startup and recovery: construct a coherent runner
 
-Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/schwab_cli/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
+Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/tradeplans/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
 
 ~~~mermaid
 flowchart TD
@@ -177,7 +177,7 @@ The example illustrates **control flow**, not production-ready exception handlin
 
 ## Monitor compatibility (required for v1)
 
-The existing `schwab_cli.tradeplans.monitor` module is **read-only** and must remain so. Its public interfaces are `SnapshotConditionEvaluator.evaluate(expression, context)`, `observe_step(strategy, context, *, step_name=None, evaluator=None) -> PlanObservation`, and `schwab_snapshot(strategy)`. The runner and monitor must accept the **same immutable `Strategy`, `StrategyStep`, `Rule`, `Action`, and `Expression` contracts**; no conversion to a second runtime AST or divergent interpretation of operators.
+The existing `tradeplans.strategy.monitor` module is **read-only** and must remain so. Its public interfaces are `SnapshotConditionEvaluator.evaluate(expression, context)`, `observe_step(strategy, context, *, step_name=None, evaluator=None) -> PlanObservation`, and `schwab_snapshot(strategy)`. The runner and monitor must accept the **same immutable `Strategy`, `StrategyStep`, `Rule`, `Action`, and `Expression` contracts**; no conversion to a second runtime AST or divergent interpretation of operators.
 
 **Reuse predicate semantics:** The runner uses the same `ConditionEvaluator` contract and should reuse `SnapshotConditionEvaluator` (or a shared pure evaluator extracted from the monitor) to interpret rule expressions. No separate implementation of `AND`, comparisons, references, or wildcard predicates. Evaluation errors / missing references must fail closed, and a non-Boolean WHEN is invalid. Both paths preserve authored rule ordering and explicit `ADVANCE` destinations.
 
@@ -321,7 +321,7 @@ The runner owns *coordination*, not a second mutable status class for each actio
 ### Suggested module layout
 
 ~~~text
-src/schwab_cli/
+src/tradeplans/
     tradeplans/      # immutable contracts, semantics, loader and validation
     execution/
         runner.py     # one serialized instance event loop
@@ -339,7 +339,7 @@ Module names are proposed, not an indication that these implementations exist.
 `execution/state.py` provides `StdoutJournal` as a deliberately **non-durable** first journal implementation. It writes one JSON object per line, flushes output, and assigns **process-local**, per-instance sequence numbers for inspecting the event flow. Those numbers restart from 1 when the process restarts and must never be used for replay, deduplication, durable reservations or order authorization.
 
 ```python
-from schwab_cli.execution import EventKind, StdoutJournal, StrategyEvent
+from tradeplans.execution import EventKind, StdoutJournal, StrategyEvent
 
 journal = StdoutJournal()  # stdout; or StdoutJournal(stream) for testing
 event = StrategyEvent(

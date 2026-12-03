@@ -19,10 +19,12 @@ class PackagingTests(unittest.TestCase):
             cls.metadata = tomllib.load(stream)
 
     def test_console_script_declared(self):
-        self.assertEqual(
-            self.metadata["project"]["scripts"]["schwab"],
-            "schwab_cli.main:main",
-        )
+        for name in ("tradeplans", "schwab"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.metadata["project"]["scripts"][name],
+                    "tradeplans.cli.main:main",
+                )
 
     def test_pep_621_dependencies_are_a_list(self):
         dependencies = self.metadata["project"]["dependencies"]
@@ -30,7 +32,7 @@ class PackagingTests(unittest.TestCase):
 
     def test_src_package_configuration(self):
         self.assertIn(
-            "src/schwab_cli",
+            "src/tradeplans",
             self.metadata["tool"]["hatch"]["build"]["targets"]["wheel"]["packages"],
         )
         self.assertEqual(self.metadata["build-system"]["build-backend"], "hatchling.build")
@@ -39,7 +41,7 @@ class PackagingTests(unittest.TestCase):
         env = os.environ.copy()
         env["PYTHONPATH"] = str(ROOT / "src") + (os.pathsep + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
         completed = subprocess.run(
-            [sys.executable, "-m", "schwab_cli.cli", "--help"],
+            [sys.executable, "-m", "tradeplans.cli", "--help"],
             cwd=ROOT,
             env=env,
             text=True,
@@ -51,8 +53,19 @@ class PackagingTests(unittest.TestCase):
         self.assertIn("positions", completed.stdout)
         self.assertIn("auth", completed.stdout)
 
+    def test_version_matches_distribution_metadata(self):
+        completed = subprocess.run(
+            [sys.executable, "-m", "tradeplans", "--version"],
+            cwd=ROOT, text=True, capture_output=True, timeout=15, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            completed.stdout.strip(),
+            f"tradeplans {self.metadata['project']['version']}",
+        )
+
     def test_console_main_callable_without_credentials(self):
-        from schwab_cli.cli import main
+        from tradeplans.cli.dispatcher import main
         self.assertTrue(callable(main))
 
 

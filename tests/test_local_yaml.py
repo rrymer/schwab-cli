@@ -7,8 +7,10 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from schwab_cli import auth, conf, database
-from schwab_cli.cli import main
+from tradeplans.brokers.schwab import auth
+from tradeplans import conf
+from tradeplans.store import database
+from tradeplans.cli.dispatcher import main
 
 
 class LocalYamlTests(unittest.TestCase):
@@ -92,21 +94,21 @@ POSITION_POLL_SECONDS: 3.5
     def test_cli_creates_config_only_if_absent(self):
         target = Path(self.tmp.name) / ".schwab" / "config.yaml"
         with (patch.object(conf, "CONFIG_PATH", target),
-              patch("schwab_cli.cli.dispatch", return_value=0) as dispatch):
+              patch("tradeplans.cli.dispatcher.dispatch", return_value=0) as dispatch):
             self.assertEqual(main(["positions", "list"]), 0)
             dispatch.assert_called_once()
         self.assertTrue(target.exists())
         target.write_text("POSITION_POLL_SECONDS: 33\n", encoding="utf-8")
         with (patch.object(conf, "CONFIG_PATH", target),
-              patch("schwab_cli.cli.dispatch", return_value=0)):
+              patch("tradeplans.cli.dispatcher.dispatch", return_value=0)):
             self.assertEqual(main(["positions", "list"]), 0)
         self.assertEqual(target.read_text(encoding="utf-8"), "POSITION_POLL_SECONDS: 33\n")
 
     def test_init_command_is_explicit_and_idempotent(self):
         from contextlib import redirect_stdout
         from io import StringIO
-        from schwab_cli.cli import build_parser
-        from schwab_cli.store import PositionStore
+        from tradeplans.cli.dispatcher import build_parser
+        from tradeplans.store.positions import PositionStore
 
         target = Path(self.tmp.name) / ".schwab" / "config.yaml"
         db_path = target.parent / "positions.sqlite3"
@@ -164,7 +166,7 @@ POSITION_POLL_SECONDS: 3.5
             encoding="utf-8"
         )
         code = (
-            "from schwab_cli import conf; from schwab_cli.cli import build_parser; "
+            "from tradeplans import conf; from tradeplans.cli.dispatcher import build_parser; "
             "p=build_parser().parse_args(['positions','monitor']); "
             "print(p.interval, conf.KEYCHAIN_ACCOUNT)"
         )

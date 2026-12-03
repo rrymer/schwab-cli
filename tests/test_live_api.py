@@ -7,7 +7,8 @@ Do not run this file in ordinary unit test discovery: class is skipped unless en
 """
 import os
 import unittest
-from schwab_cli import api, auth
+from tradeplans.brokers.schwab import api
+from tradeplans.brokers.schwab import auth
 
 
 @unittest.skipUnless(os.environ.get('SCHWAB_LIVE_TESTS') == '1',

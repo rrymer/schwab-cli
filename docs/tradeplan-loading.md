@@ -763,9 +763,9 @@ from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
 
-from schwab_cli.tradeplans import get_loader
-from schwab_cli.tradeplans.contracts import Option, Symbol
-from schwab_cli.tradeplans.resolver import ContractResolver
+from tradeplans.strategy import get_loader
+from tradeplans.strategy.contracts import Option, Symbol
+from tradeplans.strategy.resolver import ContractResolver
 
 expiry = datetime(2026, 12, 18, 21, 0, tzinfo=timezone.utc)
 underlying = Symbol("SPX")
@@ -806,7 +806,7 @@ two option symbols, as shown in the multileg example above. You can also
 load already-read YAML **text** directly:
 
 ```python
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from tradeplans.strategy.loader import YamlDocumentLoader
 
 strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 ```
@@ -827,7 +827,7 @@ fully defined `metadata` and `resolver` above.
 
 ```python
 from pathlib import Path
-from schwab_cli.tradeplans import get_loader, Strategy
+from tradeplans.strategy import get_loader, Strategy
 
 strategy: Strategy = get_loader("myplan.yaml").load()
 # or
@@ -842,7 +842,7 @@ print(list(strategy.steps))
 case-insensitively. Override automatic selection when the extension is unusual:
 
 ```python
-from schwab_cli.tradeplans import YamlDocumentLoader, get_loader
+from tradeplans.strategy import YamlDocumentLoader, get_loader
 
 plan = get_loader("myplan.plan", loader="yaml").load()
 plan = get_loader("myplan.plan", loader=YamlDocumentLoader).load()

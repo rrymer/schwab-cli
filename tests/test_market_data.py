@@ -8,9 +8,9 @@ from unittest.mock import patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs, urlsplit
 
-from schwab_cli import market_data
-from schwab_cli.api import SchwabAPIError
-from schwab_cli.cli import build_parser, dispatch
+from tradeplans.brokers.schwab import market_data
+from tradeplans.brokers.schwab.api import SchwabAPIError
+from tradeplans.cli.dispatcher import build_parser, dispatch
 
 
 class Response:

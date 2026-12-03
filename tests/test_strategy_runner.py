@@ -3,10 +3,10 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from schwab_cli.execution import StrategyRunner
-from schwab_cli.tradeplans.core import Advance, Cancel, CancelScope, Log, Repeat
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
-from schwab_cli.tradeplans.monitor import PlanConditionError, observe_step
+from tradeplans.execution import StrategyRunner
+from tradeplans.strategy.core import Advance, Cancel, CancelScope, Log, Repeat
+from tradeplans.strategy.loader import YamlDocumentLoader
+from tradeplans.strategy.monitor import PlanConditionError, observe_step
 
 
 PLAN = """
@@ -132,9 +132,9 @@ class StrategyRunnerTests(unittest.TestCase):
 
     def test_process_log_emits_message(self):
         runner = StrategyRunner(self.strategy)
-        with self.assertLogs("schwab_cli.execution.runner", level="INFO") as logs:
+        with self.assertLogs("tradeplans.execution.runner", level="INFO") as logs:
             runner.update({"spy.close": 550})
-        self.assertEqual(logs.output, ["INFO:schwab_cli.execution.runner:demo_runner: first"])
+        self.assertEqual(logs.output, ["INFO:tradeplans.execution.runner:demo_runner: first"])
 
     def test_trade_action_dispatches_to_process_order(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
@@ -191,7 +191,7 @@ class StrategyRunnerTests(unittest.TestCase):
         self.assertEqual(observations.call_count, 2)
         self.assertIsNone(runner._context)
 
-    @patch("schwab_cli.execution.runner.schwab_snapshot")
+    @patch("tradeplans.execution.runner.schwab_snapshot")
     def test_default_stream_source_uses_monitor_adapter(self, snapshot):
         snapshot.return_value = {"spy.close": 450}
         runner = StrategyRunner(self.strategy)

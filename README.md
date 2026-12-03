@@ -1,12 +1,87 @@
-# Schwab CLI
+# TradePlans
 
-Local command-line interface for the Charles Schwab Trader API.
+TradePlans is a Python library for defining, validating, monitoring and, ultimately, executing declarative trading strategies. Charles Schwab is the current broker integration. The command-line interface provides account monitoring, market data, analytics, alerts, explicit order submission and strategy previews.
+
+**Development status:** YAML strategy loading, validation and read-only monitoring are implemented. The strategy execution engine and Schwab order adapter are under development; automated strategy trading is not enabled. Production transport, durable execution reservations, ownership reconciliation and recovery are still required.
+
+## Library quick start
+
+A strategy can be loaded without brokerage credentials:
+
+```python
+from tradeplans import Strategy, get_loader
+
+strategy: Strategy = get_loader("plan.yaml").load()
+print(strategy)
+```
+
+For example, save this equity-only strategy as `plan.yaml`:
+
+```yaml
+strategy:
+  id: example
+  name: example_workflow
+  positions:
+    shares: {type: EQUITY, symbol: SPY}
+  entry: open
+  steps:
+    open:
+      destination: done
+      rules:
+        - repeat: ONCE
+          when: {ref: positions.shares.is_flat}
+          actions:
+            - {action: BUY, target: shares, sizing: 1,
+               on_failure: suspend, order: {type: MARKET, tif: DAY}}
+            - {action: ADVANCE}
+    done:
+      rules: []
+```
+
+Validate the definition from the CLI:
+
+```bash
+uv run tradeplans positions add --plan ./plan.yaml
+```
+
+This is a preview, not an order submission. See [TradePlan loading and semantics](docs/tradeplan-loading.md) for the complete strategy language, option structures, repeat policies and action failure handling.
+
+## Package organization
+
+The source lives under `src/tradeplans/`:
+
+| Package | Responsibility |
+| --- | --- |
+| `strategy` | Immutable strategy definitions, contracts, YAML loading, validation and predicate evaluation |
+| `execution` | Strategy runner, broker-neutral factory contracts, execution events and recovery startup |
+| `brokers.schwab` | Schwab authentication, API access, market data, quotes, order adapter and transport protocol |
+| `portfolio` | Position and balance reporting, P&L and option structure inference |
+| `analytics` | Technical indicators, metric services and dashboard technicals |
+| `store` | SQLite database lifecycle, position records, schema and migrations |
+| `monitoring` | Position monitoring, order observations and threshold alerts |
+| `integrations` | Notification provider contracts and Gmail implementation |
+| `cli` | Application entry point, argument parsing, dispatch and output formatting |
+
+The broker-independent strategy and execution contracts are distinct from the Schwab implementation. Some existing reporting and service modules still consume Schwab-native data; additional separation is future work.
+
+Further documentation:
+
+- [Strategy definitions and YAML language](docs/tradeplan-loading.md)
+- [Execution architecture and recovery](docs/execution.md)
+- [Order entry design](docs/order-entry-uml.md)
+- [Database schema](docs/database.md)
+
+## Upgrading from Schwab CLI
+
+The Python distribution and import namespace are now `tradeplans`. Update old `schwab_cli` imports to the corresponding package above. Both the new `tradeplans` executable and the existing `schwab` executable invoke the same CLI.
+
+The rename does not change the existing `~/.schwab/config.yaml`, database locations, Keychain identifiers, environment variable names, or `[SCHWAB-CLI]` email prefix. Existing command arguments remain supported. No database migration is required solely because of the package rename.
 
 ## Prerequisites
 
 - Python **3.11 or newer**
-- macOS with Keychain credentials configured for Schwab OAuth
-- An HTTPS local callback configured for `https://127.0.0.1/callback` when using `schwab auth login`
+- macOS with Keychain credentials configured for Schwab OAuth, for authenticated broker operations only
+- An HTTPS local callback configured for `https://127.0.0.1/callback` when using `tradeplans auth login`
 
 The analytics module uses NumPy and pandas; the HTTP client uses the Python standard library. Installation requires a build backend (Hatchling), which your package installer obtains from `pyproject.toml`. Use `uv sync --locked` to install the pinned dependencies.
 
@@ -18,20 +93,20 @@ In PyCharm, select your project virtual environment as the Python interpreter. F
 python -m pip install --editable .
 ```
 
-This installs the `schwab` executable into that environment. Edits to `src/schwab_cli/` are immediately reflected without reinstalling. If the executable is not found, confirm your virtual environment is active or use `python -m schwab_cli.cli`.
+This installs both the `tradeplans` and `schwab` executables into that environment. Edits to `src/tradeplans/` are immediately reflected without reinstalling. If the executable is not found, confirm your virtual environment is active or use `python -m tradeplans`.
 
 An equivalent command for a project environment managed by uv is:
 
 ```bash
-uv sync
-uv run schwab --help
+uv sync --locked
+uv run tradeplans --help
 ```
 
 Alternatively, install the CLI as a standalone user tool (requires uv):
 
 ```bash
 uv tool install --editable .
-schwab --help
+tradeplans --help
 ```
 
 For a non-editable install, use `python -m pip install .`.
@@ -39,11 +114,11 @@ For a non-editable install, use `python -m pip install .`.
 ## Verify installation
 
 ```bash
-schwab --version
-schwab --help
-schwab auth status
-schwab positions list --help
-schwab positions monitor --help
+tradeplans --version
+tradeplans --help
+tradeplans auth status
+tradeplans positions list --help
+tradeplans positions monitor --help
 ```
 
 `auth status` reads local Keychain state. No live Schwab call is needed to check installation.
@@ -66,7 +141,7 @@ To check the actual *installed console-script* in the active Python environment:
 
 ```bash
 python -m unittest -v tests.test_packaging
-schwab --help
+tradeplans --help
 ```
 
 ## Continuous integration (GitHub Actions)
@@ -97,7 +172,7 @@ checks configured, GitHub can block merges until those checks pass.
 
 Schwab credentials and tokens are accessed through the local macOS Keychain, not packaging metadata. Never commit OAuth secrets, tokens, or account details to Git. Previewing an order is the default; `positions add --submit` can transmit a **live** order.
 
-The CLI exposes `auth`, `positions`, `monitor`, `analytics`, and `options` commands. Market-data operations use authenticated **read-only GET** requests and cannot submit orders.
+The CLI exposes `init`, `auth`, `positions`, `monitor`, `analytics`, `options`, and `db` commands. Market-data operations use authenticated **read-only GET** requests and cannot submit orders.
 
 ## Position dashboard
 
@@ -108,10 +183,10 @@ the long internal UUID column; use `--include-ids` when you need to reference
 a position for monitoring or future position analytics:
 
 ```bash
-uv run schwab positions list
-uv run schwab positions list --include-ids
-uv run schwab positions monitor --interval 10 --in-place
-uv run schwab positions monitor <position-uuid> --include-ids --once
+uv run tradeplans positions list
+uv run tradeplans positions list --include-ids
+uv run tradeplans positions monitor --interval 10 --in-place
+uv run tradeplans positions monitor <position-uuid> --include-ids --once
 ```
 
 Position rows display **Avg trade** (Schwab's position-level `averagePrice`),
@@ -141,9 +216,9 @@ one registered metric against a threshold and sends output to the explicitly
 selected destinations:
 
 ```bash
-uv run schwab monitor alert --symbol SPY --metric price --above 600 --stdout
-uv run schwab monitor alert --symbol '$SPX' --metric price --below 6800 --interval 10 --notify
-uv run schwab monitor alert --position-id <active-position-uuid> --metric price --above 5 --stdout --notify
+uv run tradeplans monitor alert --symbol SPY --metric price --above 600 --stdout
+uv run tradeplans monitor alert --symbol '$SPX' --metric price --below 6800 --interval 10 --notify
+uv run tradeplans monitor alert --position-id <active-position-uuid> --metric price --above 5 --stdout --notify
 ```
 
 Specify exactly one of `--symbol` or `--position-id`, exactly one of
@@ -180,9 +255,9 @@ Use `--technicals` with either snapshot or monitor to append **RSI 5m**,
 **Vol sess**, and **ADV 10d** columns:
 
 ```bash
-uv run schwab positions list --technicals
-uv run schwab positions monitor --technicals --in-place --interval 30
-uv run schwab positions list --technicals --json
+uv run tradeplans positions list --technicals
+uv run tradeplans positions monitor --technicals --in-place --interval 30
+uv run tradeplans positions list --technicals --json
 ```
 
 `RSI 5m` is Wilder RSI(14) over regular-session five-minute close prices.
@@ -216,7 +291,7 @@ display-only inference is not a reliable basis for automated order execution.
 
 ## Application defaults
 
-Operational defaults live in `src/schwab_cli/conf.py`. Change the values
+Operational defaults live in `src/tradeplans/conf.py`. Change the values
 there instead of separately editing CLI parser defaults and Python function
 signatures. Key settings include `POSITION_POLL_SECONDS` and
 `ALERT_POLL_SECONDS` (both initially 15 seconds),
@@ -289,10 +364,10 @@ on one compact line. The same line appears above the position rows in both
 `positions list` and `positions monitor`:
 
 ```bash
-uv run schwab positions funds
-uv run schwab positions funds --json
-uv run schwab positions list
-uv run schwab positions monitor --in-place
+uv run tradeplans positions funds
+uv run tradeplans positions funds --json
+uv run tradeplans positions list
+uv run tradeplans positions monitor --in-place
 ```
 
 Example: `C:12.5k  T:8.0k  A:7.0k  B:24.0k  O:3.0k  D:50.0k`
@@ -309,8 +384,8 @@ returns full numeric precision and canonical Schwab field names.
 For live, single-position unrealized P&L use:
 
 ```bash
-uv run schwab positions list --include-ids
-uv run schwab analytics calculate --position-id YOUR-UUID --metric pnl
+uv run tradeplans positions list --include-ids
+uv run tradeplans analytics calculate --position-id YOUR-UUID --metric pnl
 ```
 
 `pnl` currently means **unrealized average-cost P&L in USD**, not daily P&L,
@@ -320,22 +395,22 @@ average purchase/sale price and contract multiplier (default 100 for standard
 options, 1 for stocks). Unknown inputs raise an error instead of generating
 a made-up number. Closing commissions, fees, and previously realized executions
 are **not** included. This metric is available through
-`schwab_cli.position_metrics.calculate_position(position_id, "pnl")` for
+`tradeplans.portfolio.metrics.calculate_position(position_id, "pnl")` for
 future TradePlans use and deliberately is not a history metric. Values reflect
 the latest fetched Schwab account snapshot, not a continuously executed fill.
 
 ## Analytics and market data
 
-After `uv sync`, use `uv run schwab` to keep the executable inside the project's managed environment:
+After `uv sync`, use `uv run tradeplans` to keep the executable inside the project's managed environment:
 
 ```bash
-uv run schwab analytics history AAPL --limit 5
-uv run schwab analytics history AAPL --period-type month --period 3 --frequency-type daily
-uv run schwab analytics history AAPL --start 2026-01-01 --end 2026-06-01 --json
-uv run schwab options expirations SPX
-uv run schwab options expirations SPX --include-0dte --json
-uv run schwab options chain SPX --type PUT --strike-count 5 --limit 10
-uv run schwab options chain SPX --from-date 2026-12-01 --to-date 2026-12-31 --json
+uv run tradeplans analytics history AAPL --limit 5
+uv run tradeplans analytics history AAPL --period-type month --period 3 --frequency-type daily
+uv run tradeplans analytics history AAPL --start 2026-01-01 --end 2026-06-01 --json
+uv run tradeplans options expirations SPX
+uv run tradeplans options expirations SPX --include-0dte --json
+uv run tradeplans options chain SPX --type PUT --strike-count 5 --limit 10
+uv run tradeplans options chain SPX --from-date 2026-12-01 --to-date 2026-12-31 --json
 ```
 
 ### Indicator metrics
@@ -347,11 +422,11 @@ Use `--metric rsi_N`, `atr_N` or `vwap_session` to calculate the latest
 indicator value from Schwab historical candles:
 
 ```bash
-uv run schwab analytics history SPY
-uv run schwab analytics history SPY --metric price --fields datetime,close,volume
-uv run schwab analytics history SPY --metric rsi_14
-uv run schwab analytics history SPY --metric atr_14
-uv run schwab analytics history SPY --metric vwap_session
+uv run tradeplans analytics history SPY
+uv run tradeplans analytics history SPY --metric price --fields datetime,close,volume
+uv run tradeplans analytics history SPY --metric rsi_14
+uv run tradeplans analytics history SPY --metric atr_14
+uv run tradeplans analytics history SPY --metric vwap_session
 ```
 
 Indicator output is JSON with `symbol`, `metrics`, `as_of` (Unix
@@ -367,7 +442,7 @@ only to `--metric price`; combining them with calculated metrics raises a
 validation error instead of silently ignoring requested settings. Indicators
 currently return the most recent calculated value, not an indicator time series.
 
-Python callers can use `schwab_cli.analytics_service.calculate_market` with a
+Python callers can use `tradeplans.analytics.service.calculate_market` with a
 comma-separated selection such as `rsi_14,atr_14,vwap_session`. All requested
 metrics sharing a source reuse one historical fetch and one pandas DataFrame.
 
@@ -378,19 +453,19 @@ only the columns you need from the API data. No special query syntax or optional
 dependencies are needed.
 
 ```bash
-uv run schwab options chain '$SPX' --type PUT --strike-count 5 \
+uv run tradeplans options chain '$SPX' --type PUT --strike-count 5 \
   --fields expirationDate,strikePrice,volatility,delta,openInterest --limit 10
 
-uv run schwab analytics history AAPL --fields datetime,open,high,low,close,volume --limit 5
+uv run tradeplans analytics history AAPL --fields datetime,open,high,low,close,volume --limit 5
 
-uv run schwab options expirations '$SPX' --fields expirationDate,daysToExpiration
+uv run tradeplans options expirations '$SPX' --fields expirationDate,daysToExpiration
 ```
 
 Output is **CSV on standard output**, including a header, so it can be saved or
 piped into other tools:
 
 ```bash
-uv run schwab options chain '$SPX' --type PUT --strike-count 5 \
+uv run tradeplans options chain '$SPX' --type PUT --strike-count 5 \
   --fields strikePrice,volatility,delta > spx-puts.csv
 ```
 
@@ -407,7 +482,7 @@ implied volatility. To extract `volatility`, request an option chain.
 
 By default, history displays the last ten returned candles; chain displays the first 20 contracts. `--json` prints the full raw API response for downstream processing. History timestamps are epoch milliseconds; date arguments are interpreted as UTC calendar dates. Zero-DTE expirations are excluded from the concise expiration list unless `--include-0dte` is specified.
 
-Python library entry points live in `schwab_cli.market_data`: `get_price_history`, `get_option_expirations`, `nearest_expiration`, `get_option_chain`, and `iter_option_contracts`. These are read-only and have no pandas dependency.
+Python library entry points live in `tradeplans.brokers.schwab.market_data`: `get_price_history`, `get_option_expirations`, `nearest_expiration`, `get_option_chain`, and `iter_option_contracts`. These are read-only and have no pandas dependency.
 
 Requests, query parameters, frequency constraints, and response fields were checked against the saved Schwab **Market Data Production** documentation. Live API behavior is not tested by the mock unit suite. The additional tests can be run using:
 
@@ -419,16 +494,16 @@ uv run python -m unittest discover -s tests -t . -v
 
 ## Outbound email (Gmail)
 
-The provider-neutral interface lives in `schwab_cli.integrations`.
+The provider-neutral interface lives in `tradeplans.integrations.provider`.
 `Provider` is a lightweight abstract base class with one abstract method,
 `send(message)`. `Gmail(Provider)` is the first concrete implementation.
-It is wired into threshold alerts and optional order execution notifications, but not TradePlans.
+It is wired into threshold alerts and optional manual order execution notifications, but not the strategy runner.
 To explicitly test delivery:
 
 ```python
-from schwab_cli.integrations import send_email
+from tradeplans.integrations.provider import send_email
 
-send_email("Test alert", "Schwab CLI notification test.")
+send_email("Test alert", "TradePlans notification test.")
 ```
 
 Add these settings to your existing `~/.schwab/config.yaml`:
@@ -458,8 +533,8 @@ retries; callers own retry policy and audit logging. No new dependencies.
 ### Email threshold alerts
 
 ```bash
-uv run schwab monitor alert --symbol SPY --above 600 --gmail-notify
-uv run schwab monitor alert --symbol SPY --below 550 --stdout --gmail-notify
+uv run tradeplans monitor alert --symbol SPY --above 600 --gmail-notify
+uv run tradeplans monitor alert --symbol SPY --below 550 --stdout --gmail-notify
 ```
 
 Email is an independent output alongside `--stdout` and `--notify`.
@@ -479,7 +554,7 @@ Python callers may pass an arbitrary concrete `Provider` via
 ### Order execution notifications
 
 ```bash
-uv run schwab positions add AAPL BUY 1 --price 150 --submit --gmail-notify
+uv run tradeplans positions add AAPL BUY 1 --price 150 --submit --gmail-notify
 ```
 
 Without `--submit`, this remains a dry run and sends no email. With
@@ -520,11 +595,11 @@ Keep the database on a local filesystem with filesystem locking support.
 
 | Command | Purpose |
 | --- | --- |
-| `schwab db init` | Create a new versioned database (idempotent on current schema) |
-| `schwab db status` | Show resolved path, legacy location, version and journal mode |
-| `schwab db migrate` | Apply/adopt migrations in a transaction |
-| `schwab db schema` | Print the checked-in current SQL schema |
-| `schwab db backup [destination] [--source path]` | Create a consistent snapshot |
+| `tradeplans db init` | Create a new versioned database (idempotent on current schema) |
+| `tradeplans db status` | Show resolved path, legacy location, version and journal mode |
+| `tradeplans db migrate` | Apply/adopt migrations in a transaction |
+| `tradeplans db schema` | Print the checked-in current SQL schema |
+| `tradeplans db backup [destination] [--source path]` | Create a consistent snapshot |
 
 Fresh installations still initialize lazily when first using PositionStore.
 Existing unversioned databases must be explicitly migrated; future versions
@@ -535,15 +610,15 @@ schema upgrades.
 
 ### Upgrade from the original database location
 
-Stop all Schwab CLI workers before relocating. Run `schwab db status` to
+Stop all TradePlans workers before relocating. Run `tradeplans db status` to
 find the old database (XDG_DATA_HOME/schwab-cli/positions.sqlite3,
 otherwise ~/.local/share/schwab-cli/positions.sqlite3). With the default
 new path, run:
 
 ```bash
-schwab db backup ~/.schwab/positions.sqlite3 --source ~/.local/share/schwab-cli/positions.sqlite3
-schwab db migrate
-schwab db status
+tradeplans db backup ~/.schwab/positions.sqlite3 --source ~/.local/share/schwab-cli/positions.sqlite3
+tradeplans db migrate
+tradeplans db status
 ```
 
 If using XDG_DATA_HOME or a custom DB_PATH, substitute the resolved paths
@@ -555,9 +630,9 @@ application refuses to create a fresh, empty database.
 ### Backup and relocation
 
 ```bash
-schwab db backup
-schwab db backup ~/Documents/schwab-backups/
-schwab db backup ~/Documents/my-copy.sqlite3
+tradeplans db backup
+tradeplans db backup ~/Documents/schwab-backups/
+tradeplans db backup ~/Documents/my-copy.sqlite3
 ```
 
 An existing directory or path ending in a slash receives a timestamped
@@ -583,11 +658,11 @@ semantics.
 Use the same YAML parser from the CLI and from notebooks:
 
 ```bash
-schwab positions add --plan ./plans/example.yaml
+tradeplans positions add --plan ./plans/example.yaml
 ```
 
 ```python
-from schwab_cli.tradeplans import get_loader
+from tradeplans import get_loader
 plan = get_loader("./plans/example.yaml").load()
 ```
 
@@ -600,6 +675,6 @@ a step without a destination is terminal. Ordinary actions accept
 `on_failure: accept` or `on_failure: suspend` (default). Unresolved broker
 effects cannot be accepted. Legacy blocks, then/next and STOP are unsupported.
 The loader safely parses, compiles and validates the finite plan graph.
-No TradePlan orders are submitted, and `--plan ... --submit` is rejected until
-execution safeguards and idempotency are implemented. See
+No strategy orders are submitted, and `--plan ... --submit` is rejected until
+execution safeguards and durable reconciliation are implemented. See
 [TradePlan loading](docs/tradeplan-loading.md) for the current supported subset.

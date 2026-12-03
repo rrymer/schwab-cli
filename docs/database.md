@@ -1,7 +1,7 @@
 # SQLite schema
 
 Current version: **1** (SQLite PRAGMA user_version). The authoritative SQL
-is [schema.sql](../src/schwab_cli/schema/schema.sql). Migration 001 creates
+is [schema.sql](../src/tradeplans/store/schema/schema.sql). Migration 001 creates
 the same layout for empty databases or adopts a validated legacy version 0
 database without changing its records.
 

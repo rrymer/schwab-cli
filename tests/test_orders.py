@@ -5,9 +5,9 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch, MagicMock
 from urllib.error import URLError
-from schwab_cli import orders
-from schwab_cli.cli import build_parser, dispatch
-from schwab_cli.integrations import EmailDeliveryError
+from tradeplans.brokers.schwab import orders
+from tradeplans.cli.dispatcher import build_parser, dispatch
+from tradeplans.integrations.provider import EmailDeliveryError
 from tests.helpers import response
 
 

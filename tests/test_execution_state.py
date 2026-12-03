@@ -6,8 +6,8 @@ from dataclasses import FrozenInstanceError, replace
 from datetime import datetime, timezone
 from unittest.mock import Mock
 
-from schwab_cli.execution import EventKind, Journal, StdoutJournal, StrategyEvent, StrategyRunner
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from tradeplans.execution import EventKind, Journal, StdoutJournal, StrategyEvent, StrategyRunner
+from tradeplans.strategy.loader import YamlDocumentLoader
 
 
 PLAN = """
@@ -98,7 +98,7 @@ class JournalTests(unittest.TestCase):
             journal.append(event())
 
     def test_diagnostic_journal_cannot_authorize_order_submission(self):
-        from schwab_cli.tradeplans.core import Buy, OrderKind, OrderSpec, TimeInForce
+        from tradeplans.strategy.core import Buy, OrderKind, OrderSpec, TimeInForce
         stream = io.StringIO()
         factory = Mock()
         runner = StrategyRunner(self.strategy, journal=StdoutJournal(stream), order_factory=factory)

@@ -3,9 +3,9 @@
 import unittest
 from unittest.mock import Mock
 
-from schwab_cli.execution import Journal, StrategyRunner
-from schwab_cli.tradeplans.core import Cancel, Order, OrderStatus, OrderOutcome
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from tradeplans.execution import Journal, StrategyRunner
+from tradeplans.strategy.core import Cancel, Order, OrderStatus, OrderOutcome
+from tradeplans.strategy.loader import YamlDocumentLoader
 
 
 PLAN = """

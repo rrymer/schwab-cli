@@ -8,9 +8,10 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from schwab_cli import conf, database
-from schwab_cli.cli import main
-from schwab_cli.store import PositionStore
+from tradeplans import conf
+from tradeplans.store import database
+from tradeplans.cli.dispatcher import main
+from tradeplans.store.positions import PositionStore
 from tests.helpers import position
 
 

@@ -497,7 +497,7 @@ wheels = [
 ]
 
 [[package]]
-name = "schwab-local-cli"
+name = "tradeplans"
 version = "0.1.0"
 source = { editable = "." }
 dependencies = [

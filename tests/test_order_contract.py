@@ -2,9 +2,9 @@
 import unittest
 from unittest.mock import Mock
 
-from schwab_cli.execution.state import Journal, EventKind, StrategyEvent
+from tradeplans.execution.state import Journal, EventKind, StrategyEvent
 
-from schwab_cli.tradeplans.core import Order, OrderStatus
+from tradeplans.strategy.core import Order, OrderStatus
 
 
 class StatusOrder(Order):

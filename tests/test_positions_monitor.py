@@ -4,9 +4,10 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
-from schwab_cli import positions, monitor
-from schwab_cli.store import PositionStore
-from schwab_cli import store
+from tradeplans.portfolio import positions
+from tradeplans.monitoring import positions as monitor
+from tradeplans.store.positions import PositionStore
+from tradeplans.store import positions as store
 from tests.helpers import position, snapshot
 
 

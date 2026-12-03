@@ -3,7 +3,7 @@ import unittest
 from unittest.mock import patch
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit, parse_qs
-from schwab_cli import api
+from tradeplans.brokers.schwab import api
 from tests.helpers import response
 
 
