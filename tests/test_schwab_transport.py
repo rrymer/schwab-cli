@@ -20,7 +20,8 @@ class TransportTests(unittest.TestCase):
         self.url = t.BASE_URL + "/accounts/FAKE%2FHASH/orders"
 
     def respond(self, status, *, location=None, body=b""):
-        response = MagicMock(wraps=io.BytesIO(body))
+        response = MagicMock()
+        response.read.return_value = body
         response.getcode.return_value = status
         response.headers = {} if location is None else {"Location": location}
         self.opener.open.return_value.__enter__.return_value = response
