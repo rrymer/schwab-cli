@@ -163,7 +163,7 @@ class StrategyRunner:
         else:
             raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
 
-    def build_order(self, action: Trade | Cancel) -> Any:
+    def resolve_instruction(self, action: Trade | Cancel) -> OrderInstruction:
         """Resolve immutable strategy intent and delegate to the selected broker.
 
         No dynamic imports or direct broker calls occur here. The injected
@@ -173,11 +173,6 @@ class StrategyRunner:
         """
         if not isinstance(action, (Trade, Cancel)):
             raise TypeError("build_order requires Trade or Cancel")
-        if self.order_factory is None:
-            raise NotImplementedError(
-                f"Cannot execute {action.verb}: SQLite reservations, repeat "
-                "eligibility and broker reconciliation are not implemented"
-            )
         position = self.strategy.positions.get(action.target)
         if position is None:
             raise ValueError(f"Undeclared order target: {action.target!r}")
@@ -214,6 +209,15 @@ class StrategyRunner:
                 price_effect=action.order.price_effect,
             )
 
+        return request
+
+    def build_order(self, action: Trade | Cancel) -> Any:
+        if self.order_factory is None:
+            raise NotImplementedError(
+                f"Cannot execute {action.verb}: SQLite reservations, repeat "
+                "eligibility and broker reconciliation are not implemented"
+            )
+        request = self.resolve_instruction(action)
         if self.journal is None:
             raise RuntimeError("Cannot construct an order without an execution journal")
         order = self.order_factory(request, self.journal)

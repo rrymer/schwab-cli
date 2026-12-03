@@ -25,6 +25,13 @@ def build_parser() -> argparse.ArgumentParser:
     db_backup.add_argument("destination", nargs="?", help="Destination file or directory")
     db_backup.add_argument("--source", help="Source database path; defaults to DB_PATH")
 
+    tail = db_commands.add_parser("tail", help="Read or follow strategy journal events as JSON lines")
+    tail.add_argument("instance_id", help="Strategy instance identifier")
+    tail.add_argument("--source", help="SQLite database path (default: configured DB_PATH)")
+    tail.add_argument("--lines", "-n", type=int, default=20, help="Number of recent events (default: 20)")
+    tail.add_argument("--follow", "-f", action="store_true", help="Follow new committed events")
+    tail.add_argument("--interval", type=float, default=1.0, help="Follow polling interval")
+
     auth = commands.add_parser("auth", help="Manage Schwab authorization")
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     auth_commands.add_parser("login", help="Authorize interactively")
@@ -184,6 +191,8 @@ def build_parser() -> argparse.ArgumentParser:
     strategy_run.add_argument("--once", action="store_true", help="Perform a single update")
     strategy_run.add_argument("--dashboard", action="store_true", help="Display account dashboard alongside strategy updates")
     strategy_run.add_argument("--dashboard-interval", type=float, default=conf.POSITION_POLL_SECONDS, help="Dashboard refresh interval in seconds")
-    strategy_run.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
+    mode = strategy_run.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Simulate immediate fills with stdout journal; no broker writes")
+    mode.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
 
     return parser

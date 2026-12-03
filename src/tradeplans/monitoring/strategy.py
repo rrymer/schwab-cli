@@ -49,7 +49,7 @@ def observe_step(
     return PlanObservation(strategy.id, name, False, "", None)
 
 
-def schwab_snapshot(strategy: Strategy) -> dict[str, float | bool]:
+def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int] | None = None) -> dict[str, float | bool]:
     """Conservative read-only adapter for supported quote and equity holdings.
 
     This account-level snapshot is NOT plan ownership reconciliation. It must
@@ -63,6 +63,15 @@ def schwab_snapshot(strategy: Strategy) -> dict[str, float | bool]:
         name for step in strategy.steps.values()
         for rule in step.rules for name in rule.condition.references()
     }
+    if simulated_positions is not None:
+        for step in strategy.steps.values():
+            for rule in step.rules:
+                for action in rule.actions:
+                    order = getattr(action, "order", None)
+                    for field in ("limit_price", "stop_price"):
+                        expr = getattr(order, field, None)
+                        if expr is not None:
+                            refs.update(expr.references())
     streams = {stream.alias: stream for stream in strategy.streams}
     result: dict[str, float | bool] = {}
     quote_requests: dict[str, tuple[str, str]] = {}
@@ -74,6 +83,12 @@ def schwab_snapshot(strategy: Strategy) -> dict[str, float | bool]:
                 raise PlanConditionError(f"Position reference must include an attribute: {ref}")
             _, alias, attr = parts
             position = strategy.positions.get(alias)
+            if simulated_positions is not None:
+                if position is None or attr not in ("quantity", "is_flat"):
+                    raise PlanConditionError(f"Unsupported simulated position reference: {ref}")
+                qty = simulated_positions.get(alias, 0)
+                result[ref] = qty if attr == "quantity" else qty == 0
+                continue
             if not isinstance(position, EquityPosition):
                 raise PlanConditionError(
                     f"Live preview supports only equity positions: {ref}"

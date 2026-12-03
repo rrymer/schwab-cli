@@ -1,6 +1,10 @@
 """Strategy authoring and diagnostic execution commands."""
 import argparse
 import json
+import sys
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
 
 from tradeplans.cli.errors import CommandError
 from tradeplans.cli.tasks import Task, TaskGroup
@@ -27,6 +31,21 @@ class DiagnosticRunner(StrategyRunner):
 def run_task(args: argparse.Namespace) -> Task:
     if args.submit:
         raise CommandError("Live strategy execution is not enabled")
+    if args.dry_run:
+        from tradeplans.execution.simulation import SimulatedRunner
+        from tradeplans.execution.state import StdoutJournal, EventKind
+        from tradeplans.execution.startup import RecoveredInstance
+        from tradeplans.strategy.loader import YamlDocumentLoader
+        source = Path(args.path).expanduser().read_bytes()
+        if Path(args.path).suffix.lower() not in (".yaml", ".yml"):
+            raise CommandError("Dry run requires a YAML strategy")
+        plan = YamlDocumentLoader().load(source.decode("utf-8"))
+        journal = StdoutJournal()
+        identity = RecoveredInstance(str(uuid4()), sha256(source).hexdigest(), plan.entry.key, 0)
+        runner = SimulatedRunner(plan, poll_seconds=args.interval, journal=journal, rule_recovery=identity)
+        runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"simulated": True, "plan": plan.id})
+        print("DRY RUN: immediate synthetic fills; starts flat, no live orders or database journal.", file=sys.stderr)
+        return Task(lambda: runner.update() or args.once, args.interval)
     plan = get_loader(args.path).load()
     runner = DiagnosticRunner(plan, poll_seconds=args.interval)
     print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "
@@ -47,6 +66,8 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
     if args.submit:
         raise CommandError("Live strategy execution is not enabled")
     if args.dashboard:
+        if args.dry_run:
+            raise CommandError("--dry-run emits JSON lines; use dashboard separately for actual account positions")
         from tradeplans.cli.commands.dashboard import companion_task
         companion = companion_task(interval=args.dashboard_interval, once=args.once)
         primary = primary if primary is not None else run_task(args)

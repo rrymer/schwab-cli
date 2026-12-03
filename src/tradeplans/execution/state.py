@@ -30,6 +30,7 @@ class EventKind(str, Enum):
     STEP_ADVANCED = "STEP_ADVANCED"
     RUN_SUSPENDED = "RUN_SUSPENDED"
     LOG_EMITTED = "LOG_EMITTED"
+    SIMULATED_ORDER = "SIMULATED_ORDER"
 
 
 @dataclass(frozen=True, kw_only=True)

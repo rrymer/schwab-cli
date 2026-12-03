@@ -40,6 +40,10 @@ def dispatch(args: argparse.Namespace) -> int:
 
 def build_task(args: argparse.Namespace):
     """Convert supported monitoring commands to finite cooperative tasks."""
+    if args.command == "db" and args.db_command == "tail":
+        from tradeplans.store.journal_reader import tail_task
+        return tail_task(args.instance_id, path=args.source, lines=args.lines,
+                         follow=args.follow, interval=args.interval)
     if args.command == "dashboard":
         return dashboard.build_task(args)
     if args.command == "strategy" and args.strategy_command == "run":
@@ -62,6 +66,7 @@ def build_task(args: argparse.Namespace):
 
 def _is_task(args):
     return (args.command in ("monitor", "dashboard")
+            or (args.command == "db" and args.db_command == "tail")
             or (args.command == "positions" and args.positions_command == "monitor")
             or (args.command == "strategy" and args.strategy_command == "run"))
 
@@ -77,6 +82,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "strategy" and args.strategy_command == "run" and args.submit:
             raise CommandError("Live strategy execution is not enabled")
+        if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard:
+            raise CommandError("--dry-run and --dashboard cannot share JSON output")
         if args.command not in ("init", "strategy") or _is_task(args):
             conf.ensure_config_file()
         if args.command == "strategy" and args.strategy_command == "run":

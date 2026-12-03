@@ -21,6 +21,11 @@ def run(args: argparse.Namespace) -> int:
             print(f"Database schema version: {version}")
         elif args.db_command == "schema":
             print(database.schema_sql(), end="")
+        elif args.db_command == "tail":
+            from tradeplans.store.journal_reader import tail_task
+            from tradeplans.cli.tasks import TaskGroup
+            TaskGroup([tail_task(args.instance_id, path=args.source, lines=args.lines,
+                                 follow=args.follow, interval=args.interval)]).run()
         elif args.db_command == "backup":
             print(f"Backup created: {database.backup(args.destination, source=args.source)}")
         return 0
