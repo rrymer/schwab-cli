@@ -4,7 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from schwab_cli.execution import Journal, StrategyRunner
-from schwab_cli.tradeplans.core import Cancel, Order, OrderStatus
+from schwab_cli.tradeplans.core import Cancel, Order, OrderStatus, OrderOutcome
 from schwab_cli.tradeplans.loader import YamlDocumentLoader
 
 
@@ -91,7 +91,7 @@ class OrderProcessingTests(unittest.TestCase):
     def test_reservation_precedes_broker_and_full_fill(self):
         order = FakeOrder(["WORKING", "FILLED"])
         runner = self.runner(order)
-        self.assertTrue(runner.process_order(self.action))
+        self.assertIs(runner.process_order(self.action), OrderOutcome.SUCCEEDED)
         self.assertEqual(order.events, [
             "reserve", "submit",
             "get_status", ("record", OrderStatus.WORKING), "wait",
@@ -101,14 +101,14 @@ class OrderProcessingTests(unittest.TestCase):
 
     def test_partial_fill_is_observed_before_complete_fill(self):
         order = FakeOrder(["PARTIALLY_FILLED", "FILLED"])
-        self.assertTrue(self.runner(order).process_order(self.action))
+        self.assertIs(self.runner(order).process_order(self.action), OrderOutcome.SUCCEEDED)
         self.assertIn(("record", OrderStatus.PARTIALLY_FILLED), order.events)
         self.assertEqual(order.events[-1], "filled")
 
-    def test_rejected_order_returns_false(self):
+    def test_rejected_order_returns_outcome(self):
         order = FakeOrder(["REJECTED"])
         runner = self.runner(order)
-        self.assertFalse(runner.process_order(self.action))
+        self.assertIs(runner.process_order(self.action), OrderOutcome.REJECTED)
         self.assertEqual(order.events[-1], "rejected")
         self.assertFalse(runner.suspended)
 
@@ -125,7 +125,7 @@ class OrderProcessingTests(unittest.TestCase):
         action = Cancel(target="shares")
         order = FakeOrder(["PENDING_CANCEL", "CANCELED"])
         runner = self.runner(order)
-        self.assertTrue(runner.process_order(action))
+        self.assertIs(runner.process_order(action), OrderOutcome.SUCCEEDED)
         self.assertEqual(order.events, [
             "reserve", "submit",
             "get_status", ("record", OrderStatus.PENDING_CANCEL), "wait",
@@ -139,15 +139,43 @@ class OrderProcessingTests(unittest.TestCase):
             with self.subTest(status=status):
                 order = FakeOrder([status])
                 runner = self.runner(order)
-                self.assertFalse(runner.process_order(action))
+                self.assertIs(runner.process_order(action), OrderOutcome.ALREADY_FILLED if status == "FILLED" else OrderOutcome.EXPIRED)
                 self.assertEqual(order.events[-1], final_event)
                 self.assertFalse(runner.suspended)
 
     def test_cancel_rejection_is_not_success(self):
         action = Cancel(target="shares")
         order = FakeOrder(["REJECTED"])
-        self.assertFalse(self.runner(order).process_order(action))
+        self.assertIs(self.runner(order).process_order(action), OrderOutcome.REJECTED)
         self.assertEqual(order.events[-1], "rejected")
+
+    def test_failure_policy_controls_remaining_actions(self):
+        for policy in ("accept", "suspend"):
+            with self.subTest(policy=policy):
+                plan = PLAN.replace(
+                    "- {action: BUY, target: shares, sizing: 1,\n               order: {type: MARKET, tif: DAY}}",
+                    f"- {{action: CANCEL, target: shares, on_failure: {policy}}}\n"
+                    "            - {action: ADVANCE}",
+                )
+                strategy = YamlDocumentLoader().load(plan)
+                order = FakeOrder(["FILLED"])
+                order._action = strategy.entry.rules[0].actions[0]
+                runner = StrategyRunner(strategy, order_factory=lambda *_: order,
+                                        journal=order.journal)
+                runner.update({})
+                self.assertEqual(runner.suspended, policy == "suspend")
+                self.assertEqual(runner.active_step_key, "start" if policy == "suspend" else "done")
+
+    def test_accept_does_not_override_uncertainty(self):
+        plan = PLAN.replace("sizing: 1,", "sizing: 1, on_failure: accept,")
+        strategy = YamlDocumentLoader().load(plan)
+        order = FakeOrder([], fail_submit=True)
+        order._action = strategy.entry.rules[0].actions[0]
+        runner = StrategyRunner(strategy, order_factory=lambda *_: order,
+                                journal=order.journal)
+        with self.assertRaises(TimeoutError):
+            runner.update({})
+        self.assertTrue(runner.suspended)
 
     def test_submission_uncertainty_suspends_without_retry(self):
         order = FakeOrder([], fail_submit=True)
