@@ -380,6 +380,11 @@ class SQLiteJournal(ReservationJournal):
             pending = self._pending(db)
             reservation = None
             if pending is not None:
+                if pending["order_id"] is not None and not db.execute(
+                    "SELECT 1 FROM broker_order_link WHERE account_key=? AND order_id=? AND instance_id=? AND invocation_id=?",
+                    (self.account_key, pending["order_id"], self.instance_id, pending["invocation_id"]),
+                ).fetchone():
+                    raise JournalError("Reservation has no matching broker link")
                 reservation = ReservedOrder(pending["invocation_id"], pending["step_key"],
                                             pending["action_path"], pending["action"], pending["target"],
                                             json.loads(pending["payload_json"]), pending["order_id"])

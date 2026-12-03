@@ -111,9 +111,10 @@ class StrategyRunnerStartup:
             raise StartupReconciliationError("Broker preflight failed: " + "; ".join(discrepancies))
         self.journal.activate(strategy.entry.key, plan_id=strategy.id,
                               terminal_steps=tuple(key for key, step in strategy.steps.items() if step.is_terminal))
-        return self.resume(instance_id, strategy=strategy, definition_hash=definition_hash,
-                           observations=observations, evaluator=evaluator,
-                           order_factory=order_factory, event_journal=event_journal)
+        runner = StrategyRunner(strategy, observations=observations, evaluator=evaluator,
+                                order_factory=order_factory, journal=event_journal)
+        runner.initialize_execution(instance_id=instance_id, definition_hash=definition_hash)
+        return runner
 
     def resume(
         self,
@@ -149,6 +150,8 @@ class StrategyRunnerStartup:
             raise StartupReconciliationError(
                 f"Unknown persisted active step: {recovered.active_step_key!r}"
             )
+        if getattr(self.journal, "durable", False) is True and event_journal is not self.journal:
+            raise StartupReconciliationError("Durable recovery requires the same acquired event journal")
         pending = recovered.pending_order
         active_rule = None
         action_index = None
@@ -169,6 +172,8 @@ class StrategyRunnerStartup:
             if not 0 <= rule_index < len(rules):
                 raise StartupReconciliationError("Invalid active rule")
             active_rule = rules[rule_index]
+            if recovered.incomplete_rule not in recovered.invoked_rules or recovered.incomplete_rule in recovered.rearmed_rules:
+                raise StartupReconciliationError("Inconsistent active rule eligibility")
             prefix = f"{step_key}/rule[{rule_index}]/"
             match = re.fullmatch(r"action\[(\d+)\]", pending.action_path.removeprefix(prefix))
             if not pending.action_path.startswith(prefix) or match is None:
@@ -183,6 +188,8 @@ class StrategyRunnerStartup:
             if (not isinstance(order, Order) or order.journal is not event_journal
                     or order.source_action is not action or not order.is_restored):
                 raise StartupReconciliationError("Invalid restored order")
+        elif pending is not None:
+            raise StartupReconciliationError("Unexpected pending reservation")
         elif recovered.incomplete_rule is not None:
             raise StartupReconciliationError("Incomplete rule invocation without unresolved order requires explicit recovery")
         discrepancies = tuple(self.broker.reconcile(recovered))

@@ -84,11 +84,11 @@ class StrategyRunner:
         self._invoked_rules.update(invoked_rules)
         self._rearmed_rules.update(rearmed_rules)
         for step_key, index in self._invoked_rules | self._rearmed_rules:
-            if step_key not in strategy.steps or not 0 <= index < len(strategy.steps[step_key].rules):
+            if step_key not in self.strategy.steps or not 0 <= index < len(self.strategy.steps[step_key].rules):
                 raise ValueError("Recovered rule is absent from pinned definition")
         if not self._rearmed_rules <= self._invoked_rules:
             raise ValueError("Recovered rearming lacks invocation")
-        if any(strategy.steps[s].rules[i].repeat is not Repeat.ON_FALSE
+        if any(self.strategy.steps[s].rules[i].repeat is not Repeat.ON_FALSE
                for s, i in self._rearmed_rules):
             raise ValueError("Recovered rearming conflicts with repeat policy")
 
@@ -165,7 +165,7 @@ class StrategyRunner:
     def act(self, action: Action) -> None:
         """Dispatch an action; keep order handling out of the strategy loop."""
         if isinstance(action, (Trade, Cancel)):
-            outcome = self.process_order(action)
+            outcome = self.process_order(self.build_order(action)) if self.active_order is not None else self.process_order(action)
             if not outcome.succeeded:
                 reason = f"{action.verb} {action.target}: {outcome.value}"
                 if action.on_failure is OnFailure.SUSPEND:
@@ -270,9 +270,10 @@ class StrategyRunner:
                 "Diagnostic journal cannot authorize order submission; "
                 "configure a durable SQLite journal"
             )
+        source_action = action.source_action if isinstance(action, Order) else action
         try:
             order = action if isinstance(action, Order) else self.build_order(action)
-            action = order.source_action if isinstance(action, Order) else action
+            action = source_action
             if order.journal is not self.journal:
                 raise ValueError("Order journal differs from runner")
             if not order.is_restored:
@@ -306,7 +307,7 @@ class StrategyRunner:
                     raise RuntimeError(f"Unrecognized order status: {status!r}")
                 self.wait()
         except Exception as exc:
-            self.suspend(f"Unresolved {action.verb} {action.target}: {exc}")
+            self.suspend(f"Unresolved {source_action.verb} {source_action.target}: {exc}")
             raise
 
 

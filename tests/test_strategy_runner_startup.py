@@ -51,34 +51,31 @@ class StartupTests(unittest.TestCase):
             "instance-1", strategy=self.strategy, definition_hash=definition_hash
         )
 
-    def test_start_delegates_to_resume_with_all_dependencies(self):
-        observations = Mock()
-        evaluator = Mock()
-        factory = Mock()
-        event_journal = Mock()
-        runner = self.startup.start(
-            "instance-1",
-            strategy=self.strategy,
-            definition_hash="hash-1",
-            observations=observations,
-            evaluator=evaluator,
-            order_factory=factory,
-            event_journal=event_journal,
-        )
-        self.assertEqual(runner.active_step_key, "manage")
+    def test_start_creates_new_instance_with_dependencies(self):
+        observations, evaluator, factory = Mock(), Mock(), Mock()
+        self.journal.instance_id = "instance-1"
+        self.journal.definition_hash = "hash-1"
+        self.journal.durable = True
+        self.journal.recover.return_value = None
+        runner = self.startup.start("instance-1", strategy=self.strategy,
+            definition_hash="hash-1", observations=observations, evaluator=evaluator,
+            order_factory=factory, event_journal=self.journal)
+        self.assertEqual(runner.active_step_key, "enter")
         self.assertIs(runner._observation_source, observations)
         self.assertIs(runner.evaluator, evaluator)
         self.assertIs(runner.order_factory, factory)
-        self.assertIs(runner.journal, event_journal)
-        self.journal.recover.assert_called_once_with("instance-1")
-        self.broker.reconcile.assert_called_once_with(self.record)
+        self.assertIs(runner.journal, self.journal)
+        self.journal.activate.assert_called_once()
+        self.broker.reconcile.assert_called_once()
 
-    def test_start_cannot_implicitly_activate_new_instance(self):
-        self.journal.recover.return_value = None
-        with self.assertRaisesRegex(StartupReconciliationError, "cannot resume"):
-            self.startup.start(
-                "instance-1", strategy=self.strategy, definition_hash="hash-1"
-            )
+    def test_start_rejects_existing_instance(self):
+        self.journal.instance_id = "instance-1"
+        self.journal.definition_hash = "hash-1"
+        self.journal.durable = True
+        with self.assertRaisesRegex(StartupReconciliationError, "already exists"):
+            self.startup.start("instance-1", strategy=self.strategy,
+                definition_hash="hash-1", event_journal=self.journal)
+        self.journal.activate.assert_not_called()
         self.broker.reconcile.assert_not_called()
 
     def test_restores_active_step_from_journal_not_entry(self):
