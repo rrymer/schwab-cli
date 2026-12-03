@@ -694,3 +694,7 @@ The loader safely parses, compiles and validates the finite plan graph.
 No strategy orders are submitted, and `--plan ... --submit` is rejected until
 execution safeguards and durable reconciliation are implemented. See
 [TradePlan loading](docs/tradeplan-loading.md) for the current supported subset.
+
+### Terminal dashboard
+
+`tradeplans dashboard` displays positions and funds every configured `POSITION_POLL_SECONDS` (15 seconds by default). Use `--once`, `--interval`, `--include-ids`, `--technicals`, or `--in-place` to customize it. `tradeplans strategy run plan.yaml --dashboard` attaches the same dashboard to a diagnostic strategy run, with a separate `--dashboard-interval`. The companion stops when the strategy finishes and does not clear strategy output.

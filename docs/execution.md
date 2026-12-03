@@ -518,22 +518,17 @@ tests mock HTTP and authentication; no live writes are used for verification.
 ### Cooperative CLI task dispatch
 
 ```bash
-tradeplans group positions monitor --interval 15 --next monitor alert --symbol SPY --above 500 --stdout --interval 5
+tradeplans dashboard --interval 15
+tradeplans strategy run plan.yaml --dashboard --dashboard-interval 15
 ```
 
-Each monitor returns a finite update callable and polling interval. A True
-result retires that task; False schedules its next update after the interval.
-The main dispatcher runs due updates sequentially using monotonic time and
-sleeps only until the next due task. Single monitor commands use the same
-scheduler. Legacy Python monitor functions and direct command dispatch remain
-compatible. Grouped commands must all be monitors; --in-place is incompatible
-with multiple tasks. Ctrl-C stops the group. An unhandled task error stops the
-group without retrying. HTTP and notification I/O remain synchronous.
-
-This does not convert StrategyRunner.process_order into a finite continuation.
-Do not schedule live strategy execution until the blocking order loop,
-durable eligibility, ownership reconciliation and startup gates are addressed.
+The internal TaskGroup schedules finite updates using monotonic time. The
+dashboard is a companion to strategy run and stops when the strategy ends.
+There is no public group command. Standalone dashboard supports --once,
+--include-ids, --technicals and --in-place. The companion uses append-only
+output so it does not erase strategy logs. Ctrl-C or unhandled failures stop
+the loop. HTTP remains synchronous.
 
 ### Diagnostic strategy run
 
-`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations are read-only account/quote snapshots, not ownership evidence. `--submit` is rejected before any task is dispatched. A diagnostic runner may be combined with monitors using `group ... --next strategy run plan.yaml`. Live startup, durable replay and nonblocking order continuation remain outstanding.
+`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations are read-only account/quote snapshots, not ownership evidence. `--submit` is rejected before any task is dispatched. A diagnostic runner may display the account dashboard using `--dashboard`. Live startup, durable replay and nonblocking order continuation remain outstanding.

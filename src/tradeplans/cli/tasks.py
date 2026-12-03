@@ -26,7 +26,7 @@ class TaskGroup:
     catch-up bursts. Errors propagate and stop the group. No task retries.
     """
 
-    def __init__(self, tasks: Iterable[Task], *, clock=None, sleep=None):
+    def __init__(self, tasks: Iterable[Task], *, clock=None, sleep=None, until: Task | None = None):
         self._clock = clock if clock is not None else time.monotonic
         self._sleep = sleep if sleep is not None else time.sleep
         self._pending = [(task, float("-inf")) for task in tasks]
@@ -34,6 +34,9 @@ class TaskGroup:
             raise TypeError("Expected Task instances")
         if len({id(task) for task, _ in self._pending}) != len(self._pending):
             raise ValueError("A task cannot be scheduled twice")
+        if until is not None and not any(task is until for task, _ in self._pending):
+            raise ValueError("Completion task must belong to the group")
+        self._until = until
         self._failed = False
 
     @property
@@ -52,6 +55,9 @@ class TaskGroup:
                 if type(done) is not bool:
                     raise TypeError("Task update must return a bool")
                 self._pending = [(t, d) for t, d in self._pending if t is not task]
+                if done and task is self._until:
+                    self._pending.clear()
+                    return True
                 if not done:
                     self._pending.append((task, self._clock() + task.interval))
         except BaseException:

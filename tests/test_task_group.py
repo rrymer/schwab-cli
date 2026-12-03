@@ -52,25 +52,22 @@ class TaskGroupTests(unittest.TestCase):
         failure.assert_called_once()
         next_task.assert_not_called()
 
-    def test_cli_dispatches_multiple_monitor_tasks(self):
-        first, second = Mock(return_value=True), Mock(return_value=True)
-        with (patch("tradeplans.conf.ensure_config_file") as config,
-              patch("tradeplans.cli.dispatcher.build_task",
-                    side_effect=[Task(first, 1), Task(second, 2)]) as build):
-            self.assertEqual(main(["group", "positions", "monitor", "--once", "--next",
-                                   "monitor", "alert", "--symbol", "SPY", "--above",
-                                   "500", "--stdout", "--once"]), 0)
-        config.assert_called_once()
-        self.assertEqual(build.call_count, 2)
-        first.assert_called_once()
-        second.assert_called_once()
+    def test_companion_stops_when_primary_finishes(self):
+        now = [0.0]
+        companion = Mock(return_value=False)
+        primary = Mock(side_effect=[False, True])
+        task = Task(primary, 5)
+        group = TaskGroup([Task(companion, 15), task], until=task,
+                          clock=lambda: now[0], sleep=lambda delay: now.__setitem__(0, now[0] + delay))
+        group.run()
+        self.assertEqual(primary.call_count, 2)
+        companion.assert_called_once()
+        self.assertEqual(group.pending, 0)
+        self.assertEqual(now[0], 5)
 
-    def test_group_rejects_mutating_commands_before_dispatch(self):
-        with patch("tradeplans.cli.dispatcher.build_task") as build:
-            with self.assertRaises(SystemExit):
-                main(["group", "positions", "monitor", "--next", "positions",
-                      "add", "SPY", "BUY", "1", "--submit"])
-        build.assert_not_called()
+    def test_group_is_not_public_command(self):
+        with self.assertRaises(SystemExit):
+            main(["group", "positions", "monitor"])
 
     def test_invalid_intervals(self):
         for interval in (0, -1, float("nan"), float("inf"), True):

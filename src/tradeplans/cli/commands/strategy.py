@@ -42,6 +42,20 @@ def run_task(args: argparse.Namespace) -> Task:
     return Task(update, args.interval)
 
 
+def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
+    """Dashboard is a companion task, never an independent process lifetime."""
+    if args.submit:
+        raise CommandError("Live strategy execution is not enabled")
+    if args.dashboard:
+        from tradeplans.cli.commands.dashboard import companion_task
+        companion = companion_task(interval=args.dashboard_interval, once=args.once)
+        primary = primary if primary is not None else run_task(args)
+        # Initial dashboard snapshot even for --once / terminal plans.
+        TaskGroup([companion, primary], until=primary).run()
+    else:
+        TaskGroup([primary if primary is not None else run_task(args)]).run()
+
+
 def run(args: argparse.Namespace) -> int:
     if args.strategy_command == "init":
         target = initialize_strategy(args.path)
@@ -49,6 +63,6 @@ def run(args: argparse.Namespace) -> int:
         print("Edit the example values before use. No strategy instance activated.")
         return 0
     if args.strategy_command == "run":
-        TaskGroup([run_task(args)]).run()
+        run_group(args)
         return 0
     raise CommandError("Unknown strategy command")

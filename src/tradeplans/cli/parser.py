@@ -101,6 +101,12 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fetch one snapshot instead of continuous monitoring",
     )
+    dashboard = commands.add_parser("dashboard", help="Monitor account positions and funds")
+    dashboard.add_argument("--interval", type=float, default=conf.POSITION_POLL_SECONDS, help=f"Polling interval in seconds (default: {conf.POSITION_POLL_SECONDS:g})")
+    dashboard.add_argument("--once", action="store_true", help="Display one snapshot")
+    dashboard.add_argument("--include-ids", action="store_true", help="Show position UUIDs")
+    dashboard.add_argument("--technicals", action="store_true", help="Include technical indicators")
+    dashboard.add_argument("--in-place", action="store_true", help="Clear and redraw terminal")
     monitor_group = commands.add_parser("monitor", help="Monitoring services and alerts")
     monitor_commands = monitor_group.add_subparsers(dest="monitor_command", required=True)
     monitor_plan = monitor_commands.add_parser(
@@ -176,6 +182,8 @@ def build_parser() -> argparse.ArgumentParser:
     strategy_run.add_argument("path", help="Strategy YAML file")
     strategy_run.add_argument("--interval", type=float, default=5.0, help="Seconds between updates (default: 5)")
     strategy_run.add_argument("--once", action="store_true", help="Perform a single update")
+    strategy_run.add_argument("--dashboard", action="store_true", help="Display account dashboard alongside strategy updates")
+    strategy_run.add_argument("--dashboard-interval", type=float, default=conf.POSITION_POLL_SECONDS, help="Dashboard refresh interval in seconds")
     strategy_run.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
 
     return parser
