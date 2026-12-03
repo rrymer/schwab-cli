@@ -91,9 +91,11 @@ def _validate_v2(db: sqlite3.Connection) -> None:
                 wanted = [tuple(r) for r in expected.execute(f"PRAGMA {pragma}({name})")]
                 if actual != wanted:
                     raise DatabaseError(f"Unexpected {name} schema")
+        def normalize(value: str) -> str:
+            return "".join(value.split()).lower().replace("ifnotexists", "")
+
         for name, ddl in expected.execute("SELECT name, sql FROM sqlite_master WHERE sql IS NOT NULL"):
             actual = db.execute("SELECT sql FROM sqlite_master WHERE name=?", (name,)).fetchone()[0]
-            normalize = lambda value: "".join(value.split()).lower().replace("ifnotexists", "")
             if normalize(actual) != normalize(ddl):
                 raise DatabaseError(f"Unexpected {name} definition")
 
