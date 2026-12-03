@@ -80,6 +80,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     from tradeplans.store.database import DatabaseError
     from sqlite3 import Error as SQLiteError
     try:
+        if args.command == "strategy" and args.strategy_command == "run":
+            if args.list_runs:
+                return strategy.list_runs(args)
+            if args.plan_path is not None:
+                raise CommandError("--plan requires --list; supply YAML as positional argument to run")
+            if args.path is None:
+                raise CommandError("Strategy YAML path required")
         if args.command == "strategy" and args.strategy_command == "run" and args.submit:
             raise CommandError("Live strategy execution is not enabled")
         if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard and not args.journal:

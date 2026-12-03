@@ -149,13 +149,14 @@ class SQLiteJournal(ReservationJournal):
                     _json(dict(event.data))))
         return replace(event, sequence=sequence)
 
-    def activate(self, entry_step: str) -> StrategyEvent:
+    def activate(self, entry_step: str, *, plan_id: str | None = None) -> StrategyEvent:
         """Explicit creation only; existing identities cannot be reactivated."""
         if not isinstance(entry_step, str) or not entry_step.strip():
             raise ValueError("Entry step required")
         event = StrategyEvent(kind=EventKind.PLAN_VERSION_ACTIVATED,
                               instance_id=self.instance_id, definition_hash=self.definition_hash,
-                              step_key=entry_step)
+                              step_key=entry_step,
+                              data={"plan": plan_id} if plan_id is not None else {})
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM strategy_instance WHERE instance_id=?",
                           (self.instance_id,)).fetchone():
