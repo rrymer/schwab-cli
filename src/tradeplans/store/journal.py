@@ -19,6 +19,7 @@ from tradeplans.execution.broker import ExecutionContext, ReservationJournal
 from tradeplans.execution.order import OrderInstruction
 from tradeplans.execution.startup import RecoveredInstance
 from tradeplans.execution.state import EventKind, StrategyEvent
+from tradeplans.execution.rule_state import RULE_EVENTS, RuleState
 from tradeplans.strategy.core import EquityPosition, OptionsPosition, LegSide
 from . import database
 
@@ -292,6 +293,15 @@ class SQLiteJournal(ReservationJournal):
                 DO UPDATE SET filled_quantity=excluded.filled_quantity""",
                        (self.account_key, order_id, i, total))
 
+    def _rule_state(self, db):
+        state = RuleState()
+        for row in db.execute("SELECT kind,step_key,data_json FROM strategy_event WHERE instance_id=? ORDER BY sequence",
+                              (self.instance_id,)):
+            kind = EventKind(row["kind"])
+            if kind in RULE_EVENTS:
+                state.apply(kind, row["step_key"], json.loads(row["data_json"]))
+        return state
+
     def append(self, event: StrategyEvent) -> StrategyEvent:
         self._check_event(event)
         if event.kind in (EventKind.ACTION_RESERVED, EventKind.PLAN_VERSION_ACTIVATED):
@@ -324,6 +334,15 @@ class SQLiteJournal(ReservationJournal):
                     if event.kind is EventKind.ACTION_RESOLVED:
                         db.execute("UPDATE action_invocation SET resolved=1 WHERE instance_id=? AND invocation_id=?",
                                    (self.instance_id, event.invocation_id))
+            elif event.kind in RULE_EVENTS:
+                if instance["suspended"] or self._pending(db):
+                    raise JournalError("Rule event blocked by suspension or unresolved order")
+                if event.kind is not EventKind.RULE_COMPLETED and event.step_key != instance["active_step_key"]:
+                    raise JournalError("Rule event belongs to inactive step")
+                try:
+                    self._rule_state(db).apply(event.kind, event.step_key, event.data)
+                except ValueError as exc:
+                    raise JournalError(str(exc)) from exc
             elif event.kind is EventKind.RUN_SUSPENDED:
                 db.execute("UPDATE strategy_instance SET suspended=1 WHERE instance_id=?", (self.instance_id,))
             elif event.kind is EventKind.STEP_ADVANCED:
@@ -350,8 +369,10 @@ class SQLiteJournal(ReservationJournal):
                 (instance_id,)))
             if instance["suspended"]:
                 raise JournalError("Instance is durably suspended")
+            rules = self._rule_state(db)
             return RecoveredInstance(instance_id, self.definition_hash,
-                                     instance["active_step_key"], last, unresolved)
+                                     instance["active_step_key"], last, unresolved,
+                                     tuple(sorted(rules.invoked)), tuple(sorted(rules.rearmed)), rules.active)
 
     def events(self) -> tuple[StrategyEvent, ...]:
         with self._transaction() as db:

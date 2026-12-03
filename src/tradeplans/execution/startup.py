@@ -30,6 +30,9 @@ class RecoveredInstance:
     active_step_key: str
     last_sequence: int
     unresolved_invocations: tuple[str, ...] = ()
+    invoked_rules: tuple[tuple[str, int], ...] = ()
+    rearmed_rules: tuple[tuple[str, int], ...] = ()
+    incomplete_rule: tuple[str, int] | None = None
 
     def __post_init__(self) -> None:
         if not self.instance_id or not self.definition_hash or not self.active_step_key:
@@ -135,6 +138,8 @@ class StrategyRunnerStartup:
                 "explicit reconciliation before resume: "
                 + ", ".join(recovered.unresolved_invocations)
             )
+        if recovered.incomplete_rule is not None:
+            raise StartupReconciliationError("Incomplete rule invocation requires explicit recovery")
         discrepancies = tuple(self.broker.reconcile(recovered))
         if discrepancies:
             raise StartupReconciliationError(
@@ -147,4 +152,5 @@ class StrategyRunnerStartup:
             order_factory=order_factory,
             journal=event_journal,
             active_step_key=recovered.active_step_key,
+            rule_recovery=recovered,
         )

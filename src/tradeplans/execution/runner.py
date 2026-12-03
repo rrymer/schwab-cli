@@ -18,7 +18,7 @@ from tradeplans.strategy.core import Action, Advance, Buy, Cancel, Close, Equity
 from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
-from tradeplans.execution.state import Journal, StrategyEvent, append_checked
+from tradeplans.execution.state import EventKind, Journal, StrategyEvent, append_checked
 
 
 class StrategyRunner:
@@ -40,6 +40,7 @@ class StrategyRunner:
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         journal: Journal | None = None,
         poll_seconds: float = 5.0,
+        rule_recovery=None,
     ) -> None:
         if not isinstance(strategy, Strategy):
             raise TypeError("strategy must be a Strategy")
@@ -58,11 +59,38 @@ class StrategyRunner:
         self.poll_seconds = float(poll_seconds)
         self.suspended = False
         self.suspend_reason: str | None = None
-        # Transient rule eligibility only. Startup must restore this from SQLite
-        # before any live broker submission can be enabled.
+        # Diagnostic runners are transient; startup restores durable eligibility.
         self._invoked_rules: set[tuple[str, int]] = set()
         self._rearmed_rules: set[tuple[str, int]] = set()
         self._context: Mapping[str, Any] | None = None
+        self._rule_recovery = rule_recovery
+        if rule_recovery is not None:
+            if rule_recovery.active_step_key != resolved_step or rule_recovery.incomplete_rule is not None:
+                raise ValueError("Cannot restore incomplete rule or mismatched step")
+            self._invoked_rules.update(rule_recovery.invoked_rules)
+            self._rearmed_rules.update(rule_recovery.rearmed_rules)
+            for step_key, index in self._invoked_rules | self._rearmed_rules:
+                if step_key not in strategy.steps or not 0 <= index < len(strategy.steps[step_key].rules):
+                    raise ValueError("Recovered rule is absent from pinned definition")
+            if not self._rearmed_rules <= self._invoked_rules:
+                raise ValueError("Recovered rearming lacks invocation")
+            if any(strategy.steps[s].rules[i].repeat is not Repeat.ON_FALSE
+                   for s, i in self._rearmed_rules):
+                raise ValueError("Recovered rearming conflicts with repeat policy")
+
+    def _record(self, kind, *, step_key=None, data=None):
+        if self._rule_recovery is None or self.journal is None:
+            return
+        self.emit_event(StrategyEvent(
+            kind=kind, instance_id=self._rule_recovery.instance_id,
+            definition_hash=self._rule_recovery.definition_hash,
+            step_key=step_key or self.active_step_key, data=data or {},
+        ))
+
+    def _record_rule(self, kind, key, rule):
+        self._record(kind, step_key=key[0],
+                     data={"rule_index": key[1], "repeat": rule.repeat.value})
+
 
     def emit_event(self, event: StrategyEvent) -> StrategyEvent:
         """Emit through the journal shared with concrete order handles."""
@@ -89,7 +117,7 @@ class StrategyRunner:
 
         ONCE disarms after its first invocation; ON_FALSE requires a new
         observed false before rearming; ALWAYS may run on every true sample.
-        These flags are currently in-memory only.
+        A recovered runner commits eligibility changes before applying them.
         """
         if self._context is None:
             raise RuntimeError("evaluate_rules requires an active update snapshot")
@@ -102,7 +130,9 @@ class StrategyRunner:
                 )
             key = (step.key, index)
             if not outcome:
-                if rule.repeat is Repeat.ON_FALSE and key in self._invoked_rules:
+                if (rule.repeat is Repeat.ON_FALSE and key in self._invoked_rules
+                        and key not in self._rearmed_rules):
+                    self._record_rule(EventKind.CONDITION_FALSE_OBSERVED, key, rule)
                     self._rearmed_rules.add(key)
                 continue
             eligible = (
@@ -115,7 +145,7 @@ class StrategyRunner:
         return first
 
     def get_actions(self, rule: Rule) -> tuple[Action, ...]:
-        """Return ordered definitions; repeat eligibility is not wired yet."""
+        """Return ordered action definitions."""
         return rule.actions
 
     def act(self, action: Action) -> None:
@@ -199,8 +229,11 @@ class StrategyRunner:
 
     def suspend(self, reason: str) -> None:
         """Block further strategy updates after an uncertain order outcome."""
+        already_suspended = self.suspended
         self.suspended = True
         self.suspend_reason = reason
+        if not already_suspended:
+            self._record(EventKind.RUN_SUSPENDED, data={"reason": reason})
         logging.getLogger(__name__).error("Strategy %s suspended: %s", self.strategy.id, reason)
 
     def process_order(self, action: Trade | Cancel) -> OrderOutcome:
@@ -268,6 +301,7 @@ class StrategyRunner:
             raise ValueError(f"Step {step.key!r} has no destination")
         if destination not in self.strategy.steps:
             raise ValueError(f"Unknown destination step: {destination!r}")
+        self._record(EventKind.STEP_ADVANCED, data={"destination": destination})
         self.active_step_key = destination
 
     def update(self, context: Mapping[str, Any] | None = None) -> bool:
@@ -297,6 +331,7 @@ class StrategyRunner:
                 rule_key = (step.key, next(
                     i for i, candidate in enumerate(step.rules) if candidate is rule
                 ))
+                self._record_rule(EventKind.RULE_INVOKED, rule_key, rule)
                 self._invoked_rules.add(rule_key)
                 self._rearmed_rules.discard(rule_key)
                 actions = self.get_actions(rule)
@@ -307,6 +342,15 @@ class StrategyRunner:
                         self.act(action)
                         if self.suspended:
                             break
+                if not self.suspended:
+                    self._record_rule(EventKind.RULE_COMPLETED, rule_key, rule)
+        except BaseException:
+            # Any failed commit or interrupted sequence must not permit another
+            # update in this process. Recovery independently checks the journal.
+            if self._rule_recovery is not None:
+                self.suspended = True
+                self.suspend_reason = "Interrupted durable update; recovery required"
+            raise
         finally:
             self._context = None
         # An ADVANCE to a terminal step is observed on the next update().
