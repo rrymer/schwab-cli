@@ -6,7 +6,7 @@ from contextlib import redirect_stdout
 from pathlib import Path
 from unittest.mock import patch
 
-from schwab_cli.cli import CommandError, build_parser, dispatch
+from tradeplans.cli.dispatcher import CommandError, build_parser, dispatch
 
 
 VALID = """
@@ -45,9 +45,9 @@ class PlanCliIntegrationTests(unittest.TestCase):
 
     def test_preview_compiles_validates_without_orders_or_credentials(self):
         output = io.StringIO()
-        with (patch("schwab_cli.orders.submit_order") as submit,
-              patch("schwab_cli.orders.PositionStore") as store,
-              patch("schwab_cli.orders.get_access_token") as credentials,
+        with (patch("tradeplans.brokers.schwab.orders.submit_order") as submit,
+              patch("tradeplans.brokers.schwab.orders.PositionStore") as store,
+              patch("tradeplans.brokers.schwab.orders.get_access_token") as credentials,
               redirect_stdout(output)):
             self.assertEqual(dispatch(self.args()), 0)
         self.assertIn('"status": "validated strategy hierarchy; not executable"', output.getvalue())
@@ -58,7 +58,7 @@ class PlanCliIntegrationTests(unittest.TestCase):
         credentials.assert_not_called()
 
     def test_live_submission_rejected_before_any_broker_call(self):
-        with patch("schwab_cli.orders.submit_order") as submit:
+        with patch("tradeplans.brokers.schwab.orders.submit_order") as submit:
             with self.assertRaisesRegex(ValueError, "disabled"):
                 dispatch(self.args("--submit"))
         submit.assert_not_called()
@@ -74,7 +74,7 @@ class PlanCliIntegrationTests(unittest.TestCase):
 
     def test_invalid_plan_fails_validation(self):
         self.path.write_text(VALID.replace("destination: done", "destination: unknown"), encoding="utf-8")
-        with patch("schwab_cli.orders.submit_order") as submit:
+        with patch("tradeplans.brokers.schwab.orders.submit_order") as submit:
             with self.assertRaises(ValueError):
                 dispatch(self.args())
         submit.assert_not_called()

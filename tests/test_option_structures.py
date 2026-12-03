@@ -1,8 +1,8 @@
 """Synthetic display-only option strategy classification tests."""
 import unittest
 
-from schwab_cli.option_structures import option_codes
-from schwab_cli.positions import render_positions
+from tradeplans.portfolio.option_structures import option_codes
+from tradeplans.portfolio.positions import render_positions
 from tests.helpers import position, snapshot
 
 

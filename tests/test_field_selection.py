@@ -6,9 +6,9 @@ import unittest
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from schwab_cli import market_data
-from schwab_cli.cli import build_parser, dispatch
-from schwab_cli.field_selection import parse_fields, print_fields
+from tradeplans.brokers.schwab import market_data
+from tradeplans.cli.dispatcher import build_parser, dispatch
+from tradeplans.cli.formatting import parse_fields, print_fields
 
 
 class FieldSelectionTests(unittest.TestCase):

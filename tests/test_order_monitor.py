@@ -3,8 +3,10 @@ import json
 import unittest
 from unittest.mock import Mock, patch
 
-from schwab_cli import api, conf, order_monitor
-from schwab_cli.integrations import EmailDeliveryError, Provider
+from tradeplans.brokers.schwab import api
+from tradeplans import conf
+from tradeplans.monitoring import orders as order_monitor
+from tradeplans.integrations.provider import EmailDeliveryError, Provider
 
 
 def order(filled, status):
