@@ -128,8 +128,9 @@ class PositionPresentationTests(unittest.TestCase):
 
         default_output = run_monitor(False)
         redraw_output = run_monitor(True)
-        self.assertTrue(default_output)
-        self.assertTrue(redraw_output)
+        self.assertNotIn("\x1b", default_output)
+        self.assertEqual(redraw_output.count("\x1b[2J\x1b[H"), 2)
+        self.assertTrue(redraw_output.startswith("\x1b[2J\x1b[H"))
 
     def test_monitor_once_does_not_clear_even_with_flag(self):
         data = snapshot(position())
@@ -139,7 +140,7 @@ class PositionPresentationTests(unittest.TestCase):
              patch.object(store, 'default_db_path', return_value=self.dbpath), \
              redirect_stdout(out):
             monitor.monitor(once=True, in_place=True)
-        self.assertNotIn('\\x1b[H\\x1b[2J', out.getvalue())
+        self.assertNotIn('\x1b', out.getvalue())
 
     def test_monitor_rejects_nonpositive_interval(self):
         with self.assertRaises(ValueError):

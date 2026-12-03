@@ -48,9 +48,11 @@ def position_task(
         ))
         # Explicit opt-in: never guess terminal capabilities from isatty().
         # Keep --once useful for scripts and deterministic tests.
-        if in_place and not once:
-            sys.stdout.write("\x1b[H\x1b[2J")
-        print(display, flush=True)
+        # Clear first, then explicitly home the cursor. Emit the entire frame
+        # together so terminal adapters do not receive a separate clear write.
+        prefix = "\x1b[2J\x1b[H" if in_place and not once else ""
+        sys.stdout.write(prefix + display + "\n")
+        sys.stdout.flush()
         return once
 
     return Task(update, interval)
