@@ -16,7 +16,7 @@ A `StrategyStep` contains an **ordered** list of `Rule` objects and at most one 
 
 `Order` is an ABC for a broker-backed **handle**. `SchwabOrder` is its concrete implementation, for example. A handle stores the broker/account/order identity, a pointer to the originating `Action`, and a client dependency. `get_state()` fetches an authoritative broker snapshot (status, quantities, fills, child orders) in one call; `cancel()` requests cancellation but never assumes it succeeded. We do **not** keep an independently authoritative mutable `Order.status`. An order handle can be discarded and reconstructed after a restart.
 
-An **order instruction** is distinct from an **order handle**. The current immutable, broker-neutral `OrderInstruction` lives in `tradeplans/core.py`; the runner resolves it and passes it to a configured factory. `SchwabOrder` translates it into a broker payload and can exist before a broker ID is assigned. Reservation must precede submission. OCO and TRIGGER payloads are not implemented.
+An **order instruction** is distinct from an **order handle**. The current immutable, broker-neutral `OrderInstruction` lives in `tradeplans/execution/order.py`; the runner resolves it and passes it to a configured factory. `SchwabOrder` translates it into a broker payload and can exist before a broker ID is assigned. Reservation must precede submission. OCO and TRIGGER payloads are not implemented.
 
 ### Definition model
 
@@ -441,7 +441,7 @@ If any entry, cover, or cancellation is only partially filled or is ambiguous, t
 
 ## 5. Multileg strategy pattern
 
-A multileg position is **one named position with multiple contracts**. Entry and exit actions refer to that position alias. The `SchwabOrderInstruction` adapter creates one supported complex order tree (including OCO/trigger child instructions where requested); **independent leg submissions are not an acceptable silent fallback**. The position resolver uses authoritative option contract metadata rather than guessing from strings.
+A multileg position is **one named position with multiple contracts**. Entry and exit actions refer to that position alias. The `SchwabOrder` adapter translates the resolved instruction into a supported broker order; OCO and trigger child instructions remain unimplemented; **independent leg submissions are not an acceptable silent fallback**. The position resolver uses authoritative option contract metadata rather than guessing from strings.
 
 ```yaml
 strategy:

@@ -53,14 +53,14 @@ The source lives under `src/tradeplans/`:
 | Package | Responsibility |
 | --- | --- |
 | `strategy` | Immutable strategy definitions, contracts, YAML loading, validation and predicate evaluation |
-| `execution` | Strategy runner, broker-neutral factory contracts, execution events and recovery startup |
+| `execution` | Strategy runner, broker-neutral order and factory contracts, execution events and recovery startup |
 | `brokers.schwab` | Schwab authentication, API access, market data, quotes, order adapter and transport protocol |
 | `portfolio` | Position and balance reporting, P&L and option structure inference |
 | `analytics` | Technical indicators, metric services and dashboard technicals |
 | `store` | SQLite database lifecycle, position records, schema and migrations |
-| `monitoring` | Position monitoring, order observations and threshold alerts |
+| `monitoring` | Strategy previews, position monitoring, order observations and threshold alerts |
 | `integrations` | Notification provider contracts and Gmail implementation |
-| `cli` | Application entry point, argument parsing, dispatch and output formatting |
+| `cli` | Application entry point, argument parser, dispatcher, command handlers and output formatting |
 
 The broker-independent strategy and execution contracts are distinct from the Schwab implementation. Some existing reporting and service modules still consume Schwab-native data; additional separation is future work.
 
@@ -494,7 +494,7 @@ uv run python -m unittest discover -s tests -t . -v
 
 ## Outbound email (Gmail)
 
-The provider-neutral interface lives in `tradeplans.integrations.provider`.
+The provider-neutral interface lives in `tradeplans.integrations.provider`; the Gmail SMTP implementation lives in `tradeplans.integrations.gmail`.
 `Provider` is a lightweight abstract base class with one abstract method,
 `send(message)`. `Gmail(Provider)` is the first concrete implementation.
 It is wired into threshold alerts and optional manual order execution notifications, but not the strategy runner.

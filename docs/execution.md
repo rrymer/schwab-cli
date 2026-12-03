@@ -177,7 +177,7 @@ The example illustrates **control flow**, not production-ready exception handlin
 
 ## Monitor compatibility (required for v1)
 
-The existing `tradeplans.strategy.monitor` module is **read-only** and must remain so. Its public interfaces are `SnapshotConditionEvaluator.evaluate(expression, context)`, `observe_step(strategy, context, *, step_name=None, evaluator=None) -> PlanObservation`, and `schwab_snapshot(strategy)`. The runner and monitor must accept the **same immutable `Strategy`, `StrategyStep`, `Rule`, `Action`, and `Expression` contracts**; no conversion to a second runtime AST or divergent interpretation of operators.
+The pure evaluator in `tradeplans.strategy.evaluator` and observation services in `tradeplans.monitoring.strategy` are **read-only** and must remain so. Their public interfaces are `SnapshotConditionEvaluator.evaluate(expression, context)`, `observe_step(strategy, context, *, step_name=None, evaluator=None) -> PlanObservation`, and `schwab_snapshot(strategy)`. The runner and monitor must accept the **same immutable `Strategy`, `StrategyStep`, `Rule`, `Action`, and `Expression` contracts**; no conversion to a second runtime AST or divergent interpretation of operators.
 
 **Reuse predicate semantics:** The runner uses the same `ConditionEvaluator` contract and should reuse `SnapshotConditionEvaluator` (or a shared pure evaluator extracted from the monitor) to interpret rule expressions. No separate implementation of `AND`, comparisons, references, or wildcard predicates. Evaluation errors / missing references must fail closed, and a non-Boolean WHEN is invalid. Both paths preserve authored rule ordering and explicit `ADVANCE` destinations.
 
@@ -191,7 +191,7 @@ The existing `tradeplans.strategy.monitor` module is **read-only** and must rema
 
 ## 2. UML class diagram
 
-**Existing:** Strategy, StrategyStep, Rule, Action, ConditionEvaluator, Order and OrderInstruction (last two currently live in tradeplans.core). **Proposed:** a synchronous StrategyRunner, journal, broker gateway, observation source, instance lock, Schwab concrete types and event record. The Order and OrderInstruction abstract interfaces should **move** to the execution module rather than be duplicated there. OrderSpec remains in declarative strategy definitions.
+**Existing:** Strategy, StrategyStep, Rule, Action, ConditionEvaluator, Order and OrderInstruction (last two live in `tradeplans.execution.order`). **Proposed:** a synchronous StrategyRunner, journal, broker gateway, observation source, instance lock, Schwab concrete types and event record. The Order and OrderInstruction contracts now live in the execution package rather than the declarative strategy package. OrderSpec remains in declarative strategy definitions.
 
 ~~~mermaid
 classDiagram
