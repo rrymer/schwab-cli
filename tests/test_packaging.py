@@ -19,10 +19,12 @@ class PackagingTests(unittest.TestCase):
             cls.metadata = tomllib.load(stream)
 
     def test_console_script_declared(self):
-        self.assertEqual(
-            self.metadata["project"]["scripts"]["schwab"],
-            "tradeplans.cli.main:main",
-        )
+        for name in ("tradeplans", "schwab"):
+            with self.subTest(name=name):
+                self.assertEqual(
+                    self.metadata["project"]["scripts"][name],
+                    "tradeplans.cli.main:main",
+                )
 
     def test_pep_621_dependencies_are_a_list(self):
         dependencies = self.metadata["project"]["dependencies"]
@@ -50,6 +52,17 @@ class PackagingTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
         self.assertIn("positions", completed.stdout)
         self.assertIn("auth", completed.stdout)
+
+    def test_version_matches_distribution_metadata(self):
+        completed = subprocess.run(
+            [sys.executable, "-m", "tradeplans", "--version"],
+            cwd=ROOT, text=True, capture_output=True, timeout=15, check=False,
+        )
+        self.assertEqual(completed.returncode, 0, completed.stderr)
+        self.assertEqual(
+            completed.stdout.strip(),
+            f"tradeplans {self.metadata['project']['version']}",
+        )
 
     def test_console_main_callable_without_credentials(self):
         from tradeplans.cli.dispatcher import main

@@ -1,10 +1,11 @@
-"""Command-line entry point for the local Schwab client."""
+"""Command-line interface for TradePlans."""
 
 from __future__ import annotations
 
 import argparse
 import sys
 from collections.abc import Sequence
+from importlib.metadata import version
 
 from tradeplans import conf
 
@@ -14,10 +15,10 @@ class CommandError(Exception):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        prog="schwab",
-        description="Schwab account and market-data CLI",
+        prog="tradeplans",
+        description="Trading strategies, portfolio monitoring and broker services",
     )
-    parser.add_argument("--version", action="version", version="%(prog)s 0.1.0")
+    parser.add_argument("--version", action="version", version=f"%(prog)s {version('tradeplans')}")
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("init", help="Create ~/.schwab/config.yaml and positions.sqlite3 if missing")
 
@@ -442,7 +443,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             conf.ensure_config_file()
         return dispatch(args)
     except (CommandError, ValueError, OSError, SchwabAPIError, AuthError, EmailDeliveryError, DatabaseError, SQLiteError) as exc:
-        print(f"schwab: {exc}", file=sys.stderr)
+        print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1
 
 
