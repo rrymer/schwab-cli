@@ -3,9 +3,9 @@ requires = ["hatchling>=1.26"]
 build-backend = "hatchling.build"
 
 [project]
-name = "schwab-local-cli"
+name = "tradeplans"
 version = "0.1.0"
-description = "Local command-line client for the Charles Schwab Trader API"
+description = "Declarative trading strategies and broker integrations"
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
@@ -16,7 +16,8 @@ dependencies = [
 ]
 
 [project.scripts]
-schwab = "schwab_cli.main:main"
+schwab = "tradeplans.cli.main:main"
+tradeplans = "tradeplans.cli.main:main"
 
 [tool.hatch.build.targets.wheel]
-packages = ["src/schwab_cli"]
+packages = ["src/tradeplans"]

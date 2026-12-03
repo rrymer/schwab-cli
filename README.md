@@ -1,4 +1,4 @@
-# Schwab CLI
+# TradePlans
 
 Local command-line interface for the Charles Schwab Trader API.
 
@@ -18,7 +18,7 @@ In PyCharm, select your project virtual environment as the Python interpreter. F
 python -m pip install --editable .
 ```
 
-This installs the `schwab` executable into that environment. Edits to `src/schwab_cli/` are immediately reflected without reinstalling. If the executable is not found, confirm your virtual environment is active or use `python -m schwab_cli.cli`.
+This installs the `schwab` executable into that environment. Edits to `src/tradeplans/` are immediately reflected without reinstalling. If the executable is not found, confirm your virtual environment is active or use `python -m tradeplans.cli.dispatcher`.
 
 An equivalent command for a project environment managed by uv is:
 
@@ -216,7 +216,7 @@ display-only inference is not a reliable basis for automated order execution.
 
 ## Application defaults
 
-Operational defaults live in `src/schwab_cli/conf.py`. Change the values
+Operational defaults live in `src/tradeplans/conf.py`. Change the values
 there instead of separately editing CLI parser defaults and Python function
 signatures. Key settings include `POSITION_POLL_SECONDS` and
 `ALERT_POLL_SECONDS` (both initially 15 seconds),
@@ -320,7 +320,7 @@ average purchase/sale price and contract multiplier (default 100 for standard
 options, 1 for stocks). Unknown inputs raise an error instead of generating
 a made-up number. Closing commissions, fees, and previously realized executions
 are **not** included. This metric is available through
-`schwab_cli.position_metrics.calculate_position(position_id, "pnl")` for
+`tradeplans.portfolio.metrics.calculate_position(position_id, "pnl")` for
 future TradePlans use and deliberately is not a history metric. Values reflect
 the latest fetched Schwab account snapshot, not a continuously executed fill.
 
@@ -367,7 +367,7 @@ only to `--metric price`; combining them with calculated metrics raises a
 validation error instead of silently ignoring requested settings. Indicators
 currently return the most recent calculated value, not an indicator time series.
 
-Python callers can use `schwab_cli.analytics_service.calculate_market` with a
+Python callers can use `tradeplans.analytics.service.calculate_market` with a
 comma-separated selection such as `rsi_14,atr_14,vwap_session`. All requested
 metrics sharing a source reuse one historical fetch and one pandas DataFrame.
 
@@ -407,7 +407,7 @@ implied volatility. To extract `volatility`, request an option chain.
 
 By default, history displays the last ten returned candles; chain displays the first 20 contracts. `--json` prints the full raw API response for downstream processing. History timestamps are epoch milliseconds; date arguments are interpreted as UTC calendar dates. Zero-DTE expirations are excluded from the concise expiration list unless `--include-0dte` is specified.
 
-Python library entry points live in `schwab_cli.market_data`: `get_price_history`, `get_option_expirations`, `nearest_expiration`, `get_option_chain`, and `iter_option_contracts`. These are read-only and have no pandas dependency.
+Python library entry points live in `tradeplans.brokers.schwab.market_data`: `get_price_history`, `get_option_expirations`, `nearest_expiration`, `get_option_chain`, and `iter_option_contracts`. These are read-only and have no pandas dependency.
 
 Requests, query parameters, frequency constraints, and response fields were checked against the saved Schwab **Market Data Production** documentation. Live API behavior is not tested by the mock unit suite. The additional tests can be run using:
 
@@ -419,14 +419,14 @@ uv run python -m unittest discover -s tests -t . -v
 
 ## Outbound email (Gmail)
 
-The provider-neutral interface lives in `schwab_cli.integrations`.
+The provider-neutral interface lives in `tradeplans.integrations.provider`.
 `Provider` is a lightweight abstract base class with one abstract method,
 `send(message)`. `Gmail(Provider)` is the first concrete implementation.
 It is wired into threshold alerts and optional order execution notifications, but not TradePlans.
 To explicitly test delivery:
 
 ```python
-from schwab_cli.integrations import send_email
+from tradeplans.integrations.provider import send_email
 
 send_email("Test alert", "Schwab CLI notification test.")
 ```
@@ -587,7 +587,7 @@ schwab positions add --plan ./plans/example.yaml
 ```
 
 ```python
-from schwab_cli.tradeplans import get_loader
+from tradeplans.strategy import get_loader
 plan = get_loader("./plans/example.yaml").load()
 ```
 
