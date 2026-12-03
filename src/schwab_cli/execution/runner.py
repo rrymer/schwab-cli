@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, Order, OrderInstruction, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, Order, OrderInstruction, OrderOutcome, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
 from .state import Journal, StrategyEvent, append_checked
 
@@ -119,7 +119,13 @@ class StrategyRunner:
     def act(self, action: Action) -> None:
         """Dispatch an action; keep order handling out of the strategy loop."""
         if isinstance(action, (Trade, Cancel)):
-            self.process_order(action)
+            outcome = self.process_order(action)
+            if not outcome.succeeded:
+                reason = f"{action.verb} {action.target}: {outcome.value}"
+                if action.on_failure is OnFailure.SUSPEND:
+                    self.suspend(reason)
+                else:
+                    logging.getLogger(__name__).warning("Accepted action failure: %s", reason)
         elif isinstance(action, Log):
             self.process_log(action)
         else:
@@ -193,8 +199,9 @@ class StrategyRunner:
         """Block further strategy updates after an uncertain order outcome."""
         self.suspended = True
         self.suspend_reason = reason
+        logging.getLogger(__name__).error("Strategy %s suspended: %s", self.strategy.id, reason)
 
-    def process_order(self, action: Trade | Cancel) -> bool:
+    def process_order(self, action: Trade | Cancel) -> OrderOutcome:
         """Reserve, submit, and synchronously reconcile one order.
 
         The injected handle owns durable event writes and broker status
@@ -206,10 +213,9 @@ class StrategyRunner:
                 "Diagnostic journal cannot authorize order submission; "
                 "configure a durable SQLite journal"
             )
-        order = self.build_order(action)
-        order.reserve()  # Must durably commit before ANY broker request.
-
         try:
+            order = self.build_order(action)
+            order.reserve()  # Must durably commit before ANY broker request.
             order.submit()
             while True:
                 status = order.get_status()
@@ -219,15 +225,19 @@ class StrategyRunner:
                     order.filled()
                     # A fill defeats a CANCEL goal: the order executed before
                     # cancellation could be confirmed.
-                    return not isinstance(action, Cancel)
+                    return OrderOutcome.ALREADY_FILLED if isinstance(action, Cancel) else OrderOutcome.SUCCEEDED
                 if status is OrderStatus.REJECTED:
                     order.rejected()
-                    return False
+                    return OrderOutcome.REJECTED
                 if status in {OrderStatus.CANCELED, OrderStatus.EXPIRED}:
                     order.closed()
                     # CANCELED completes a cancellation request, but EXPIRED
                     # does not prove that our cancel request succeeded.
-                    return isinstance(action, Cancel) and status is OrderStatus.CANCELED
+                    return (
+                        OrderOutcome.SUCCEEDED
+                        if isinstance(action, Cancel) and status is OrderStatus.CANCELED
+                        else OrderOutcome(status.value)
+                    )
                 if status not in {
                     OrderStatus.NEW, OrderStatus.PENDING_ACTIVATION, OrderStatus.WORKING,
                     OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL,
@@ -293,6 +303,8 @@ class StrategyRunner:
                         self.advance_step()
                     else:
                         self.act(action)
+                        if self.suspended:
+                            break
         finally:
             self._context = None
         # An ADVANCE to a terminal step is observed on the next update().
