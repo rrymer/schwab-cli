@@ -36,7 +36,8 @@ class DatabaseTests(unittest.TestCase):
 
     def legacy_connection(self):
         db = sqlite3.connect(self.legacy)
-        db.executescript(database.schema_sql())
+        from importlib.resources import files
+        db.executescript(files("tradeplans.store").joinpath("schema", "migrations", "001_initial.sql").read_text())
         db.execute("PRAGMA journal_mode=WAL")
         db.execute("INSERT INTO positions(id,instrument_key) VALUES ('old-id','EQUITY:AAPL')")
         db.execute("INSERT INTO pending_orders(id,instrument_key) VALUES ('pending-id','EQUITY:MSFT')")
@@ -46,9 +47,9 @@ class DatabaseTests(unittest.TestCase):
     def test_init_status_and_idempotency(self):
         self.assertFalse(database.status()["exists"])
         self.assertFalse(self.target.exists())
-        self.assertEqual(database.initialize(), 1)
-        self.assertEqual(database.initialize(), 1)
-        self.assertEqual(database.status()["schema_version"], 1)
+        self.assertEqual(database.initialize(), database.SCHEMA_VERSION)
+        self.assertEqual(database.initialize(), database.SCHEMA_VERSION)
+        self.assertEqual(database.status()["schema_version"], database.SCHEMA_VERSION)
         with PositionStore() as store:
             self.assertEqual(store.path, self.target)
             self.assertEqual(store.db.execute("PRAGMA journal_mode").fetchone()[0], "wal")
@@ -63,7 +64,7 @@ class DatabaseTests(unittest.TestCase):
             self.assertEqual(database.status()["schema_version"], 0)
             with self.assertRaisesRegex(database.DatabaseError, "needs migration"):
                 PositionStore()
-            self.assertEqual(database.migrate(), 1)
+            self.assertEqual(database.migrate(), database.SCHEMA_VERSION)
             with PositionStore() as store:
                 self.assertEqual(store.active_id("EQUITY:AAPL"), "old-id")
                 self.assertEqual(store.pending("pending-id")["instrument_key"], "EQUITY:MSFT")
