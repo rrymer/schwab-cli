@@ -50,7 +50,7 @@ def strategy():
 class ContractTests(unittest.TestCase):
     def test_base_interfaces_are_abstract(self):
         for cls in (Expression, Action, DocumentLoader, ConditionEvaluator,
-                    Order, OrderInstruction):
+                    Order):
             with self.subTest(cls=cls.__name__), self.assertRaises(TypeError):
                 cls()
 

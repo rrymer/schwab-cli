@@ -12,7 +12,9 @@ from typing import Any, Protocol
 
 from ..tradeplans.contracts import ConditionEvaluator
 from ..tradeplans.core import Strategy
+from ..tradeplans.core import Order, OrderInstruction
 from .runner import StrategyRunner
+from .state import Journal
 
 
 class StartupReconciliationError(RuntimeError):
@@ -67,6 +69,33 @@ class StrategyRunnerStartup:
         self.journal = journal
         self.broker = broker
 
+    def start(
+        self,
+        instance_id: str,
+        *,
+        strategy: Strategy,
+        definition_hash: str,
+        observations: Callable[[], Mapping[str, Any]] | None = None,
+        evaluator: ConditionEvaluator | None = None,
+        order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
+        event_journal: Journal | None = None,
+    ) -> StrategyRunner:
+        """Start runner orchestration using the existing recovery boundary.
+
+        Until durable activation is implemented, start() requires a previously
+        recorded instance just like resume(). It must never silently create
+        a new instance or bypass broker reconciliation.
+        """
+        return self.resume(
+            instance_id,
+            strategy=strategy,
+            definition_hash=definition_hash,
+            observations=observations,
+            evaluator=evaluator,
+            order_factory=order_factory,
+            event_journal=event_journal,
+        )
+
     def resume(
         self,
         instance_id: str,
@@ -75,6 +104,8 @@ class StrategyRunnerStartup:
         definition_hash: str,
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
+        order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
+        event_journal: Journal | None = None,
     ) -> StrategyRunner:
         """Recover an existing instance; never implicitly create one.
 
@@ -113,5 +144,7 @@ class StrategyRunnerStartup:
             strategy,
             observations=observations,
             evaluator=evaluator,
+            order_factory=order_factory,
+            journal=event_journal,
             active_step_key=recovered.active_step_key,
         )

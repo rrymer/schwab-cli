@@ -11,7 +11,7 @@ from typing import Any, Mapping, TypeVar
 from .contracts import Equity, Expression, Literal, Operation, Reference, Stream
 from .core import (
     Action, Advance, Buy, Cancel, CancelScope, Close, EquityPosition,
-    LegSide, Log, Open, OptionLeg, OptionsPosition, OrderKind, OrderSpec,
+    LegSide, Log, OnFailure, Open, OptionLeg, OptionsPosition, OrderKind, OrderSpec,
     PositionDefinition, PriceEffect, Repeat, Rule, Sell, Strategy, StrategyStep,
     TimeInForce,
 )
@@ -134,7 +134,7 @@ class ActionCompiler:
     """Marshal only supported, stateless Action definitions."""
 
     _TRADES = {"BUY": Buy, "SELL": Sell, "OPEN": Open, "CLOSE": Close}
-    _ACTION_FIELDS = {"action", "id", "name"}
+    _ACTION_FIELDS = {"action", "id", "name", "on_failure"}
     _TRADE_FIELDS = _ACTION_FIELDS | {"target", "order", "sizing", "quantity"}
 
     def __init__(self, expressions: ExpressionCompiler | None = None):
@@ -172,6 +172,9 @@ class ActionCompiler:
             return Advance()
 
         metadata = _metadata(data, path)
+        metadata["on_failure"] = _enum(
+            OnFailure, data.get("on_failure", "SUSPEND"), f"{path}.on_failure"
+        )
 
         if verb in self._TRADES:
             _fields(data, self._TRADE_FIELDS, path)

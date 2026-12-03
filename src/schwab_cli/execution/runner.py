@@ -8,12 +8,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 import logging
+import math
 import time
+from decimal import Decimal
 from typing import Any
 
 from ..tradeplans.contracts import ConditionEvaluator
-from ..tradeplans.core import Action, Advance, Cancel, Log, Repeat, Rule, Strategy, StrategyStep, Trade
+from ..tradeplans.core import Action, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, Order, OrderInstruction, OrderOutcome, OrderStatus, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from ..tradeplans.monitor import PlanConditionError, SnapshotConditionEvaluator, schwab_snapshot
+from .state import Journal, StrategyEvent, append_checked
 
 
 class StrategyRunner:
@@ -32,7 +35,8 @@ class StrategyRunner:
         observations: Callable[[], Mapping[str, Any]] | None = None,
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
-        order_factory: Callable[[Trade | Cancel], Any] | None = None,
+        order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
+        journal: Journal | None = None,
         poll_seconds: float = 5.0,
     ) -> None:
         if not isinstance(strategy, Strategy):
@@ -46,6 +50,7 @@ class StrategyRunner:
         self._observation_source = observations or (lambda: schwab_snapshot(self.strategy))
         self.evaluator = evaluator or SnapshotConditionEvaluator()
         self.order_factory = order_factory
+        self.journal = journal
         if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
             raise ValueError("poll_seconds must be between 0 and 3600")
         self.poll_seconds = float(poll_seconds)
@@ -56,6 +61,10 @@ class StrategyRunner:
         self._invoked_rules: set[tuple[str, int]] = set()
         self._rearmed_rules: set[tuple[str, int]] = set()
         self._context: Mapping[str, Any] | None = None
+
+    def emit_event(self, event: StrategyEvent) -> StrategyEvent:
+        """Emit through the journal shared with concrete order handles."""
+        return append_checked(self.journal, event)
 
     def update_stream(self) -> None:
         """Refresh this runner's observation context before rule evaluation.
@@ -110,24 +119,77 @@ class StrategyRunner:
     def act(self, action: Action) -> None:
         """Dispatch an action; keep order handling out of the strategy loop."""
         if isinstance(action, (Trade, Cancel)):
-            self.process_order(action)
+            outcome = self.process_order(action)
+            if not outcome.succeeded:
+                reason = f"{action.verb} {action.target}: {outcome.value}"
+                if action.on_failure is OnFailure.SUSPEND:
+                    self.suspend(reason)
+                else:
+                    logging.getLogger(__name__).warning("Accepted action failure: %s", reason)
         elif isinstance(action, Log):
             self.process_log(action)
         else:
             raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
 
     def build_order(self, action: Trade | Cancel) -> Any:
-        """Create an order handle from the configured execution adapter.
+        """Resolve immutable strategy intent and delegate to the selected broker.
 
-        Production adapters must provide durable SQLite reservation and broker
-        correlation. No default live adapter is provided at this stage.
+        No dynamic imports or direct broker calls occur here. The injected
+        factory is an approved runtime dependency, not a class name loaded
+        from a strategy document. A concrete order still requires a durable
+        reserve() implementation before process_order() can submit it.
         """
+        if not isinstance(action, (Trade, Cancel)):
+            raise TypeError("build_order requires Trade or Cancel")
         if self.order_factory is None:
             raise NotImplementedError(
                 f"Cannot execute {action.verb}: SQLite reservations, repeat "
                 "eligibility and broker reconciliation are not implemented"
             )
-        return self.order_factory(action)
+        position = self.strategy.positions.get(action.target)
+        if position is None:
+            raise ValueError(f"Undeclared order target: {action.target!r}")
+
+        if isinstance(action, Cancel):
+            request = OrderInstruction(
+                action=action, position=position, cancel_scope=action.scope,
+            )
+        else:
+            if isinstance(action, (Buy, Sell)) and not isinstance(position, EquityPosition):
+                raise ValueError(f"{action.verb} requires an equity position")
+            if isinstance(action, Open) and not isinstance(position, OptionsPosition):
+                raise ValueError("OPEN requires an options position")
+            quantity = action.sizing if action.sizing is not None else action.quantity
+            if isinstance(action, (Buy, Sell, Open)) and quantity is None:
+                raise ValueError(f"{action.verb} requires explicit sizing")
+
+            def resolve_price(expression: Any) -> Decimal | None:
+                if expression is None:
+                    return None
+                value = self.evaluator.evaluate(expression, self._context or {})
+                if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
+                    raise PlanConditionError("Order price must be a finite positive number")
+                return Decimal(str(value))
+
+            request = OrderInstruction(
+                action=action,
+                position=position,
+                quantity=quantity,
+                kind=action.order.kind,
+                tif=action.order.tif,
+                limit_price=resolve_price(action.order.limit_price),
+                stop_price=resolve_price(action.order.stop_price),
+                price_effect=action.order.price_effect,
+            )
+
+        if self.journal is None:
+            raise RuntimeError("Cannot construct an order without an execution journal")
+        order = self.order_factory(request, self.journal)
+        if not isinstance(order, Order):
+            raise TypeError("Order factory must return a concrete Order")
+        if order.journal is not self.journal:
+            raise ValueError("Order must use the runner's execution journal")
+        return order
 
     def wait(self) -> None:
         """Wait between broker status polls; replaceable in deterministic tests."""
@@ -137,35 +199,48 @@ class StrategyRunner:
         """Block further strategy updates after an uncertain order outcome."""
         self.suspended = True
         self.suspend_reason = reason
+        logging.getLogger(__name__).error("Strategy %s suspended: %s", self.strategy.id, reason)
 
-    def process_order(self, action: Trade | Cancel) -> bool:
+    def process_order(self, action: Trade | Cancel) -> OrderOutcome:
         """Reserve, submit, and synchronously reconcile one order.
 
         The injected handle owns durable event writes and broker status
         normalization. Neither a submission response nor a timeout proves a
         fill or a rejection. Never retry an ambiguous submission.
         """
-        order = self.build_order(action)
-        order.reserve()  # Must durably commit before ANY broker request.
-
+        if self.journal is not None and not self.journal.durable:
+            raise RuntimeError(
+                "Diagnostic journal cannot authorize order submission; "
+                "configure a durable SQLite journal"
+            )
         try:
+            order = self.build_order(action)
+            order.reserve()  # Must durably commit before ANY broker request.
             order.submit()
             while True:
                 status = order.get_status()
                 order.record_status(status)
 
-                if status == "FILLED":
+                if status is OrderStatus.FILLED:
                     order.filled()
-                    return True
-                if status == "REJECTED":
+                    # A fill defeats a CANCEL goal: the order executed before
+                    # cancellation could be confirmed.
+                    return OrderOutcome.ALREADY_FILLED if isinstance(action, Cancel) else OrderOutcome.SUCCEEDED
+                if status is OrderStatus.REJECTED:
                     order.rejected()
-                    return False
-                if status in {"CANCELED", "EXPIRED"}:
+                    return OrderOutcome.REJECTED
+                if status in {OrderStatus.CANCELED, OrderStatus.EXPIRED}:
                     order.closed()
-                    return False
+                    # CANCELED completes a cancellation request, but EXPIRED
+                    # does not prove that our cancel request succeeded.
+                    return (
+                        OrderOutcome.SUCCEEDED
+                        if isinstance(action, Cancel) and status is OrderStatus.CANCELED
+                        else OrderOutcome(status.value)
+                    )
                 if status not in {
-                    "NEW", "PENDING_ACTIVATION", "WORKING",
-                    "PARTIALLY_FILLED", "PENDING_CANCEL",
+                    OrderStatus.NEW, OrderStatus.PENDING_ACTIVATION, OrderStatus.WORKING,
+                    OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL,
                 }:
                     raise RuntimeError(f"Unrecognized order status: {status!r}")
                 self.wait()
@@ -228,6 +303,8 @@ class StrategyRunner:
                         self.advance_step()
                     else:
                         self.act(action)
+                        if self.suspended:
+                            break
         finally:
             self._context = None
         # An ADVANCE to a terminal step is observed on the next update().
