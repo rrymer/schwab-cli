@@ -10,13 +10,13 @@ This document is the **design contract** for the TradePlan architecture. Some of
 
 A `Strategy` holds an ID, name, parameters, named streams, named position definitions, declared steps, and a reference to its entry step. The YAML `steps` mapping is **not an execution sequence**. Its values are `StrategyStep` objects, and `entry` is resolved to the actual `StrategyStep` by the loader. Unreachable steps may exist. Every active strategy instance has exactly **one active step**.
 
-A `StrategyStep` contains an **ordered** list of `Rule` objects and at most one `destination` step identifier. A `Rule` contains a Boolean `Expression` and an **ordered** list of `Action` definitions. `Action` is an immutable abstract instruction, with `Trade(Action)` covering `BUY`, `SELL`, and `CLOSE`; other actions include `CANCEL`, `LOG`, and the special control instruction `ADVANCE`. A `BracketSpec` is an optional semantic pattern in order specification, not a separate execution engine.
+A `StrategyStep` contains an **ordered** list of `Rule` objects and at most one `destination` step identifier. A `Rule` contains a Boolean `Expression` and an **ordered** list of `Action` definitions. `Action` is an immutable abstract instruction, with `Trade(Action)` covering `BUY`, `SELL`, `OPEN`, and `CLOSE`; other actions include `CANCEL`, `LOG`, and the special control instruction `ADVANCE`. A `BracketSpec` is an optional semantic pattern in order specification, not a separate execution engine.
 
 `StrategyRunner` is the main runtime class. It owns the evaluation clock, active-step pointer, broker snapshot, order handles, action repetition bookkeeping, reconciliation, and journal append operations. The strategy object itself has **no changing order, rule, or action state**. A runner can derive `get_action_state(action)` from journal events and current broker order observations; there is **no `ActionState` class**.
 
 `Order` is an ABC for a broker-backed **handle**. `SchwabOrder` is its concrete implementation, for example. A handle stores the broker/account/order identity, a pointer to the originating `Action`, and a client dependency. `get_state()` fetches an authoritative broker snapshot (status, quantities, fills, child orders) in one call; `cancel()` requests cancellation but never assumes it succeeded. We do **not** keep an independently authoritative mutable `Order.status`. An order handle can be discarded and reconstructed after a restart.
 
-An **order instruction** is distinct from an **order handle**. `OrderInstruction` (ABC) and `SchwabOrderInstruction` (concrete) live in the runner/execution layer, not in the strategy parser. The instruction converts an action and reconciled quantity into an immutable broker submission payload; a `SchwabOrder` exists only once its broker identity is known. `SchwabOrderInstruction` can represent a Schwab `SINGLE`, `OCO`, or `TRIGGER` order tree and validates complex-order capabilities. It is not a status-tracking object, and does not bypass reservation-before-submit.
+An **order instruction** is distinct from an **order handle**. The current immutable, broker-neutral `OrderInstruction` lives in `tradeplans/core.py`; the runner resolves it and passes it to a configured factory. `SchwabOrder` translates it into a broker payload and can exist before a broker ID is assigned. Reservation must precede submission. OCO and TRIGGER payloads are not implemented.
 
 ### Definition model
 
@@ -152,12 +152,9 @@ classDiagram
         +cancel()
     }
     class OrderInstruction {
-        <<abstract>>
-        +to_payload() Mapping
-    }
-    class SchwabOrderInstruction {
-        +to_payload() Mapping
-        +validate_capabilities()
+        <<immutable>>
+        +Action action
+        +PositionDefinition position
     }
     class StrategyEvent {
         +int sequence
@@ -173,7 +170,6 @@ classDiagram
     StrategyRunner o-- Order : reconstructed handles
     StrategyRunner --> StrategyEvent : append / replay
     Order <|-- SchwabOrder
-    OrderInstruction <|-- SchwabOrderInstruction
     StrategyRunner ..> OrderInstruction : creates before submit
     Order --> Action : source_action
 ```
@@ -597,72 +593,65 @@ First implement the typed immutable definition + loader/validation, then the sim
 
 ## Current implementation and usage
 
-The commands and API examples below describe what is implemented today. They are retained here as migration guidance; the strategy schema above is the architectural design and is not yet accepted by the current parser.
+The current parser accepts the `strategy.positions`, `strategy.steps`, and
+ordered `rules/actions` hierarchy described above. Legacy `plan.blocks`,
+`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring
+are read-only; the execution adapter remains gated on durable reservations,
+ownership reconciliation, and a production broker transport.
 
-## Example `myplan.yaml`
+### Example `myplan.yaml`
 
-This is the **currently implemented qkt-inspired YAML subset**, not literal
-qkt `.qkt` syntax and not a complete qkt implementation.
+This is a complete, equity-only example of the supported YAML subset:
 
 ```yaml
 strategy:
+  id: example
   name: example_workflow
   version: 1
-  symbols:
-    spy:
-      source: BACKTEST:SPY
-      timeframe: 1h
-
-plan:
-  id: example
+  positions:
+    spy: {type: EQUITY, symbol: SPY}
   entry: open
-  blocks:
+  steps:
     open:
-      repeat: ONCE
-      when:
-        op: "="
-        args:
-          - ref: POSITION.spy
-          - 0
-      then:
-        action: BUY
-        target: spy
-        sizing: 1
-        next: close
-
+      destination: close
+      rules:
+        - repeat: ONCE
+          when: {ref: positions.spy.is_flat}
+          actions:
+            - action: BUY
+              target: spy
+              sizing: 1
+              on_failure: suspend
+              order: {type: MARKET, tif: DAY}
+            - {action: ADVANCE}
     close:
-      repeat: ONCE
-      when:
-        op: ">"
-        args:
-          - ref: POSITION.spy
-          - 0
-      then:
-        action: CLOSE
-        target: spy
-        next: END
-
-    END:
-      repeat: ONCE
-      when:
-        op: "*"
-      then:
-        action: STOP
+      destination: done
+      rules:
+        - repeat: ONCE
+          when: {op: ">", args: [{ref: positions.spy.quantity}, 0]}
+          actions:
+            - action: CLOSE
+              target: spy
+              on_failure: suspend
+              order: {type: MARKET, tif: DAY}
+            - {action: ADVANCE}
+    done:
+      rules: []
 ```
 
-This can be parsed and validated, but **not executed**. The interpreter
-currently supports a restricted action and expression vocabulary, explicit
-named successors, and terminal `STOP` actions. Every block requires `when`; use `when: {op: "*"}` for unconditional execution. In a `when` clause, zero-argument `*` is the unconditional condition, whereas `*` with two arguments remains multiplication. A `STOP` block must use the unconditional condition and cannot specify `next`, a target, sizing, or a message. It does not yet implement qkt option
-structures, qkt callbacks, full condition semantics, broker execution, or
-runtime safeguards.
+Every rule requires `when` and an explicit `repeat`. Use
+`when: {op: "*"}` for an unconditional predicate; the two-operand form of
+`*` remains multiplication. Only the argument-free `ADVANCE` action changes
+the active step, following its declared destination. A step without a
+destination is terminal. This example can be loaded and monitored, not used
+for live execution.
 
-Invalid YAML raises `DocumentLoadError`; unsupported semantic forms or
-invalid DAG structure raise `TradePlanSemanticError`; unreadable or missing
-files raise normal filesystem exceptions. File contents are never interpreted
-as Python code.
+Invalid YAML raises `DocumentLoadError`; semantic validation rejects
+unsupported forms and invalid graph structure. Unreadable or missing files
+raise normal filesystem exceptions. File contents are never executed as
+Python code.
 
-
-## Read-only WHEN monitoring
+### Read-only WHEN monitoring
 
 ```bash
 schwab monitor plan --plan ./myplan.yaml --once
@@ -670,70 +659,65 @@ schwab monitor plan --plan ./myplan.yaml --interval 5
 schwab monitor plan --plan ./myplan.yaml --step close --once
 ```
 
-The command polls the current **named** step (entry by default). It prints an
-observation (`triggered`, `action`, and `next_step`) but **never executes,
-advances, or persists** the workflow. Conditions must evaluate to a boolean;
-missing/stale-unavailable inputs are errors, not false confirmations.
+The command polls the selected named step (entry by default) and prints an
+observation (`triggered`, `action`, and `next_step`). It never executes,
+advances, or persists the workflow. Conditions must evaluate to a Boolean;
+missing or invalid inputs are errors, not false confirmations.
 
-Live data references in this initial adapter are deliberately limited:
-`strategy.symbols.<alias>.source: SCHWAB:<ticker>` exposes
-`<alias>.close` (from Schwab's current quote `lastPrice`/mark) and
-`POSITION.<alias>` (net quantity from the single account snapshot).
-`BACKTEST:` streams do **not** silently become live feeds.
-This early version does not verify exchange timestamps or quote freshness,
-and is **not suitable as a live execution trigger** without additional safeguards.
-The evaluation engine also accepts explicitly supplied immutable context
-mappings for isolated tests, simulation and future data adapters.
+The current read-only snapshot supports `strategy.streams.<alias>` with
+`source: SCHWAB:<ticker>` and `timeframe: quote`, exposing
+`<alias>.close`, `<alias>.bid`, and `<alias>.ask`. Equity positions expose
+`positions.<alias>.quantity` and `positions.<alias>.is_flat` from the single
+account snapshot. These are account-level observations, not reconciled
+strategy-owned exposure. Option position observations, other stream
+timeframes, and `BACKTEST:` sources are not supported by this live preview.
+The adapter does not establish exchange timestamp freshness; do not use it
+as live execution authorization. Offline evaluation accepts explicitly
+supplied context mappings.
 
-Live quote streams must specify `timeframe: quote`. Candle timeframes such
-as `1h` are not implemented in this adapter and are rejected rather
-than silently mapped to spot prices.
+### Typed qkt-inspired action semantics
 
+The immutable definitions live in `core.py`: abstract `Action`, ordinary
+`NamedAction`, abstract `Trade` with `Buy`, `Sell`, `Open`, and `Close`,
+plus `Cancel`, `Log`, and argument-free `Advance`.
+`ExpressionCompiler`, `ActionCompiler`, and `StrategyCompiler` in
+`semantics.py` compile expressions, actions, and the strategy hierarchy.
+Compilation does not submit orders.
 
-## Typed qkt-inspired action semantics
-
-`Action` remains an abstract interface in `contracts.py`; concrete semantic
-implementations and the YAML compilers are in `semantics.py`. `Trade(Action)`
-is itself abstract and is the common superclass for instrument-targeted
-`Buy`, `Sell`, `Close` and `Resize`. Non-trade actions include
-`Cancel`, `CancelAll`, `CloseAll`, `Flatten`, `Log`,
-`OcoEntry`, and the TradePlan-only terminal `Stop`. More complex qkt
-intent is represented by `OpenOptions` and `Latch`, but neither implies
-implemented multi-leg or conditional execution at Schwab.
-
-`ExpressionCompiler` builds `Literal`/`Reference`/`Operation` objects,
-`ActionCompiler` builds concrete typed actions, and
-`QktYamlPlanCompiler` combines actions and conditions into the finite
-TradePlan graph. They perform no network I/O or order submission.
-
-A BUY entry may specify typed qkt order and sizing clauses:
+For example, the following rule uses a limit order and explicitly accepts
+a resolved failure so it can rearm after a later false observation:
 
 ```yaml
-then:
-  action: BUY
-  target: spy
-  sizing: {unit: USD, value: 1000}
-  order:
-    type: LIMIT
-    limit_price: {ref: spy.close}
-    tif: DAY
-  bracket:
-    stop_loss: 590
-    take_profit: 630
-  next: END
+rules:
+  - repeat: ON_FALSE
+    when: {op: "<=", args: [{ref: spy.ask}, 590]}
+    actions:
+      - action: BUY
+        target: spy
+        sizing: 1
+        on_failure: accept
+        order:
+          type: LIMIT
+          limit_price: {ref: spy.ask}
+          tif: DAY
 ```
 
-Currently accepted `order.type` values: `MARKET`, `LIMIT`, `STOP`,
-`STOP_LIMIT`, `TRAILING_BY`, `TRAILING_PCT`. Their price fields are
-`limit_price`, `stop_price`, and `trail`, each parsed as an
-`Expression`; `tif` supports `DAY`, `GTC`, `IOC`, `FOK`, or
-`GTD` with a mandatory `until` expression. The YAML names are our
-Python adapter design, **not** an upstream qkt AST serialization format.
+This fragment assumes a declared equity position named `spy` and a quote
+stream with the same alias. Entry sizing is a positive integer;
+`CLOSE` uses optional integer `quantity` instead. Order types accepted by the
+definition compiler are `MARKET`, `LIMIT`, `STOP`, and `STOP_LIMIT`.
+Limit and stop prices are expressions, required only for their corresponding
+order types. The definition accepts `DAY`, `GTC`, `IOC`, and `FOK`;
+the current Schwab adapter implements only DAY and GTC. Multi-leg orders
+currently require a limit and an explicit `price_effect: CREDIT` or
+`DEBIT`. Definition validity does not guarantee broker capability.
+Trailing orders, bracket clauses, and currency-denominated sizing are not
+implemented by this compiler.
 
-`SELL` has upstream qkt short-exposure semantics, **not** the existing
-Schwab CLI `SELL` meaning of selling long holdings. Any later broker adapter
-must resolve position effect explicitly. `CLOSE` is a market flatten in qkt,
-so this compiler does not accept an entry order clause on `CLOSE`.
+The current Schwab equity adapter maps BUY and SELL to their respective
+broker instructions; explicit opening of short equity exposure still needs
+position-effect support. CLOSE must resolve strategy-owned quantity before
+choosing its broker instruction. Do not infer ownership from account totals.
 
 Instrument identity is modeled explicitly: `Symbol(Reference)` has `Equity`
 and `Option` subclasses. `Option` retains required immutable contract terms:
@@ -741,27 +725,31 @@ underlying symbol, timezone-aware expiration, decimal strike and multiplier,
 put/call right, settlement and exercise conventions. `dte(as_of)` computes
 fractional calendar days without accessing a clock or market feed.
 
-**Option legs in YAML now specify only an option symbol and direction, plus an
-optional positive integer ratio.** Contract fields are supplied by an injected
-`ContractResolver`, which parses the OCC-style symbol and checks the
-metadata-provided expiration date, strike and right against the encoded values.
-The metadata lookup also supplies the underlying, expiration timestamp,
-multiplier, settlement and exercise type. Unknown symbols, mismatches, and
-missing resolver configuration fail closed. Symbol parsing alone does not
-establish authoritative contract metadata, and no Schwab metadata adapter
-is connected yet.
+Option legs are declared on the position, not the action. Each leg has a
+symbol, direction, and optional positive integer ratio. An injected
+`ContractResolver` supplies the contract metadata and validates the encoded
+expiration, strike, and right. Unknown symbols, mismatches, or a missing
+resolver fail closed. No Schwab metadata provider is connected yet.
 
-`OPEN OPTIONS` is a composite transaction, never independently submitted legs:
+For example, the following fragments define an options position and open it
+as one composite order, not independent leg submissions:
 
 ```yaml
-then:
-  action: OPEN
-  target: credit_spread
-  sizing: 1
-  legs:
-    - {side: SELL, symbol: "SPXW  261218P06000000"}
-    - {side: BUY, symbol: "SPXW  261218P05950000"}
-  next: END
+positions:
+  credit_spread:
+    type: OPTIONS
+    legs:
+      - {side: SELL, symbol: "SPXW  261218P06000000", ratio: 1}
+      - {side: BUY, symbol: "SPXW  261218P05950000", ratio: 1}
+```
+
+```yaml
+actions:
+  - action: OPEN
+    target: credit_spread
+    sizing: 1
+    on_failure: suspend
+    order: {type: LIMIT, tif: GTC, limit_price: 10, price_effect: CREDIT}
 ```
 
 For an offline test or notebook, define each option with full contract
@@ -826,12 +814,9 @@ strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 This deliberately does **not** infer SPX contract conventions from the root,
 use market quotes, or contact Schwab. Dynamic contract lookup will be
 implemented through a provider adapter separately. For now, the default
-loader rejects `OPEN OPTIONS` if no resolver is injected.
+loader rejects OPTIONS position declarations if no resolver is injected.
 
-The monitor merged in #50 remains read-only. This PR **does not enable
-`positions add --plan --submit`**; PR #51 is superseded. Runtime capabilities,
-fill progression and order risk checks require
-separate implementation.
+The monitor remains read-only. `positions add --plan --submit` is not enabled. Durable reservations, broker transport, ownership reconciliation and recovery remain prerequisites for live execution.
 
 ### Loading a TradePlan from a notebook
 
