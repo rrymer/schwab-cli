@@ -77,7 +77,8 @@ def list_instances(*, plan_path=None, path=None):
     ids = [row["instance_id"] for row in rows]
     summaries = []
     for row in rows:
-        plan_id = json.loads(row["activation"] or "{}").get("plan")
+        metadata = json.loads(row["activation"] or "{}")
+        plan_id = metadata.get("plan")
         same_definition = definition_hash is not None and row["definition_hash"] == definition_hash
         if plan is not None and not same_definition and plan_id != plan.id:
             continue
@@ -87,8 +88,10 @@ def list_instances(*, plan_path=None, path=None):
             status = "Suspended"
         elif row["pending"] or row["last_rule"] == "RULE_INVOKED":
             status = "Interrupted"
-        elif (same_definition and row["active_step_key"] in plan.steps
-              and plan.steps[row["active_step_key"]].is_terminal and not row["exposed"]):
+        elif (not row["exposed"] and (
+                row["active_step_key"] in metadata.get("terminal_steps", [])
+                or (same_definition and row["active_step_key"] in plan.steps
+                    and plan.steps[row["active_step_key"]].is_terminal))):
             status = "Completed"
         else:
             status = "Unfinished"

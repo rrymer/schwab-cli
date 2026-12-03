@@ -83,6 +83,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "strategy" and args.strategy_command == "run":
             if args.list_runs:
                 return strategy.list_runs(args)
+            if args.resume is not None:
+                raise CommandError("Durable strategy resume is not enabled yet")
             if args.plan_path is not None:
                 raise CommandError("--plan requires --list; supply YAML as positional argument to run")
             if args.path is None:

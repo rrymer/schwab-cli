@@ -149,14 +149,20 @@ class SQLiteJournal(ReservationJournal):
                     _json(dict(event.data))))
         return replace(event, sequence=sequence)
 
-    def activate(self, entry_step: str, *, plan_id: str | None = None) -> StrategyEvent:
+    def activate(self, entry_step: str, *, plan_id: str | None = None,
+                 terminal_steps: tuple[str, ...] = ()) -> StrategyEvent:
         """Explicit creation only; existing identities cannot be reactivated."""
         if not isinstance(entry_step, str) or not entry_step.strip():
             raise ValueError("Entry step required")
+        if any(not isinstance(step, str) or not step for step in terminal_steps):
+            raise ValueError("Terminal step keys must be nonempty strings")
+        metadata = {"plan": plan_id} if plan_id is not None else {}
+        if terminal_steps:
+            metadata["terminal_steps"] = list(terminal_steps)
         event = StrategyEvent(kind=EventKind.PLAN_VERSION_ACTIVATED,
                               instance_id=self.instance_id, definition_hash=self.definition_hash,
                               step_key=entry_step,
-                              data={"plan": plan_id} if plan_id is not None else {})
+                              data=metadata)
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM strategy_instance WHERE instance_id=?",
                           (self.instance_id,)).fetchone():
