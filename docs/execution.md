@@ -1,6 +1,6 @@
 # Strategy runner: execution lifecycle and persistence
 
-**Design proposal, not implemented.** This document supplements [the existing TradePlan contract](tradeplan-loading.md). The immutable Strategy / StrategyStep / Rule / Action hierarchy is implemented. The runner, SQLite journal, broker adapter, instance lease and schema below are proposed. **V1 is one long-lived, monolithic, synchronous Python process with a linear event loop**: no asyncio, cron/launchd scheduling, message queue, thread pool, or concurrent rule execution. The initial runner owns one strategy instance, one underlying (possibly several option legs), and one active step. A future event-driven implementation may reuse the same contracts.
+**Current implementation and design notes.** The immutable strategy model, synchronous runner, SQLite journal, Schwab transport/order adapter, conservative recovery and read-only adoption mode are implemented. Sections explicitly labeled idealized or proposed are future design, not a promise of current capability. Automated strategy order submission is disabled. V1 uses a single-host synchronous Python process and cooperative CLI scheduler; order status polling remains blocking.
 
 An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
 
@@ -27,7 +27,7 @@ if rule is not None:
 
 `get_step()` returns the restored active `StrategyStep`; `runner.step` exposes that same step and `StrategyStep.is_terminal` identifies a step with no destination. The runner checks terminal status before fetching observations, preserving the current implementation's next-pass completion signal after ADVANCE. A terminal step returns `True` without market or broker calls and does not execute its own rules. A nonterminal step with no matching rule returns `False`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. `update_stream()` owns the observation refresh and writes the in-progress `self._context`, defaulting to Monitor's `schwab_snapshot(strategy)` for the currently supported read-only quote/equity snapshot. A custom observation provider can be injected at construction, and `update(context=...)` remains a test override that skips the fetch. This preview adapter does **not** establish broker/plan ownership and cannot authorize live trading. The context is scoped to one update and cleared after failures; missing/invalid observations fail closed.
 
-**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` to `process_order(action)` and applies the action's `on_failure` policy to its typed outcome. It routes `Log` to `process_log(action)`. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
+**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` to `process_order(action)` and applies the action's `on_failure` policy to its typed outcome. It routes `Log` to `process_log(action)` and `Adopt` to `adopt_position(action)` using a configured durable adoption service. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
 
 **Blocking order lifecycle implemented:** `process_order() -> OrderOutcome` calls `build_order(action)`, requires `order.reserve()` to succeed before submission, calls `order.submit()`, and repeatedly reads and records normalized broker status. Working/partially filled statuses wait and poll. An exception or unknown status suspends the runner and propagates the error; there is no blind retry.
 
@@ -40,35 +40,35 @@ if rule is not None:
 
 Use `outcome.succeeded`, not Boolean coercion of an enum. `act()` logs and continues for a resolved unsuccessful outcome with `on_failure: accept`; with `on_failure: suspend` (the default), it logs the reason and stops the rule. Neither policy allows unresolved broker state or failed journal writes to be ignored.
 
-The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with injected transport, context provider and ownership resolver. The production transport, atomic durable reservation journal, durable ownership reconciliation and recovery remain incomplete. Suspension is in memory with error logging; external notifications are not wired. This is **not live trading ready**.
+The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with injected transport, context provider and ownership resolver. Production transport, atomic reservations and linked-order recovery primitives exist. Durable suspension is journaled when an execution identity is configured. Full production order authorization and account reconciliation remain incomplete; external notifications are not wired. This is **not live trading ready**.
 
-**Rule-owned repeat:** `Rule.repeat` now defines `ONCE`, `ON_FALSE` or `ALWAYS` for the **whole ordered action list**. Actions have no repeat property. `evaluate_rules()` observes all predicates and selects the first eligible true rule; a consumed true rule does not hide later eligible rules. After invocation, `ONCE` disarms; `ON_FALSE` rearms only after a later observed false; `ALWAYS` can run again once the previous blocking pass is resolved. These eligibility flags currently exist in memory and **must be restored from the durable journal** before live submission. The runner marks a rule consumed before its first action so an exception does not immediately cause an in-process replay.
+**Rule-owned repeat:** `Rule.repeat` now defines `ONCE`, `ON_FALSE` or `ALWAYS` for the **whole ordered action list**. Actions have no repeat property. `evaluate_rules()` observes all predicates and selects the first eligible true rule; a consumed true rule does not hide later eligible rules. After invocation, `ONCE` disarms; `ON_FALSE` rearms only after a later observed false; `ALWAYS` can run again once the previous blocking pass is resolved. Durable runners record invocation, completion and false observations; startup restores eligibility. Repeated order reservations remain conservatively blocked. The runner marks a rule consumed before its first action so an exception does not immediately cause an in-process replay.
 
-**Progression still in memory:** `advance_step()` follows `StrategyStep.destination` and changes `active_step_key` without persistence. Before live execution it must reconcile pending broker effects and durably commit `STEP_ADVANCED` before moving the pointer. The existing monitor remains read-only.
+**Progression:** durable runners commit `STEP_ADVANCED` before changing the pointer; transient diagnostic runners do not persist state. The existing monitor remains read-only.
 
-The CLI dispatcher now constructs finite monitoring tasks and drives them through `TaskGroup`. StrategyRunner conversion remains deferred; the runner itself does not require cron, an event queue or asyncio.
+The CLI dispatcher now constructs finite monitoring tasks and drives them through `TaskGroup`. Strategy updates and companion dashboards use the cooperative scheduler; the runner itself does not require cron, an event queue or asyncio.
 ## Startup and recovery: construct a coherent runner
 
-Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/tradeplans/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
+Runner construction is separate from steady-state evaluation. `StrategyRunnerStartup.start()` explicitly activates a fresh instance using an acquired journal; `resume()` restores an existing instance only. The caller supplies the exact YAML definition; the journal stores its hash, not its contents.
 
 ~~~mermaid
 flowchart TD
-    A["StrategyRunnerStartup.resume(instance_id)"] --> B["RecoveryJournal.recover()"]
-    B --> C{"Exists, exact definition and valid step?"}
-    C -- No --> X["StartupReconciliationError"]
-    C -- Yes --> D{"Any unresolved invocations?"}
-    D -- Yes --> X
-    D -- No --> E["BrokerReconciler.reconcile()"]
-    E --> F{"No discrepancies?"}
-    F -- No --> X
-    F -- Yes --> G["Return StrategyRunner at saved step"]
+    A["resume(instance_id)"] --> B["Recover journal state"]
+    B --> C{"Identity, hash and step valid?"}
+    C -- No --> X["Refuse recovery"]
+    C -- Yes --> D{"Active rule or pending order?"}
+    D -- Neither --> E["Reconcile account"]
+    D -- Linked order with matching active rule --> F["Restore order and pointers"]
+    D -- Other interrupted state --> X
+    F --> E
+    E -- Discrepancy --> X
+    E -- OK --> G["Return initialized runner"]
+    G --> H["Next update: fresh rules or poll restored order"]
 ~~~
 
-**Current status:** the startup class and dependency protocols are implemented; the concrete SQLite `RecoveryJournal` and Schwab `BrokerReconciler` are **not**. The current factory conservatively refuses any unresolved invocation rather than attempting broker discovery. Later recovery logic must explicitly reconcile such cases and persist its conclusions before constructing a live runner. Even when startup succeeds using injected fakes, the resulting runner remains **read-only**: it cannot submit an order or claim live trading readiness.
+A restored order skips reserve and submit. It retains the exact reserved payload and linked ID. After terminal resolution, only rule completion or a final ADVANCE is permitted; any other remaining actions suspend. Interrupted rules without linked orders, unlinked reservations, changed hashes and durably suspended instances fail closed. No automated discovery or replay of uncertain submissions.
 
-Explicit activation of a **new** strategy instance must be a separate API with its own durable creation event. Calling `resume()` against an empty database must raise, never infer a new strategy at its entry step. This prevents journal loss or an incorrect database path from silently restarting trading.
-
-Future startup will hold a single-instance lock/lease throughout replay, broker reconciliation and the transfer to the runner. The returned runner should ultimately retain reconciled action eligibility, working-order references and the journal handle, not just its active step. The current slice restores the active step only; the other projections remain implementation work.
+The generic linked-order recovery path is available through the Python API with injected dependencies. CLI resume is available only in `--adopt-only` mode at a clean rule boundary; it refuses pending broker orders. The journal session must remain acquired for the entire runner lifetime.
 
 ## 1. Idealized event loop
 
@@ -357,7 +357,9 @@ journal.append(event)
 
 Never send tokens, account identifiers, or other secrets in diagnostic event data.
 
-## 3. Database schema ERD
+## 3. Historical proposed database schema ERD
+
+The diagram below is retained as design history. The implemented schema is version 2 in [database.md](database.md); there is no strategy-definition table, lease table or separate observation table. YAML remains authoritative.
 
 **Chosen journal backend: SQLite only for v1**, through Python's standard-library `sqlite3`, behind a small `Journal` ABC. No Git-backed journal, no optional production backend, and no extra event-sourcing framework. Use foreign keys, explicit transactions and an appropriately durable journal mode/settings. The database records definition identity, durable decisions and broker correlation; broker order state is **not** a locally writable authority. A materialized projection may be rebuilt from events, but must never discard an unresolved reservation.
 
@@ -435,7 +437,7 @@ erDiagram
 
 The STRATEGY_EVENT key is composite (instance_id, sequence). Mermaid PK,FK labels are diagram annotations; the implementation must express composite primary and foreign keys explicitly. JSON means validated TEXT in SQLite; timestamps are stored in a documented UTC format.
 
-### Table responsibilities
+### Proposed table responsibilities (historical)
 
 | Table | Invariants / constraints |
 | --- | --- |
@@ -447,7 +449,7 @@ The STRATEGY_EVENT key is composite (instance_id, sequence). Mermaid PK,FK label
 | BROKER_OBSERVATION | Optional immutable snapshots/fill evidence. Auditable, not authoritative for future status; always refresh broker state on restart. |
 | INSTANCE_LEASE | Exclusive dispatcher identity, expiry and fencing generation. A lock cannot cancel a request already in flight. |
 
-### SQLite implementation policy
+### Original SQLite design policy (historical)
 
 Use `sqlite3` from the Python standard library with one writer connection owned by the linear runner. Enable `PRAGMA foreign_keys=ON` on each connection; set an explicit lock wait (`busy_timeout`) and fail closed if a write cannot be committed. Use WAL for normal single-host operation where supported, and choose a durability policy (for example `PRAGMA synchronous=FULL`) that is tested against the deployment filesystem. No transaction may remain open while making a network request to Schwab.
 
@@ -462,18 +464,18 @@ For ACTION_REARMED, CONDITION_FALSE_OBSERVED, STEP_ADVANCED and RUN_SUSPENDED, t
 
 **Schema simplification for first delivery:** STRATEGY_DEFINITION, STRATEGY_INSTANCE, STRATEGY_EVENT, ACTION_INVOCATION and BROKER_ORDER_LINK are core. BROKER_OBSERVATION is optional if live broker queries and durable summary events suffice. INSTANCE_LEASE may be realized as a single-host process lock for v1, but dual-process dispatch must be impossible before enabling live submissions.
 
-## 4. Recovery matrix
+## 4. Recovery matrix (implemented conservative policy)
 
 | Failure boundary | Safe continuation |
 | --- | --- |
-| Before ACTION_RESERVED commit | No broker call authorized; reevaluate from new snapshot |
-| After reservation commit but before request | Could have been sent; discover or suspend |
-| Response lost / timeout | Search broker orders and executions, or suspend |
-| Broker accepted before ORDER_LINKED commit | Discover uniquely and link, else suspend |
+| Before ACTION_RESERVED commit | Resume fresh evaluation only if no active rule; otherwise refuse |
+| Reservation committed, no linked ID | Refuse recovery; operator review |
+| Response lost / timeout | Refuse recovery without linked ID |
+| Broker accepted before ORDER_LINKED commit | Refuse recovery; manual linking is not yet exposed in CLI |
 | After link commit, before final fill observed | Rebuild handle and fetch fresh broker state |
 | CANCEL requested but not confirmed | Wait/reconcile; no replacement yet |
-| STEP_ADVANCED committed but pointer not updated | Replay restores destination exactly once |
-| Definition altered or reordered | Keep pinned version; require approved migration |
+| STEP_ADVANCED committed but rule incomplete | Refuse recovery; clean rule boundary restores destination |
+| Definition altered or reordered | Reject hash mismatch; no migration implemented |
 | Lease lost during dispatch | Stop writes and dispatch; new owner reconciles first |
 
 A matching order is not automatically an unambiguous order: account, full legs, side, quantity, time and price may still coincide with an unrelated manual trade. If attribution cannot be proven, suspend rather than guessing.
@@ -557,12 +559,14 @@ Dry-run journal output defaults to indented JSON on an interactive terminal and 
 
 ### Persisted instance discovery
 
-`tradeplans strategy run --list` lists durable SQLite instances. `tradeplans strategy run --list --plan plan.yaml` filters by the SHA-256 of the exact YAML bytes, or the recorded logical strategy ID when activation metadata is available. YAML remains the definition source of truth. Unfinished/unknown instances sort first, then newest journal activity within each group. A terminal step is recognized from activation terminal-step metadata or the exact matching YAML, and only when no incomplete rule, unresolved reservation, residual ownership or suspension exists; otherwise older records may be labeled unfinished. IDs display as unique prefixes (minimum eight characters), accepted by the read-only prefix resolver. Listing performs no broker calls or execution writes. Dry-run JSONL journals are not durable instances. Live activation/resume remain disabled at the CLI until recovery and safety wiring are complete.
+`tradeplans strategy run --list` lists durable SQLite instances. `tradeplans strategy run --list --plan plan.yaml` filters by the SHA-256 of the exact YAML bytes, or the recorded logical strategy ID when activation metadata is available. YAML remains the definition source of truth. Unfinished/unknown instances sort first, then newest journal activity within each group. A terminal step is recognized from activation terminal-step metadata or the exact matching YAML, and only when no incomplete rule, unresolved reservation, residual ownership or suspension exists; otherwise older records may be labeled unfinished. IDs display as unique prefixes (minimum eight characters), accepted by the read-only prefix resolver. Listing performs no broker calls or execution writes. Dry-run JSONL journals are not durable instances. Live order submission remains disabled. Read-only adoption activation and clean-boundary resume are available with `--adopt-only`.
 
 ### Conservative recovery (Python API)
 
-StrategyRunnerStartup.start explicitly activates a new instance under an acquired SQLiteJournal session. resume restores a clean rule boundary or one linked unresolved trade with a matching active rule and canonical action path (`step/rule[0]/action[0]`). Inject a broker reconciler and an order restoration factory (SchwabOrder.restore with fresh transport and ownership dependencies). No reservation or submission is repeated. The first update polls the restored order without evaluating conditions; after terminal resolution it applies the pinned failure policy and permits only an empty remainder or a final ADVANCE. Other interrupted sequences and missing broker IDs fail closed. Polling remains synchronous. CLI resume and live submission remain disabled pending concrete account reconciliation and runtime wiring. No automatic order discovery or retry of ambiguous writes.
+StrategyRunnerStartup.start explicitly activates a new instance under an acquired SQLiteJournal session. resume restores a clean rule boundary or one linked unresolved trade with a matching active rule and canonical action path (`step/rule[0]/action[0]`). Inject a broker reconciler and an order restoration factory (SchwabOrder.restore with fresh transport and ownership dependencies). No reservation or submission is repeated. The first update polls the restored order without evaluating conditions; after terminal resolution it applies the pinned failure policy and permits only an empty remainder or a final ADVANCE. Other interrupted sequences and missing broker IDs fail closed. Polling remains synchronous. CLI linked-order resume and live submission remain disabled; clean-boundary adoption resume is available. No automatic order discovery or retry of ambiguous writes.
 
 ### Adopt existing holdings (read-only broker mode)
 
 Use `tradeplans strategy run plan.yaml --adopt-only --once` to create a durable instance and evaluate one update. Use `--adopt-only --resume INSTANCE_ID` to resume a clean rule boundary. This mode does not install an order factory. All order actions fail closed. ADOPT requires an explicit positive quantity, ONCE entry rule and SUSPEND failure policy. Account position references use account.positions.ALIAS.quantity or is_flat; positions.ALIAS refers to attributed holdings. Adoption supports long equities and single long standard equity options. The journal commits POSITION_ADOPTED and ownership in one transaction, checks claims across all instances, and refuses unresolved reservations. Broker reads check account quantities and conflicting working orders within the available order history (364 days, reject capped results). Manual activity remains an external race and aggregate holdings cannot establish lot attribution. Do not trade manually in instruments under management. No broker writes are enabled. No abandonment/release operation yet.
+
+The adoption service uses account-bound GET requests, verifies exact declared symbols and signed quantities, rejects conflicting working orders (including child orders), and checks existing claims against available holdings. Its snapshot injects separate account and journal-owned quantities into the common evaluator. The current adapter parameter is named `simulated_positions` even when passed real journal-owned quantities; this is an implementation naming artifact, not synthetic ownership. No POST or DELETE transport is installed. A trade action suspends. Use an isolated database for testing because ownership claims persist and cannot yet be released through the CLI.

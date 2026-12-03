@@ -526,7 +526,7 @@ The journal's job is to preserve **decisions and correlation**, not to compete w
 
 The critical ordering is **durably commit `ACTION_RESERVED` before sending a broker request** (for example, a committed append in SQLite or a file append with appropriate durability guarantees), then link the broker order ID as soon as known. A crash after reservation but before receiving the ID leaves an **ambiguous submission**, not permission to retry. Reconciliation searches account orders/executions with instrument, parameters, account, and submission time, but an ambiguous match leads to suspension and notification.
 
-On restart, the runner loads the **exact saved strategy version**, replays its events to find the active step, reservations, and last false observations, reconstructs each known `SchwabOrder` from the recorded broker identifiers and its immutable source `Action`, and fetches fresh Schwab order and position state. It also investigates reservations without a linked broker ID. **Only after reconciliation succeeds** does rule evaluation resume. Nothing automatically reruns simply because an in-memory object was lost.
+On restart, the caller supplies the exact original YAML bytes; SQLite verifies their hash. A clean rule boundary resumes fresh evaluation. A linked unresolved order with a matching active rule can be reconstructed through the Python API and polled without submission. Other interrupted rule sequences, unlinked reservations, hash mismatches and durably suspended instances refuse recovery. CLI adoption resume supports only clean rule boundaries.
 
 This avoids relying on a broker-provided *idempotency key* or an elaborate transactional order database. It **does not** magically guarantee exactly-once external side effects across an unknowable network failure: when the result cannot be proven, the runner fails closed instead of resubmitting. Journal writes, broker HTTP posts, and Git synchronization are not one atomic transaction. Git can receive asynchronous backups, but the primary reservation journal must be durably available **locally before submission**.
 
@@ -577,7 +577,7 @@ These are observable behaviors to implement and test with **broker calls patched
 | Entry is rejected or expires without any fill | Notify and mark the strategy/action stalled; no blind retry or silent completion |
 | True higher-priority rule whose actions were consumed | Skip it, allowing a later eligible rule to fire |
 | `ADVANCE` after confirmed flat position | Journal the step change and activate destination; without `ADVANCE`, stay |
-| Crash after durable reservation, before broker ID | Query recent broker activity; **never** blind-retry; suspend if identification is ambiguous |
+| Crash after durable reservation, before broker ID | Refuse recovery; **never** blind-retry |
 | Crash after broker ID recorded | Reconstruct a fresh `SchwabOrder` handle, retrieve its current state, resume only after reconciliation |
 | Strategy YAML reordered/changed after execution | Demand explicit migration; never inherit action eligibility by coincidental array index |
 | Option spread with unmatched residual leg | Do not declare flat, submit an implicit leg order, or advance; notify/suspend |
@@ -593,11 +593,11 @@ First implement the typed immutable definition + loader/validation, then the sim
 
 ## Current implementation and usage
 
+Earlier worked examples and acceptance cases describe intended semantics, not an enabled production trading runtime. In particular cancellation, repeated order reservation, version migration and automated broker submission remain unavailable.
+
 The current parser accepts the `strategy.positions`, `strategy.steps`, and
 ordered `rules/actions` hierarchy described above. Legacy `plan.blocks`,
-`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring
-are read-only; the execution adapter remains gated on durable reservations,
-ownership reconciliation, and a production broker transport.
+`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring are read-only. Explicit adoption mode persists ownership locally but cannot submit broker orders. Live execution remains gated on production authorization and account reconciliation.
 
 ### Example `myplan.yaml`
 
@@ -679,7 +679,7 @@ supplied context mappings.
 
 The immutable definitions live in `core.py`: abstract `Action`, ordinary
 `NamedAction`, abstract `Trade` with `Buy`, `Sell`, `Open`, and `Close`,
-plus `Cancel`, `Log`, and argument-free `Advance`.
+plus `Cancel`, `Adopt`, `Log`, and argument-free `Advance`.
 `ExpressionCompiler`, `ActionCompiler`, and `StrategyCompiler` in
 `semantics.py` compile expressions, actions, and the strategy hierarchy.
 Compilation does not submit orders.
@@ -729,7 +729,7 @@ Option legs are declared on the position, not the action. Each leg has a
 symbol, direction, and optional positive integer ratio. An injected
 `ContractResolver` supplies the contract metadata and validates the encoded
 expiration, strike, and right. Unknown symbols, mismatches, or a missing
-resolver fail closed. No Schwab metadata provider is connected yet.
+resolver fail closed. Adoption mode injects the Schwab chain resolver for standard American-style physically settled equity options; other loaders still require explicit resolver injection.
 
 For example, the following fragments define an options position and open it
 as one composite order, not independent leg submissions:
@@ -812,11 +812,9 @@ strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 ```
 
 This deliberately does **not** infer SPX contract conventions from the root,
-use market quotes, or contact Schwab. Dynamic contract lookup will be
-implemented through a provider adapter separately. For now, the default
-loader rejects OPTIONS position declarations if no resolver is injected.
+use market quotes, or contact Schwab. The default loader rejects OPTIONS declarations if no resolver is injected. Adoption mode explicitly supplies the restricted Schwab metadata provider.
 
-The monitor remains read-only. `positions add --plan --submit` is not enabled. Durable reservations, broker transport, ownership reconciliation and recovery remain prerequisites for live execution.
+The monitor remains read-only. Both strategy submission paths are disabled; durable reservations and linked-order recovery exist, but complete production authorization and reconciliation are not yet wired.
 
 ### Loading a TradePlan from a notebook
 
@@ -864,3 +862,64 @@ lower-level interface:
 plan = YamlDocumentLoader().load(yaml_text)
 ```
 
+
+### Adopt an existing position
+
+`ADOPT` is an ordinary named action, not a trade. It requires a declared target, positive integer quantity, an ONCE rule in the entry step, and the default SUSPEND failure policy. It accepts optional id/name but no order, sizing or price fields. For initial delivery, supported positions are long equities and single long standard American-style physically settled equity options (ratio 1). Account references resolve exact symbols, not underlying tickers or inferred spread structures.
+
+| Reference | Meaning in adoption mode |
+| --- | --- |
+| `account.positions.long_call.quantity` | Signed matching broker account quantity |
+| `account.positions.long_call.is_flat` | Matching account quantity equals zero |
+| `positions.long_call.quantity` | This instance's attributed quantity |
+| `positions.long_call.is_flat` | This instance has no attributed quantity |
+
+PnL and market value are not implemented for these adoption observations. The account namespace is supplied by the adoption runtime, not by ordinary preview or live-quote dry run. Offline synthetic contexts may supply explicit values, but ADOPT itself requires the durable service and is not simulated.
+
+Complete illustrative plan (replace the example symbol and prices with the actual position; these are not trading recommendations):
+
+```yaml
+strategy:
+  id: manage_existing_call
+  name: Manage existing call
+  version: 1
+  streams:
+    call: {source: "SCHWAB:IBIT  270115C00035000", timeframe: quote}
+  positions:
+    long_call:
+      type: OPTIONS
+      legs:
+        - {symbol: "IBIT  270115C00035000", side: BUY, ratio: 1}
+  entry: enter
+  steps:
+    enter:
+      destination: manage
+      rules:
+        - name: adopt_call
+          repeat: ONCE
+          when: {op: ">=", args: [{ref: account.positions.long_call.quantity}, 1]}
+          actions:
+            - {action: ADOPT, target: long_call, quantity: 1}
+            - {action: ADVANCE}
+    manage:
+      destination: done
+      rules:
+        - name: stop_loss
+          repeat: ONCE
+          when: {op: "<=", args: [{ref: call.bid}, 0.50]}
+          actions:
+            - {action: CLOSE, target: long_call, order: {type: MARKET, tif: DAY}}
+            - {action: ADVANCE}
+        - name: take_profit
+          repeat: ONCE
+          when: {op: ">=", args: [{ref: call.bid}, 2.00]}
+          actions:
+            - {action: CLOSE, target: long_call, order: {type: LIMIT, tif: GTC, limit_price: 2.00}}
+            - {action: ADVANCE}
+    done:
+      rules: []
+```
+
+Run only the entry update with `tradeplans strategy run plan.yaml --adopt-only --once`. This reads broker holdings, checks outstanding orders and all existing local claims, records POSITION_ADOPTED and advances. Account exposure is unchanged. A second invocation without resume creates a different instance; it cannot claim already allocated contracts. To inspect or resume, use `tradeplans strategy run --list --plan plan.yaml` and `tradeplans strategy run plan.yaml --adopt-only --resume INSTANCE_ID --once`.
+
+The CLOSE rules above are future trading intent: if triggered in adoption mode, execution suspends without sending an order. A missing quote, contract metadata discrepancy, external holdings mismatch or conflicting order prevents safe continuation. The contract resolver uses exact chain metadata and rejects unsupported or missing terms. Manual trades can race account reads; local allocation is not tax-lot attribution or a broker-side lock. Ownership release is not implemented. Test with an isolated database before claiming real holdings.

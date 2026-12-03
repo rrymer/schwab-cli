@@ -6,6 +6,8 @@
 >
 > **Scope:** This is a compact, independently written implementation reference for the existing qkt language and the specific semantic boundaries that matter to Schwab CLI. Examples and grammar below are illustrative summaries; consult the upstream docs for exhaustive accepted forms and parser diagnostics. **Uppercase keywords are qkt constructs; they are not Schwab CLI commands.**
 
+**TradePlans extension:** The local YAML language now includes `ADOPT` and `account.positions.<alias>.quantity` / `is_flat` for explicit ownership adoption. These are TradePlans-specific extensions, not claims about upstream qkt grammar. See [the implemented adoption syntax](../tradeplan-loading.md#adopt-an-existing-position).
+
 ## 1. Files and top-level ordering
 
 qkt's top-level document is a `STRATEGY` or a `PORTFOLIO`. In a strategy, sections appear **in this order**:

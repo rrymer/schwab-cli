@@ -1,9 +1,9 @@
 # SQLite schema
 
-Current version: **1** (SQLite PRAGMA user_version). The authoritative SQL
+Current version: **2** (SQLite PRAGMA user_version). The authoritative SQL
 is [schema.sql](../src/tradeplans/store/schema/schema.sql). Migration 001 creates
 the same layout for empty databases or adopts a validated legacy version 0
-database without changing its records.
+database without changing its records. Migration 002 adds durable strategy execution tables while preserving the legacy account position cache.
 
 | Table | Column | Type | Meaning |
 | --- | --- | --- | --- |
@@ -26,6 +26,25 @@ a newly observed instrument, its tracking UUID may become the position UUID.
 This is not proof of a particular fill. No foreign-key relationship between
 the tables is asserted in version 1.
 
+## Durable strategy execution (version 2)
+
+The YAML file remains authoritative. SQLite stores its SHA-256 hash, not the definition.
+
+| Table | Key | Purpose |
+| --- | --- | --- |
+| strategy_instance | instance_id | Definition hash, hashed account identity, active step and suspension flag |
+| strategy_event | instance_id, sequence | Ordered event kind, step/action path, invocation ID, timestamp and JSON data |
+| action_invocation | instance_id, invocation_id | Reserved action, target, exact broker payload, order ID and resolved flag |
+| broker_order_link | account_key, order_id | Unique attribution to an instance and invocation |
+| strategy_owned_leg | instance_id, target, asset_type, symbol | Signed attributed quantity, not aggregate holdings or tax lots |
+| broker_fill_projection | account_key, order_id, leg_index | Cumulative observed filled quantity for idempotent accounting |
+
+A partial unique index permits only one unresolved order invocation per instance. Broker order links are unique by account/order ID and by instance/invocation. The execution session uses an exclusive OS lock on the database's companion `.execution.lock` file, with short SQLite transactions and FULL synchronous commits. This is single-host coordination, not a broker-side lock.
+
+`POSITION_ADOPTED` records an explicit local claim of existing holdings. The event and signed ownership projection are committed together; no action_invocation or broker_order_link is created. Adoption requires an active matching rule, sufficient unallocated holdings and no unresolved strategy order in that account. Claims in other instances, including suspended instances, count toward allocation. No migration is needed for this event kind. No automatic release of ownership exists.
+
+Activation events store logical strategy ID and terminal-step metadata for instance discovery. `strategy run --list [--plan YAML]` reads existing records without activating a strategy or accessing Schwab. See [execution](execution.md) for recovery restrictions.
+
 ## Migration policy
 
 Update the static schema and add a numbered migration for every future schema
@@ -34,5 +53,4 @@ Migration SQL executes inside BEGIN IMMEDIATE and updates user_version in
 the same transaction; errors roll back both DDL and the version. Never
 downgrade an unknown future version. Test migration against a realistic
 prior-version database and ensure packaged SQL resources are available.
-The validator currently recognizes only the version 1 shape and its legacy
-equivalent; version 0 with unrelated tables is rejected.
+The validator recognizes the supported version 1 and 2 schema shapes and the validated legacy version 0 equivalent; version 0 with unrelated tables is rejected.

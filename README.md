@@ -2,7 +2,7 @@
 
 TradePlans is a Python library for defining, validating, monitoring and, ultimately, executing declarative trading strategies. Charles Schwab is the current broker integration. The command-line interface provides account monitoring, market data, analytics, alerts, explicit order submission and strategy previews.
 
-**Development status:** YAML strategy loading, validation and read-only monitoring are implemented. The strategy execution engine and Schwab order adapter are under development; automated strategy trading is not enabled. Production transport, durable execution reservations, ownership reconciliation and recovery are still required.
+**Development status:** YAML loading, diagnostic execution, synthetic playback, durable journal/recovery primitives and explicit read-only broker adoption are implemented. Automated strategy order submission remains disabled. Live order authorization, complete account reconciliation and production order-factory wiring are still required.
 
 ## Create a strategy
 
@@ -669,7 +669,7 @@ See [database schema documentation](docs/database.md) for table and index
 semantics.
 
 
-### YAML TradePlans (validated preview only)
+### YAML TradePlans (preview, simulation and adoption)
 
 Use the same YAML parser from the CLI and from notebooks:
 
@@ -691,9 +691,25 @@ a step without a destination is terminal. Ordinary actions accept
 `on_failure: accept` or `on_failure: suspend` (default). Unresolved broker
 effects cannot be accepted. Legacy blocks, then/next and STOP are unsupported.
 The loader safely parses, compiles and validates the finite plan graph.
-No strategy orders are submitted, and `--plan ... --submit` is rejected until
-execution safeguards and durable reconciliation are implemented. See
+No strategy orders are submitted. Both `positions add --plan ... --submit` and `strategy run ... --submit` remain disabled. See
 [TradePlan loading](docs/tradeplan-loading.md) for the current supported subset.
+
+### Adopt an existing position
+
+Use the [complete adoption example](docs/tradeplan-loading.md#adopt-an-existing-position) with the exact option contract or equity symbol you already hold.
+
+```bash
+uv run tradeplans strategy run plan.yaml --adopt-only --once
+uv run tradeplans strategy run --list --plan plan.yaml
+uv run tradeplans db tail INSTANCE_ID -n 20
+uv run tradeplans strategy run plan.yaml --adopt-only --resume INSTANCE_ID --once
+```
+
+The first command starts a fresh durable instance and evaluates one update. The resume command restores an existing clean rule boundary, checks the exact YAML hash and reconciles account holdings. Listing is offline and sorts unfinished runs first, newest activity first within each group; unique instance ID prefixes are accepted for resume. Without `--once`, adoption mode polls until completion, suspension or interruption.
+
+`ADOPT` claims a specified quantity of existing long equity shares or single-leg standard long equity option contracts. It does not buy, sell, cancel, or move securities at Schwab. `account.positions.<alias>.quantity` reports the matching account holding; `positions.<alias>.quantity` reports this instance's attributed quantity. Claims are persistent in SQLite. Do not manually trade the same instruments during management; aggregate holdings cannot establish individual lot attribution. There is no ownership-release or abandonment command yet. Test with mocks or an isolated database before adopting real holdings.
+
+The option loader in adoption mode requires exact Schwab chain metadata; missing or unsupported terms fail closed. Adoption mode does not support dashboard, synthetic data, or a separate JSONL journal. A triggered trade action suspends rather than submitting. See [execution architecture](docs/execution.md#adopt-existing-holdings-read-only-broker-mode) for operational limits.
 
 ### Terminal dashboard
 
