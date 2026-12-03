@@ -237,7 +237,9 @@ class SQLiteJournal(ReservationJournal):
                         or claimed * qty < 0 or abs(claimed) + abs(qty) > abs(actual)):
                     raise JournalError("Insufficient unallocated account holdings")
             for (asset, symbol), qty in requested.items():
-                db.execute("INSERT INTO strategy_owned_leg VALUES (?,?,?,?,?)",
+                db.execute("""INSERT INTO strategy_owned_leg VALUES (?,?,?,?,?)
+                    ON CONFLICT(instance_id,target,asset_type,symbol)
+                    DO UPDATE SET quantity=excluded.quantity""",
                            (self.instance_id, target, asset, symbol, qty))
             return self._append(db, event)
 

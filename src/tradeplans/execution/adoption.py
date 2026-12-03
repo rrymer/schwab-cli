@@ -92,6 +92,7 @@ class AccountAdopter:
         return ()
 
     def snapshot(self):
+        self.check_orders()
         holdings = self.holdings()
         self.verify_claims(holdings)
         owned = {alias: self.journal.owned_legs(alias).get(key, 0)

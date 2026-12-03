@@ -7,7 +7,7 @@ import json
 from pathlib import Path
 
 from tradeplans.store import database
-from tradeplans.strategy.loader import YamlDocumentLoader
+from tradeplans.strategy.loader import YamlDocumentLoader, DocumentLoadError
 
 
 @dataclass(frozen=True)
@@ -68,11 +68,21 @@ def resolve_instance_id(prefix, *, path=None):
 
 def list_instances(*, plan_path=None, path=None):
     plan = None
+    plan_id_filter = None
     definition_hash = None
     if plan_path is not None:
         source = Path(plan_path).expanduser().read_bytes()
         definition_hash = sha256(source).hexdigest()
-        plan = YamlDocumentLoader().load(source.decode("utf-8"))
+        loader = YamlDocumentLoader()
+        document = loader._parse_mapping(source.decode("utf-8-sig"))
+        definition = document.get("strategy")
+        if not isinstance(definition, dict) or not isinstance(definition.get("id"), str):
+            raise DocumentLoadError("Plan filter requires strategy.id")
+        plan_id_filter = definition["id"]
+        # Listing must not resolve option metadata or call a broker.
+        if all(isinstance(p, dict) and str(p.get("type")).upper() == "EQUITY"
+               for p in definition.get("positions", {}).values()):
+            plan = loader.load(source.decode("utf-8-sig"))
     rows = _read(path)
     ids = [row["instance_id"] for row in rows]
     summaries = []
@@ -80,17 +90,17 @@ def list_instances(*, plan_path=None, path=None):
         metadata = json.loads(row["activation"] or "{}")
         plan_id = metadata.get("plan")
         same_definition = definition_hash is not None and row["definition_hash"] == definition_hash
-        if plan is not None and not same_definition and plan_id != plan.id:
+        if plan_id_filter is not None and not same_definition and plan_id != plan_id_filter:
             continue
         if same_definition and plan_id is None:
-            plan_id = plan.id
+            plan_id = plan_id_filter
         if row["suspended"]:
             status = "Suspended"
         elif row["pending"] or row["last_rule"] == "RULE_INVOKED":
             status = "Interrupted"
         elif (not row["exposed"] and (
                 row["active_step_key"] in metadata.get("terminal_steps", [])
-                or (same_definition and row["active_step_key"] in plan.steps
+                or (same_definition and plan is not None and row["active_step_key"] in plan.steps
                     and plan.steps[row["active_step_key"]].is_terminal))):
             status = "Completed"
         else:
