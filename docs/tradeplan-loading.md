@@ -232,7 +232,7 @@ The runner evaluates the one active step using a fresh, internally consistent ma
 
 An evaluation with **no selected rule** does nothing. The runner remains on the same step and evaluates again at the next tick. A trade firing also does **not** advance the step.
 
-Only `{action: ADVANCE}` changes the active step, to its single declared `destination`. It must be the **last action in its rule** and takes **zero arguments**: no `id`, `name`, `repeat`, `target`, or `message`. All extras fail parsing/validation. To log something first, use a separate `LOG` action. Advancing is blocked while related executions/orders have unresolved outcomes; record `STEP_ADVANCED` durably before switching the active step. Entering a terminal step with no destination ends that strategy instance.
+Only `{action: ADVANCE}` changes the active step, to its single declared `destination`. It must be the **last action in its rule** and takes **zero arguments**: no `id`, `name`, `repeat`, `target`, `message`, or `on_failure`. All extras fail parsing/validation. To log something first, use a separate `LOG` action. Advancing is blocked while related executions/orders have unresolved outcomes; record `STEP_ADVANCED` durably before switching the active step. Entering a terminal step with no destination ends that strategy instance.
 
 One example of explicit progression:
 
@@ -251,6 +251,38 @@ manage:
 
 `ADVANCE` gets an automatically derived event-path index but is never mutated to hold an `id`. Evaluation checks for false observations across **all rule predicates** where needed for `ON_FALSE` rearming, even if a higher-priority rule wins. Only the first eligible true rule executes actions.
 
+### Action failure policy
+
+Ordinary actions accept an optional `on_failure` field. The allowed values
+are `accept` and `suspend` (case-insensitive); the default is `suspend`.
+The policy applies to a **resolved unsuccessful action**, not to a rule's
+repeat eligibility or the raw broker order status.
+
+| Policy | Behavior |
+| --- | --- |
+| `accept` | Log the unsuccessful outcome and continue the ordered action list |
+| `suspend` | Log the reason, suspend the runner and stop the action list |
+
+For example, a cancellation may lose a race with a fill. A plan author can
+explicitly tolerate that resolved failure and proceed to close the remaining
+strategy-owned exposure:
+
+```yaml
+actions:
+  - {action: CANCEL, target: short_xyz, scope: PLAN_POSITION, on_failure: accept}
+  - {action: CLOSE, target: short_xyz, on_failure: suspend,
+     order: {type: MARKET, tif: DAY}}
+```
+
+Acceptance does not turn a failed action into a success, authorize an
+overlapping close, or waive ownership reconciliation. Unknown broker state,
+ambiguous submission, or journal failure still suspends regardless of policy.
+A confirmed absence of a cancellation target is intended to produce
+`NO_TARGET`, but the current ownership resolver does not yet implement that
+distinction. The runner currently logs suspension; durable suspension and
+external notification remain future work. `LOG` accepts the field but does
+not yet return a typed outcome. `ADVANCE` remains argument-free.
+
 ### Rule repeat policies
 
 Every nonterminal rule specifies `repeat` explicitly. It governs re-invocation of the **entire ordered action sequence**, not individual actions; `ADVANCE` rules also declare a repeat policy. This is invocation policy, not proof of an order fill.
@@ -263,7 +295,7 @@ Every nonterminal rule specifies `repeat` explicitly. It governs re-invocation o
 
 A false observation can rearm an `ON_FALSE` rule while its previous order remains working, but **rearmed is not executable** until the rule's previous invocation has a resolved outcome. The runner must distinguish "armed" from "broker order has reached terminal status." A working order is not automatically canceled when the price condition turns false.
 
-The runner builds and validates a broker-specific `OrderInstruction` from the immutable action and its current reconciled position, then reserves each action durably **before** any broker submission/cancellation call, and records order linkage and terminal outcomes separately. It executes an action list **in order**, allowing each action to resolve before moving to the next; cancellations must be confirmed before replacement orders are submitted. An interrupted rule sequence resumes from its durable action history, never blindly restarts at the first action. A rejected, expired, or canceled order can be terminal without having delivered the intended quantity: do not confuse *invoked*, *accepted*, *filled*, and *completed*.
+The runner builds and validates a broker-specific `OrderInstruction` from the immutable action and its current reconciled position, then reserves each action durably **before** any broker submission/cancellation call, and records order linkage and terminal outcomes separately. It executes an action list **in order**, allowing each action to resolve before moving to the next; cancellations must be confirmed before replacement orders are submitted. An interrupted rule sequence resumes from its durable action history, never blindly restarts at the first action. A rejected, expired, or canceled order can be terminal without having delivered the intended quantity: do not confuse *invoked*, *accepted*, *filled*, and *completed*. Apply the declared action failure policy only after a resolved outcome; unresolved effects always block progression.
 
 All trading rules affecting the same position are serialized by the runner. A new rule may explicitly cancel a working order from another action, but it must first settle that cancellation and reconcile its fills before submitting overlapping close quantity. There is no automatic cancellation based merely on rule selection.
 
@@ -324,8 +356,8 @@ strategy:
           when: {op: ">=", args: [{ref: xyz.ask}, 112]}
           actions:
             - {id: 10, name: cancel_emergency, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION}
-            - {id: 20, name: market_cover, action: CLOSE, target: short_xyz,
+               scope: PLAN_POSITION, on_failure: accept}
+            - {id: 20, name: market_cover, action: CLOSE, target: short_xyz, on_failure: suspend,
                order: {type: MARKET, tif: DAY}}
 
         - id: 30
@@ -334,8 +366,8 @@ strategy:
           when: {op: ">=", args: [{ref: xyz.ask}, 108]}
           actions:
             - {id: 10, name: cancel_108, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION}
-            - {id: 20, name: limit_cover_108, action: CLOSE, target: short_xyz,
+               scope: PLAN_POSITION, on_failure: accept}
+            - {id: 20, name: limit_cover_108, action: CLOSE, target: short_xyz, on_failure: suspend,
                order: {type: LIMIT, tif: DAY, limit_price: 108}}
 
         - id: 40
@@ -344,8 +376,8 @@ strategy:
           when: {op: ">=", args: [{ref: xyz.ask}, 106]}
           actions:
             - {id: 10, name: cancel_102, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION}
-            - {id: 20, name: limit_cover_102, action: CLOSE, target: short_xyz,
+               scope: PLAN_POSITION, on_failure: accept}
+            - {id: 20, name: limit_cover_102, action: CLOSE, target: short_xyz, on_failure: suspend,
                order: {type: LIMIT, tif: DAY, limit_price: 102}}
 
         # Deepest profit threshold goes first: <=75 also meets <=80 and <=85.
@@ -355,8 +387,8 @@ strategy:
           when: {op: "<=", args: [{ref: xyz.ask}, 75]}
           actions:
             - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION}
-            - {id: 20, name: final_cover, action: CLOSE, target: short_xyz,
+               scope: PLAN_POSITION, on_failure: accept}
+            - {id: 20, name: final_cover, action: CLOSE, target: short_xyz, on_failure: suspend,
                order: {type: MARKET, tif: DAY}}
 
         - id: 60
@@ -365,8 +397,8 @@ strategy:
           when: {op: "<=", args: [{ref: xyz.ask}, 80]}
           actions:
             - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION}
-            - {id: 20, name: cover_80, action: CLOSE, target: short_xyz, quantity: 25,
+               scope: PLAN_POSITION, on_failure: accept}
+            - {id: 20, name: cover_80, action: CLOSE, target: short_xyz, quantity: 25, on_failure: suspend,
                order: {type: MARKET, tif: DAY}}
 
         - id: 70
@@ -375,8 +407,8 @@ strategy:
           when: {op: "<=", args: [{ref: xyz.ask}, 85]}
           actions:
             - {id: 10, name: cancel_working, action: CANCEL, target: short_xyz,
-               scope: PLAN_POSITION}
-            - {id: 20, name: cover_85, action: CLOSE, target: short_xyz, quantity: 25,
+               scope: PLAN_POSITION, on_failure: accept}
+            - {id: 20, name: cover_85, action: CLOSE, target: short_xyz, quantity: 25, on_failure: suspend,
                order: {type: MARKET, tif: DAY}}
 
     # The steps form a graph; declaration order is irrelevant.
@@ -407,7 +439,7 @@ The `short_entry` completion rule deliberately accepts **any confirmed short qua
 
 The runner stays in `manage` even if XYZ sits at $100 and no rule fires. If ask falls to $84 it covers up to 25 shares **once**, leaving 75; a later $79 observation covers another 25; at $74 the more urgent `<=75` rule covers **the reconciled remainder**. A gap directly to $74 skips the intermediate covers. The next confirmed flat observation selects `position_flat` and performs `ADVANCE`. No step change happens merely because an order was submitted or filled.
 
-The working squeeze limit order **stays open** until filled, explicitly canceled, or expired according to its TIF. Higher squeeze thresholds replace it through ordered `CANCEL → reconcile → CLOSE`. Profit-taking rules explicitly cancel any still-working conflicting cover first, so their market closes cannot stack with prior limit covers. A `DAY` squeeze order that expires unfilled may fire on a later false-to-true price cycle because it uses `ON_FALSE`; it does **not** auto-retry solely because it expired.
+The working squeeze limit order **stays open** until filled, explicitly canceled, or expired according to its TIF. Higher squeeze thresholds replace it through ordered `CANCEL → reconcile → CLOSE`. Profit-taking rules explicitly cancel any still-working conflicting cover first, so their market closes cannot stack with prior limit covers. A `DAY` squeeze order that expires unfilled can be eligible after a later false-to-true price cycle only if its failure was accepted or the suspended runner was explicitly recovered; it does **not** auto-retry solely because it expired. The examples deliberately suspend on unsuccessful CLOSE actions.
 
 If any entry, cover, or cancellation is only partially filled or is ambiguous, the runner reconciles broker order and position state before permitting subsequent quantity-dependent actions. It must never overcover an equity short or turn it long. More than one active rule or independent timer cannot trade this strategy simultaneously.
 
@@ -435,7 +467,7 @@ strategy:
         - repeat: ONCE
           when: {ref: positions.credit_spread.is_flat}
           actions:
-            - {action: OPEN, target: credit_spread, sizing: 1,
+            - {action: OPEN, target: credit_spread, sizing: 1, on_failure: suspend,
                order: {type: LIMIT, tif: GTC, limit_price: 5.00,
                        price_effect: CREDIT}}
         - repeat: ONCE
@@ -452,15 +484,15 @@ strategy:
           repeat: ONCE
           when: {op: "<=", args: [{ref: spx.close}, 5950]}
           actions:
-            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION}
-            - {action: CLOSE, target: credit_spread,
+            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, on_failure: accept}
+            - {action: CLOSE, target: credit_spread, on_failure: suspend,
                order: {type: MARKET, tif: DAY}}
         - name: profit_exit
           repeat: ONCE
           when: {op: ">=", args: [{ref: spx.close}, 6100]}
           actions:
-            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION}
-            - {action: CLOSE, target: credit_spread,
+            - {action: CANCEL, target: credit_spread, scope: PLAN_POSITION, on_failure: accept}
+            - {action: CLOSE, target: credit_spread, on_failure: suspend,
                order: {type: LIMIT, tif: GTC, limit_price: 1.00,
                        price_effect: DEBIT}}
     done:
