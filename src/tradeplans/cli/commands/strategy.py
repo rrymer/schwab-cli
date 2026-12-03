@@ -1,8 +1,140 @@
-"""Strategy authoring commands."""
+"""Strategy authoring and diagnostic execution commands."""
 import argparse
+import json
+import sys
+from hashlib import sha256
+from pathlib import Path
+from uuid import uuid4
 
 from tradeplans.cli.errors import CommandError
+from tradeplans.cli.tasks import Task, TaskGroup
+from tradeplans.execution.runner import StrategyRunner
 from tradeplans.strategy.scaffold import initialize_strategy
+from tradeplans.strategy.utils import get_loader
+
+
+class DiagnosticRunner(StrategyRunner):
+    """Execute local control flow; stop rather than invent an order outcome."""
+
+    def process_order(self, action):
+        self.suspend(f"Diagnostic mode reached {action.verb} {action.target}")
+        raise CommandError(
+            f"Diagnostic run stopped at {action.verb} {action.target}; "
+            "no order submitted and no step advanced. Live execution is disabled."
+        )
+
+    def process_log(self, action):
+        print(json.dumps({"mode": "diagnostic", "plan": self.strategy.id,
+                          "action": "LOG", "message": action.message}), flush=True)
+
+
+def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
+    if args.submit:
+        raise CommandError("Live strategy execution is not enabled")
+    if (args.data is not None or args.data_file is not None) and not args.dry_run:
+        raise CommandError("Synthetic data requires --dry-run")
+    if args.dry_run:
+        from tradeplans.execution.simulation import SimulatedRunner
+        from tradeplans.execution.state import StdoutJournal, EventKind
+        from tradeplans.execution.startup import RecoveredInstance
+        from tradeplans.strategy.loader import YamlDocumentLoader
+        source = Path(args.path).expanduser().read_bytes()
+        if Path(args.path).suffix.lower() not in (".yaml", ".yml"):
+            raise CommandError("Dry run requires a YAML strategy")
+        plan = YamlDocumentLoader().load(source.decode("utf-8"))
+        journal = StdoutJournal(stream=journal_stream, pretty=(False if journal_stream is not None else
+                                args.pretty if args.pretty is not None else sys.stdout.isatty()))
+        identity = RecoveredInstance(str(uuid4()), sha256(source).hexdigest(), plan.entry.key, 0)
+        runner = SimulatedRunner(plan, poll_seconds=args.interval, journal=journal, rule_recovery=identity)
+        if args.data is not None or args.data_file is not None:
+            from tradeplans.execution.playback import playback_task
+            return playback_task(runner, inline=args.data, path=args.data_file, once=args.once)
+        runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"simulated": True, "plan": plan.id})
+        print("DRY RUN: immediate synthetic fills; starts flat, no live orders or database journal.", file=sys.stderr)
+        def simulate_update():
+            finished = runner.update()
+            if runner.suspended:
+                raise CommandError(runner.suspend_reason)
+            if finished or runner.get_step().is_terminal or args.once:
+                runner._record(EventKind.PLAYBACK_FINISHED, data={
+                    "simulated": True, "reason": "terminal" if runner.get_step().is_terminal else "once",
+                    "terminal": runner.get_step().is_terminal,
+                    "positions": dict(runner.simulated_positions),
+                })
+                return True
+            return False
+        return Task(simulate_update, args.interval)
+    plan = get_loader(args.path).load()
+    runner = DiagnosticRunner(plan, poll_seconds=args.interval)
+    print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "
+          "Position observations are account totals, not strategy ownership.", flush=True)
+
+    def update() -> bool:
+        finished = runner.update()
+        print(json.dumps({"mode": "diagnostic", "plan": plan.id,
+                          "step": runner.active_step_key,
+                          "finished": finished}), flush=True)
+        return finished or args.once
+
+    return Task(update, args.interval)
+
+
+def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
+    """Dashboard is a companion task, never an independent process lifetime."""
+    if args.submit:
+        raise CommandError("Live strategy execution is not enabled")
+    if getattr(args, "journal", None) is not None:
+        if not args.dry_run or args.pretty is True:
+            raise CommandError("--journal requires --dry-run and compact JSONL (not --pretty)")
+        if primary is not None:
+            raise CommandError("Journal destination must be opened before constructing the runner")
+        from copy import copy
+        destination = Path(args.journal).expanduser()
+        # Exclusive creation prevents overwriting the plan, input data, or a prior run.
+        with destination.open("x", encoding="utf-8") as stream:
+            primary = run_task(args, journal_stream=stream)
+            nested = copy(args)
+            nested.journal = None
+            if args.dashboard:
+                from tradeplans.monitoring.simulation import journal_dashboard_task
+                from contextlib import closing
+                companion = journal_dashboard_task(destination, interval=args.dashboard_interval,
+                                                   once=False, in_place=sys.stdout.isatty())
+                if args.data is not None or args.data_file is not None:
+                    # Unpaced playback still gets a final frame; refresh intermediate
+                    # frames on monotonic time, not on every synthetic tick.
+                    import time
+                    due = float("-inf")
+                    with closing(primary.update.__self__):
+                        while True:
+                            done = primary.update()
+                            if done or time.monotonic() >= due:
+                                companion.update()
+                                due = time.monotonic() + companion.interval
+                            if done:
+                                break
+                else:
+                    TaskGroup([primary, companion], until=primary).run()
+                    companion.update()
+            else:
+                run_group(nested, primary=primary)
+        return
+    if args.data is not None or args.data_file is not None:
+        if not args.dry_run or args.dashboard:
+            raise CommandError("Synthetic data requires --dry-run without --dashboard")
+        from tradeplans.execution.playback import run_playback
+        run_playback(primary if primary is not None else run_task(args))
+        return
+    if args.dashboard:
+        if args.dry_run:
+            raise CommandError("--dry-run emits JSON lines; use dashboard separately for actual account positions")
+        from tradeplans.cli.commands.dashboard import companion_task
+        companion = companion_task(interval=args.dashboard_interval, once=args.once)
+        primary = primary if primary is not None else run_task(args)
+        # Initial dashboard snapshot even for --once / terminal plans.
+        TaskGroup([companion, primary], until=primary).run()
+    else:
+        TaskGroup([primary if primary is not None else run_task(args)]).run()
 
 
 def run(args: argparse.Namespace) -> int:
@@ -10,5 +142,8 @@ def run(args: argparse.Namespace) -> int:
         target = initialize_strategy(args.path)
         print(f"Created strategy definition: {target}")
         print("Edit the example values before use. No strategy instance activated.")
+        return 0
+    if args.strategy_command == "run":
+        run_group(args)
         return 0
     raise CommandError("Unknown strategy command")

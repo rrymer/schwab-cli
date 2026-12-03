@@ -46,7 +46,7 @@ The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with inje
 
 **Progression still in memory:** `advance_step()` follows `StrategyStep.destination` and changes `active_step_key` without persistence. Before live execution it must reconcile pending broker effects and durably commit `STEP_ADVANCED` before moving the pointer. The existing monitor remains read-only.
 
-Eventually `main` may retain active command objects and invoke each object's `update()` sequentially. The dispatcher and later task-runner conversion remain deferred; the runner itself does not require cron, an event queue or asyncio.
+The CLI dispatcher now constructs finite monitoring tasks and drives them through `TaskGroup`. StrategyRunner conversion remains deferred; the runner itself does not require cron, an event queue or asyncio.
 ## Startup and recovery: construct a coherent runner
 
 Runner construction is separate from steady-state evaluation. The new `StrategyRunnerStartup` in `src/tradeplans/execution/startup.py` owns the **resume-existing-instance** boundary: load `RecoveredInstance` through `RecoveryJournal`, verify instance identity and pinned definition hash, validate the saved active step, request broker reconciliation, and only then return a `StrategyRunner` with the restored `active_step_key`. `StrategyRunner.__init__()` accepts the step explicitly rather than blindly assuming the YAML entry step.
@@ -513,3 +513,44 @@ is not automatically wired into the CLI or runner startup. Durable reservation,
 ownership reconciliation and recovery remain prerequisites for live strategy
 execution. The legacy manual submission path is unchanged. All new transport
 tests mock HTTP and authentication; no live writes are used for verification.
+
+
+### Cooperative CLI task dispatch
+
+```bash
+tradeplans dashboard --interval 15
+tradeplans strategy run plan.yaml --dashboard --dashboard-interval 15
+```
+
+The internal TaskGroup schedules finite updates using monotonic time. The
+dashboard is a companion to strategy run and stops when the strategy ends.
+There is no public group command. Standalone dashboard supports --once,
+--include-ids, --technicals and --in-place. The companion uses append-only
+output so it does not erase strategy logs. Ctrl-C or unhandled failures stop
+the loop. HTTP remains synchronous.
+
+### Diagnostic strategy run
+
+`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations are read-only account/quote snapshots, not ownership evidence. `--submit` is rejected before any task is dispatched. A diagnostic runner may display the account dashboard using `--dashboard`. Live startup, durable replay and nonblocking order continuation remain outstanding.
+
+### Dry run and journal inspection
+
+`tradeplans strategy run plan.yaml --dry-run` emits JSON lines through StdoutJournal. Each run starts with empty synthetic holdings, a unique instance ID and SHA-256 of the loaded YAML bytes. It uses live read-only quotes but never account holdings for strategy position references. Supported trades validate resolved Schwab payloads and assume immediate complete fills; no prices, liquidity, slippage, working orders or partial fills are simulated. CANCEL reports NO_TARGET. The journal is ephemeral and no real order IDs are generated. Plain strategy run retains its stop-at-trade diagnostic behavior. --dry-run and --submit are mutually exclusive; dashboard output is separate to preserve JSON lines.
+
+`tradeplans db tail INSTANCE_ID -n 20 -f` reads committed SQLite events for one instance, using a read-only connection per poll and sequence cursors. Omit -f for a snapshot; use -n 0 -f for new events only. --source selects a database and --interval controls polling. No execution lock, migration or database creation is performed.
+
+### Offline synthetic playback
+
+`tradeplans strategy run plan.yaml --dry-run --data '{"xyz.bid":99,"xyz.ask":99.05}'`
+
+`tradeplans strategy run plan.yaml --dry-run --data-file scenario.json.gz`
+
+Inline data accepts a JSON object or array of objects. Files accept .json, .jsonl or .ndjson, with optional .gz suffix. JSON Lines files are streamed one snapshot at a time, including gzip files; ordinary JSON arrays are loaded in memory. Each flat snapshot contains finite numeric or boolean values keyed by reference name. Position references default to synthetic holdings; explicit position observations override the predicate snapshot only, never the simulated ownership ledger used for CLOSE. No live quote, account, credential or database access is required. Playback runs without polling sleeps, stops at terminal step or input exhaustion (or --once), and emits snapshot indices and a completion reason. Exhaustion does not imply completion of the strategy. Immediate assumed fills remain the simulation model; no resting limit orders or actual short-sale execution are tested.
+
+Dry-run journal output defaults to indented JSON on an interactive terminal and compact JSON Lines when redirected or piped. Override with `--pretty` or `--jsonl`. The event schema is identical in either format.
+
+### Simulation dashboard and journal files
+
+`tradeplans strategy run plan.yaml --dry-run --data-file scenario.jsonl.gz --journal run.jsonl` writes a new compact JSONL journal instead of printing events. Existing files are never overwritten. Without --journal, stdout behavior is unchanged. --pretty is incompatible with a journal file.
+
+`tradeplans dashboard --journal run.jsonl --in-place` follows the simulation journal without Schwab authentication; add --once for a final snapshot. `tradeplans strategy run plan.yaml --dry-run --data-file scenario.jsonl.gz --journal run.jsonl --dashboard` displays the same simplified dashboard in the running process. Offline playback stays unpaced, with periodic intermediate frames and a final frame. Synthetic quantities and assumed fills are shown, not account balances or real execution prices. The dashboard follows a single run and rejects sequence gaps or file replacement; a partial final line is deferred until complete.

@@ -20,6 +20,7 @@ class EventKind(str, Enum):
 
     PLAN_VERSION_ACTIVATED = "PLAN_VERSION_ACTIVATED"
     RULE_INVOKED = "RULE_INVOKED"
+    RULE_COMPLETED = "RULE_COMPLETED"
     CONDITION_FALSE_OBSERVED = "CONDITION_FALSE_OBSERVED"
     ACTION_REARMED = "ACTION_REARMED"
     ACTION_RESERVED = "ACTION_RESERVED"
@@ -29,6 +30,9 @@ class EventKind(str, Enum):
     STEP_ADVANCED = "STEP_ADVANCED"
     RUN_SUSPENDED = "RUN_SUSPENDED"
     LOG_EMITTED = "LOG_EMITTED"
+    SIMULATED_ORDER = "SIMULATED_ORDER"
+    SNAPSHOT_REPLAYED = "SNAPSHOT_REPLAYED"
+    PLAYBACK_FINISHED = "PLAYBACK_FINISHED"
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -116,15 +120,18 @@ def append_checked(journal: Journal, event: StrategyEvent) -> StrategyEvent:
 
 
 class StdoutJournal(Journal):
-    """Diagnostic newline-delimited JSON stream, NEVER a durable order journal.
+    """Diagnostic JSON stream, NEVER a durable order journal.
+
+    Pretty printing is optional; compact output preserves JSON Lines.
 
     The sequence counter is local to this process and disappears on restart.
     Use only for observing/testing decisions, not for authorizing broker calls
     or reconstructing strategy state.
     """
 
-    def __init__(self, stream: TextIO | None = None) -> None:
+    def __init__(self, stream: TextIO | None = None, *, pretty: bool = False) -> None:
         self.stream = stream
+        self.pretty = pretty
         self._sequences: dict[str, int] = {}
 
     def append(self, event: StrategyEvent) -> StrategyEvent:
@@ -145,7 +152,8 @@ class StdoutJournal(Journal):
             "action_path": emitted.action_path,
             "invocation_id": emitted.invocation_id,
             "data": dict(emitted.data),
-        }, allow_nan=False, separators=(",", ":"))
+        }, allow_nan=False, indent=2 if self.pretty else None,
+           separators=None if self.pretty else (",", ":"))
         stream = self.stream if self.stream is not None else sys.stdout
         stream.write(message + "\n")
         stream.flush()

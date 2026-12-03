@@ -25,6 +25,13 @@ def build_parser() -> argparse.ArgumentParser:
     db_backup.add_argument("destination", nargs="?", help="Destination file or directory")
     db_backup.add_argument("--source", help="Source database path; defaults to DB_PATH")
 
+    tail = db_commands.add_parser("tail", help="Read or follow strategy journal events as JSON lines")
+    tail.add_argument("instance_id", help="Strategy instance identifier")
+    tail.add_argument("--source", help="SQLite database path (default: configured DB_PATH)")
+    tail.add_argument("--lines", "-n", type=int, default=20, help="Number of recent events (default: 20)")
+    tail.add_argument("--follow", "-f", action="store_true", help="Follow new committed events")
+    tail.add_argument("--interval", type=float, default=1.0, help="Follow polling interval")
+
     auth = commands.add_parser("auth", help="Manage Schwab authorization")
     auth_commands = auth.add_subparsers(dest="auth_command", required=True)
     auth_commands.add_parser("login", help="Authorize interactively")
@@ -101,6 +108,13 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Fetch one snapshot instead of continuous monitoring",
     )
+    dashboard = commands.add_parser("dashboard", help="Monitor account positions and funds")
+    dashboard.add_argument("--interval", type=float, default=conf.POSITION_POLL_SECONDS, help=f"Polling interval in seconds (default: {conf.POSITION_POLL_SECONDS:g})")
+    dashboard.add_argument("--journal", metavar="PATH", help="Display simulated strategy state from a dry-run JSONL journal")
+    dashboard.add_argument("--once", action="store_true", help="Display one snapshot")
+    dashboard.add_argument("--include-ids", action="store_true", help="Show position UUIDs")
+    dashboard.add_argument("--technicals", action="store_true", help="Include technical indicators")
+    dashboard.add_argument("--in-place", action="store_true", help="Clear and redraw terminal")
     monitor_group = commands.add_parser("monitor", help="Monitoring services and alerts")
     monitor_commands = monitor_group.add_subparsers(dest="monitor_command", required=True)
     monitor_plan = monitor_commands.add_parser(
@@ -167,9 +181,27 @@ def build_parser() -> argparse.ArgumentParser:
     chain_output.add_argument("--json", action="store_true", help="Print the complete API response")
     chain_output.add_argument("--fields", help="Comma-separated contract fields to print as CSV")
 
-    strategy = commands.add_parser("strategy", help="Author strategy definitions")
+    strategy = commands.add_parser("strategy", help="Author and run strategy definitions")
     strategy_commands = strategy.add_subparsers(dest="strategy_command", required=True)
     scaffold = strategy_commands.add_parser("init", help="Create a validated starter YAML definition")
     scaffold.add_argument("path", help="New .yaml or .yml file (never overwritten)")
+
+    strategy_run = strategy_commands.add_parser("run", help="Run strategy decisions in diagnostic mode; live orders disabled")
+    strategy_run.add_argument("path", help="Strategy YAML file")
+    strategy_run.add_argument("--interval", type=float, default=5.0, help="Seconds between updates (default: 5)")
+    strategy_run.add_argument("--once", action="store_true", help="Perform a single update")
+    strategy_run.add_argument("--dashboard", action="store_true", help="Display account dashboard alongside strategy updates")
+    strategy_run.add_argument("--dashboard-interval", type=float, default=conf.POSITION_POLL_SECONDS, help="Dashboard refresh interval in seconds")
+    mode = strategy_run.add_mutually_exclusive_group()
+    mode.add_argument("--dry-run", action="store_true", help="Simulate immediate fills with stdout journal; no broker writes")
+    mode.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
+
+    strategy_run.add_argument("--journal", metavar="PATH", help="Write dry-run events to a new JSONL file instead of stdout")
+    output = strategy_run.add_mutually_exclusive_group()
+    output.add_argument("--pretty", dest="pretty", action="store_true", default=None, help="Pretty-print dry-run journal JSON (default on a terminal)")
+    output.add_argument("--jsonl", dest="pretty", action="store_false", help="Emit compact one-event-per-line JSON")
+    data = strategy_run.add_mutually_exclusive_group()
+    data.add_argument("--data", help="Inline JSON snapshot or array of snapshots (dry run only)")
+    data.add_argument("--data-file", help="JSON or JSONL snapshots, optionally gzip-compressed (dry run only)")
 
     return parser

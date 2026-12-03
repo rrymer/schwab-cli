@@ -6,17 +6,17 @@ from tradeplans import conf
 from tradeplans.cli.errors import CommandError
 
 
-def run(args: argparse.Namespace) -> int:
+def plan_task(args: argparse.Namespace):
     if args.command == "monitor" and args.monitor_command == "plan":
         import json
-        import time
+        from tradeplans.cli.tasks import Task
         from tradeplans.strategy import get_loader
         from tradeplans.monitoring.strategy import observe_step, schwab_snapshot
 
         if not 0.1 <= args.interval <= 3600:
             raise CommandError("--interval must be between 0.1 and 3600 seconds")
         plan = get_loader(args.plan).load()
-        while True:
+        def update() -> bool:
             context = schwab_snapshot(plan)
             observation = observe_step(plan, context, step_name=args.step)
             print(json.dumps({
@@ -24,10 +24,18 @@ def run(args: argparse.Namespace) -> int:
                 "triggered": observation.triggered, "action": observation.action,
                 "next_step": observation.next_step,
             }), flush=True)
-            if args.once:
-                return 0
-            time.sleep(args.interval)
+            return args.once
 
+        return Task(update, args.interval)
+
+    raise CommandError("Unknown plan command")
+
+
+def run(args: argparse.Namespace) -> int:
+    if args.command == "monitor" and args.monitor_command == "plan":
+        from tradeplans.cli.tasks import TaskGroup
+        TaskGroup([plan_task(args)]).run()
+        return 0
     if args.command == "monitor" and args.monitor_command == "alert":
         from tradeplans.monitoring.alerts import alert
 

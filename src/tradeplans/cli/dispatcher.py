@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from .tasks import TaskGroup
 from collections.abc import Sequence
 from tradeplans import conf
 from .errors import CommandError
@@ -15,6 +16,7 @@ from .commands import monitor
 from .commands import analytics
 from .commands import options
 from .commands import strategy
+from .commands import dashboard
 
 _HANDLERS = {
     "init": init.run,
@@ -25,6 +27,7 @@ _HANDLERS = {
     "analytics": analytics.run,
     "options": options.run,
     "strategy": strategy.run,
+    "dashboard": dashboard.run,
 }
 
 
@@ -33,6 +36,39 @@ def dispatch(args: argparse.Namespace) -> int:
     if handler is None:
         raise CommandError("Unknown command")
     return handler(args)
+
+
+def build_task(args: argparse.Namespace):
+    """Convert supported monitoring commands to finite cooperative tasks."""
+    if args.command == "db" and args.db_command == "tail":
+        from tradeplans.store.journal_reader import tail_task
+        return tail_task(args.instance_id, path=args.source, lines=args.lines,
+                         follow=args.follow, interval=args.interval)
+    if args.command == "dashboard":
+        return dashboard.build_task(args)
+    if args.command == "strategy" and args.strategy_command == "run":
+        return strategy.run_task(args)
+    if args.command == "monitor" and args.monitor_command == "plan":
+        return monitor.plan_task(args)
+    if args.command == "monitor" and args.monitor_command == "alert":
+        from tradeplans.monitoring.alerts import alert_task
+        return alert_task(symbol=args.symbol, position_id=args.position_id,
+                          metric=args.metric, above=args.above, below=args.below,
+                          interval=args.interval, once=args.once, exit_on_trigger=True,
+                          stdout=args.stdout, notify=args.notify, gmail_notify=args.gmail_notify)
+    if args.command == "positions" and args.positions_command == "monitor":
+        from tradeplans.monitoring.positions import position_task
+        return position_task(position_id=args.position_id, interval=args.interval,
+                             once=args.once, include_ids=args.include_ids,
+                             in_place=args.in_place, show_technicals=args.technicals)
+    return None
+
+
+def _is_task(args):
+    return (args.command in ("monitor", "dashboard")
+            or (args.command == "db" and args.db_command == "tail")
+            or (args.command == "positions" and args.positions_command == "monitor")
+            or (args.command == "strategy" and args.strategy_command == "run"))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -44,9 +80,32 @@ def main(argv: Sequence[str] | None = None) -> int:
     from tradeplans.store.database import DatabaseError
     from sqlite3 import Error as SQLiteError
     try:
-        if args.command not in ("init", "strategy"):
+        if args.command == "strategy" and args.strategy_command == "run" and args.submit:
+            raise CommandError("Live strategy execution is not enabled")
+        if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard and not args.journal:
+            raise CommandError("--dry-run --dashboard requires --journal PATH")
+        offline = (args.command == "strategy" and args.strategy_command == "run"
+                   and (args.data is not None or args.data_file is not None))
+        if offline and not args.dry_run:
+            raise CommandError("Synthetic data requires --dry-run")
+        if args.command == "strategy" and args.strategy_command == "run" and args.journal is not None:
+            if not args.dry_run or args.pretty is True:
+                raise CommandError("--journal requires --dry-run and compact JSONL (not --pretty)")
+        offline = offline or (args.command == "dashboard" and args.journal is not None)
+        if not offline and (args.command not in ("init", "strategy") or _is_task(args)):
             conf.ensure_config_file()
+        if args.command == "strategy" and args.strategy_command == "run":
+            strategy.run_group(args, primary=None if args.journal is not None else build_task(args))
+            return 0
+        if _is_task(args):
+            TaskGroup([build_task(args)]).run()
+            return 0
         return dispatch(args)
+    except KeyboardInterrupt:
+        if _is_task(args):
+            print("\nMonitoring stopped.", file=sys.stderr if (args.command == "db" or getattr(args, "dry_run", False)) else sys.stdout)
+            return 0
+        raise
     except (CommandError, ValueError, OSError, SchwabAPIError, AuthError, EmailDeliveryError, DatabaseError, SQLiteError) as exc:
         print(f"{parser.prog}: {exc}", file=sys.stderr)
         return 1
