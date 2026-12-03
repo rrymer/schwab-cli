@@ -98,7 +98,7 @@ def notify_terminal(message: str, *, stream=None) -> None:
     stream.flush()
 
 
-def alert(
+def alert_task(
     *, symbol: str | None = None, position_id: str | None = None,
     metric: str = conf.DEFAULT_ALERT_METRIC, above: float | None = None,
     below: float | None = None, interval: float = conf.ALERT_POLL_SECONDS,
@@ -108,8 +108,9 @@ def alert(
     email_provider: Provider | None = None,
     metric_evaluators: dict[str, MetricEvaluator] | None = None,
     notifier: Callable[[str], None] | None = None,
-) -> None:
-    """Poll a metric; optionally return after the first trigger."""
+):
+    """Construct one stateful finite alert update."""
+    from tradeplans.cli.tasks import Task
     if not (stdout or notify or gmail_notify or email_provider is not None):
         raise ValueError("Select at least one alert output: --stdout, --notify or --gmail-notify")
     target = AlertTarget(symbol=symbol, position_id=position_id)
@@ -128,27 +129,47 @@ def alert(
         email_provider = gmail_provider()
     publish = notify_terminal if notifier is None else notifier
     label = target.symbol or f"position {target.position_id}"
+    def update() -> bool:
+        value = evaluator(target)
+        if rule.update(value):
+            message = (f"Schwab alert: {label} {metric} {value:g} "
+                       f"{rule.direction} {rule.threshold:g}")
+            if stdout:
+                print(message, flush=True)
+            if notify:
+                publish(message)
+            if email_provider is not None:
+                try:
+                    send_email(message, message, provider=email_provider)
+                except EmailDeliveryError:
+                    # Delivery is not part of the threshold state machine.
+                    # Do not retry an ambiguous SMTP submission or rearm here.
+                    print("schwab: alert email failed or submission outcome unknown", file=sys.stderr, flush=True)
+            if exit_on_trigger:
+                return True
+        return once
+
+    return Task(update, interval)
+
+
+def alert(
+    *, symbol: str | None = None, position_id: str | None = None,
+    metric: str = conf.DEFAULT_ALERT_METRIC, above: float | None = None,
+    below: float | None = None, interval: float = conf.ALERT_POLL_SECONDS,
+    once: bool = False, stdout: bool = False, notify: bool = False,
+    exit_on_trigger: bool = False,
+    gmail_notify: bool = False,
+    email_provider: Provider | None = None,
+    metric_evaluators: dict[str, MetricEvaluator] | None = None,
+    notifier: Callable[[str], None] | None = None,
+) -> None:
+    task = alert_task(symbol=symbol, position_id=position_id, metric=metric,
+                      above=above, below=below, interval=interval, once=once,
+                      stdout=stdout, notify=notify, exit_on_trigger=exit_on_trigger,
+                      gmail_notify=gmail_notify, email_provider=email_provider,
+                      metric_evaluators=metric_evaluators, notifier=notifier)
     try:
-        while True:
-            value = evaluator(target)
-            if rule.update(value):
-                message = (f"Schwab alert: {label} {metric} {value:g} "
-                           f"{rule.direction} {rule.threshold:g}")
-                if stdout:
-                    print(message, flush=True)
-                if notify:
-                    publish(message)
-                if email_provider is not None:
-                    try:
-                        send_email(message, message, provider=email_provider)
-                    except EmailDeliveryError:
-                        # Delivery is not part of the threshold state machine.
-                        # Do not retry an ambiguous SMTP submission or rearm here.
-                        print("schwab: alert email failed or submission outcome unknown", file=sys.stderr, flush=True)
-                if exit_on_trigger:
-                    return
-            if once:
-                return
-            time.sleep(interval)
+        while not task.update():
+            time.sleep(task.interval)
     except KeyboardInterrupt:
         return
