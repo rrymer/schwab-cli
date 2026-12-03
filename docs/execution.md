@@ -533,3 +533,7 @@ group without retrying. HTTP and notification I/O remain synchronous.
 This does not convert StrategyRunner.process_order into a finite continuation.
 Do not schedule live strategy execution until the blocking order loop,
 durable eligibility, ownership reconciliation and startup gates are addressed.
+
+### Diagnostic strategy run
+
+`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations are read-only account/quote snapshots, not ownership evidence. `--submit` is rejected before any task is dispatched. A diagnostic runner may be combined with monitors using `group ... --next strategy run plan.yaml`. Live startup, durable replay and nonblocking order continuation remain outstanding.

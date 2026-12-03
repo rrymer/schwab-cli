@@ -167,9 +167,15 @@ def build_parser() -> argparse.ArgumentParser:
     chain_output.add_argument("--json", action="store_true", help="Print the complete API response")
     chain_output.add_argument("--fields", help="Comma-separated contract fields to print as CSV")
 
-    strategy = commands.add_parser("strategy", help="Author strategy definitions")
+    strategy = commands.add_parser("strategy", help="Author and run strategy definitions")
     strategy_commands = strategy.add_subparsers(dest="strategy_command", required=True)
     scaffold = strategy_commands.add_parser("init", help="Create a validated starter YAML definition")
     scaffold.add_argument("path", help="New .yaml or .yml file (never overwritten)")
+
+    strategy_run = strategy_commands.add_parser("run", help="Run strategy decisions in diagnostic mode; live orders disabled")
+    strategy_run.add_argument("path", help="Strategy YAML file")
+    strategy_run.add_argument("--interval", type=float, default=5.0, help="Seconds between updates (default: 5)")
+    strategy_run.add_argument("--once", action="store_true", help="Perform a single update")
+    strategy_run.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
 
     return parser

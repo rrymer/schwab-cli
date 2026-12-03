@@ -38,6 +38,8 @@ def dispatch(args: argparse.Namespace) -> int:
 
 def build_task(args: argparse.Namespace):
     """Convert supported monitoring commands to finite cooperative tasks."""
+    if args.command == "strategy" and args.strategy_command == "run":
+        return strategy.run_task(args)
     if args.command == "monitor" and args.monitor_command == "plan":
         return monitor.plan_task(args)
     if args.command == "monitor" and args.monitor_command == "alert":
@@ -55,7 +57,9 @@ def build_task(args: argparse.Namespace):
 
 
 def _is_task(args):
-    return args.command == "monitor" or (args.command == "positions" and args.positions_command == "monitor")
+    return (args.command == "monitor"
+            or (args.command == "positions" and args.positions_command == "monitor")
+            or (args.command == "strategy" and args.strategy_command == "run"))
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -65,7 +69,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     if grouped:
         if tokens[1:] in (["--help"], ["-h"]):
             print("usage: tradeplans group COMMAND [ARGS] --next COMMAND [ARGS] ...")
-            print("Only monitoring commands are supported in a group.")
+            print("Only monitoring and diagnostic strategy run commands are supported in a group.")
             return 0
         segments = [[]]
         for token in tokens[1:]:
@@ -77,7 +81,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             parser.error("group requires nonempty commands separated by --next")
         commands = [parser.parse_args(segment) for segment in segments]
         if not all(_is_task(command) for command in commands):
-            parser.error("group accepts monitoring commands only")
+            parser.error("group accepts monitoring and diagnostic strategy run commands only")
         if len(commands) > 1 and any(getattr(command, "in_place", False) for command in commands):
             parser.error("--in-place cannot share a terminal with other group tasks")
     else:
@@ -89,7 +93,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     from tradeplans.store.database import DatabaseError
     from sqlite3 import Error as SQLiteError
     try:
-        if args.command not in ("init", "strategy"):
+        if any(command.command == "strategy" and command.strategy_command == "run"
+               and command.submit for command in commands):
+            raise CommandError("Live strategy execution is not enabled")
+        if args.command not in ("init", "strategy") or _is_task(args):
             conf.ensure_config_file()
         if grouped or _is_task(args):
             TaskGroup(build_task(command) for command in commands).run()
