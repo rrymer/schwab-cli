@@ -40,7 +40,8 @@ class SimulationDashboard:
         elif event["instance_id"] != self.instance:
             raise ValueError("Dashboard supports one simulation instance per file")
         self.sequence = event["sequence"]
-        self.step = event.get("step_key") or self.step
+        if kind != "RULE_COMPLETED":
+            self.step = event.get("step_key") or self.step
         if kind == "SNAPSHOT_REPLAYED":
             self.tick = data["index"]
             self.quotes = data["snapshot"]
@@ -63,9 +64,6 @@ class SimulationDashboard:
             self.positions = dict(data.get("positions", self.positions))
         elif kind == "RULE_INVOKED":
             self.recent.append(f'{self.sequence}: Rule {data.get("rule_index")} ({data.get("repeat")})')
-        # RULE_COMPLETED after ADVANCE carries the originating step.
-        if kind == "RULE_COMPLETED" and self.recent and "ADVANCE ->" in self.recent[-1]:
-            self.step = self.recent[-1].split("ADVANCE -> ", 1)[1]
 
     def refresh(self):
         with self.path.open("rb") as stream:

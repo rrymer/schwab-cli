@@ -55,7 +55,14 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
             finished = runner.update()
             if runner.suspended:
                 raise CommandError(runner.suspend_reason)
-            return finished or args.once
+            if finished or runner.get_step().is_terminal or args.once:
+                runner._record(EventKind.PLAYBACK_FINISHED, data={
+                    "simulated": True, "reason": "terminal" if runner.get_step().is_terminal else "once",
+                    "terminal": runner.get_step().is_terminal,
+                    "positions": dict(runner.simulated_positions),
+                })
+                return True
+            return False
         return Task(simulate_update, args.interval)
     plan = get_loader(args.path).load()
     runner = DiagnosticRunner(plan, poll_seconds=args.interval)
