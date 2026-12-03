@@ -82,16 +82,20 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         if args.command == "strategy" and args.strategy_command == "run" and args.submit:
             raise CommandError("Live strategy execution is not enabled")
-        if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard:
-            raise CommandError("--dry-run and --dashboard cannot share JSON output")
+        if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard and not args.journal:
+            raise CommandError("--dry-run --dashboard requires --journal PATH")
         offline = (args.command == "strategy" and args.strategy_command == "run"
                    and (args.data is not None or args.data_file is not None))
         if offline and not args.dry_run:
             raise CommandError("Synthetic data requires --dry-run")
+        if args.command == "strategy" and args.strategy_command == "run" and args.journal is not None:
+            if not args.dry_run or args.pretty is True:
+                raise CommandError("--journal requires --dry-run and compact JSONL (not --pretty)")
+        offline = offline or (args.command == "dashboard" and args.journal is not None)
         if not offline and (args.command not in ("init", "strategy") or _is_task(args)):
             conf.ensure_config_file()
         if args.command == "strategy" and args.strategy_command == "run":
-            strategy.run_group(args, primary=build_task(args))
+            strategy.run_group(args, primary=None if args.journal is not None else build_task(args))
             return 0
         if _is_task(args):
             TaskGroup([build_task(args)]).run()

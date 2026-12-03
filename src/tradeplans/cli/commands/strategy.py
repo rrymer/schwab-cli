@@ -28,7 +28,7 @@ class DiagnosticRunner(StrategyRunner):
                           "action": "LOG", "message": action.message}), flush=True)
 
 
-def run_task(args: argparse.Namespace) -> Task:
+def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
     if args.submit:
         raise CommandError("Live strategy execution is not enabled")
     if (args.data is not None or args.data_file is not None) and not args.dry_run:
@@ -42,7 +42,8 @@ def run_task(args: argparse.Namespace) -> Task:
         if Path(args.path).suffix.lower() not in (".yaml", ".yml"):
             raise CommandError("Dry run requires a YAML strategy")
         plan = YamlDocumentLoader().load(source.decode("utf-8"))
-        journal = StdoutJournal(pretty=(args.pretty if args.pretty is not None else sys.stdout.isatty()))
+        journal = StdoutJournal(stream=journal_stream, pretty=(False if journal_stream is not None else
+                                args.pretty if args.pretty is not None else sys.stdout.isatty()))
         identity = RecoveredInstance(str(uuid4()), sha256(source).hexdigest(), plan.entry.key, 0)
         runner = SimulatedRunner(plan, poll_seconds=args.interval, journal=journal, rule_recovery=identity)
         if args.data is not None or args.data_file is not None:
@@ -75,6 +76,42 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
     """Dashboard is a companion task, never an independent process lifetime."""
     if args.submit:
         raise CommandError("Live strategy execution is not enabled")
+    if getattr(args, "journal", None) is not None:
+        if not args.dry_run or args.pretty is True:
+            raise CommandError("--journal requires --dry-run and compact JSONL (not --pretty)")
+        if primary is not None:
+            raise CommandError("Journal destination must be opened before constructing the runner")
+        from copy import copy
+        destination = Path(args.journal).expanduser()
+        # Exclusive creation prevents overwriting the plan, input data, or a prior run.
+        with destination.open("x", encoding="utf-8") as stream:
+            primary = run_task(args, journal_stream=stream)
+            nested = copy(args)
+            nested.journal = None
+            if args.dashboard:
+                from tradeplans.monitoring.simulation import journal_dashboard_task
+                from contextlib import closing
+                companion = journal_dashboard_task(destination, interval=args.dashboard_interval,
+                                                   once=False, in_place=sys.stdout.isatty())
+                if args.data is not None or args.data_file is not None:
+                    # Unpaced playback still gets a final frame; refresh intermediate
+                    # frames on monotonic time, not on every synthetic tick.
+                    import time
+                    due = float("-inf")
+                    with closing(primary.update.__self__):
+                        while True:
+                            done = primary.update()
+                            if done or time.monotonic() >= due:
+                                companion.update()
+                                due = time.monotonic() + companion.interval
+                            if done:
+                                break
+                else:
+                    TaskGroup([primary, companion], until=primary).run()
+                    companion.update()
+            else:
+                run_group(nested, primary=primary)
+        return
     if args.data is not None or args.data_file is not None:
         if not args.dry_run or args.dashboard:
             raise CommandError("Synthetic data requires --dry-run without --dashboard")

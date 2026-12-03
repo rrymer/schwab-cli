@@ -110,6 +110,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     dashboard = commands.add_parser("dashboard", help="Monitor account positions and funds")
     dashboard.add_argument("--interval", type=float, default=conf.POSITION_POLL_SECONDS, help=f"Polling interval in seconds (default: {conf.POSITION_POLL_SECONDS:g})")
+    dashboard.add_argument("--journal", metavar="PATH", help="Display simulated strategy state from a dry-run JSONL journal")
     dashboard.add_argument("--once", action="store_true", help="Display one snapshot")
     dashboard.add_argument("--include-ids", action="store_true", help="Show position UUIDs")
     dashboard.add_argument("--technicals", action="store_true", help="Include technical indicators")
@@ -195,6 +196,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode.add_argument("--dry-run", action="store_true", help="Simulate immediate fills with stdout journal; no broker writes")
     mode.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
 
+    strategy_run.add_argument("--journal", metavar="PATH", help="Write dry-run events to a new JSONL file instead of stdout")
     output = strategy_run.add_mutually_exclusive_group()
     output.add_argument("--pretty", dest="pretty", action="store_true", default=None, help="Pretty-print dry-run journal JSON (default on a terminal)")
     output.add_argument("--jsonl", dest="pretty", action="store_false", help="Emit compact one-event-per-line JSON")
