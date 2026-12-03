@@ -28,7 +28,7 @@ def plan_task(args: argparse.Namespace):
 
         return Task(update, args.interval)
 
-     raise CommandError("Unknown plan command")
+    raise CommandError("Unknown plan command")
 
 
 def run(args: argparse.Namespace) -> int:
