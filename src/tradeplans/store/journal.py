@@ -86,6 +86,7 @@ class SQLiteJournal(ReservationJournal):
         self.account_key = hashlib.sha256(account_hash.encode()).hexdigest()
         self.path = database.default_db_path() if path is None else Path(path).expanduser().resolve()
         self._fd: int | None = None
+        self._owner_pid: int | None = None
 
     def __enter__(self):
         if self._fd is not None:
@@ -100,17 +101,19 @@ class SQLiteJournal(ReservationJournal):
             os.close(fd)
             raise JournalError("Another execution session owns this database") from None
         self._fd = fd
+        self._owner_pid = os.getpid()
         return self
 
     def __exit__(self, *_):
         if self._fd is not None:
             os.close(self._fd)
             self._fd = None
+            self._owner_pid = None
 
     @contextmanager
     def _transaction(self):
-        if self._fd is None:
-            raise JournalError("Acquire the execution session first")
+        if self._fd is None or self._owner_pid != os.getpid():
+            raise JournalError("Acquire the execution session in this process first")
         with closing(database.connect(self.path)) as db:
             db.execute("PRAGMA synchronous=FULL")
             db.execute("BEGIN IMMEDIATE")
@@ -263,6 +266,8 @@ class SQLiteJournal(ReservationJournal):
                 if leg_id not in ids:
                     raise JournalError("Unknown execution leg ID")
                 totals[ids[leg_id]] += _integer(execution.get("quantity"), minimum=1)
+        if len(requested) == 1 and totals[0] != filled:
+            raise JournalError("Execution quantity differs from reported fill")
         if filled and not any(totals):
             raise JournalError("Reported fill lacks execution evidence")
         if any(totals) and not filled:
