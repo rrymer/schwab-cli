@@ -2,7 +2,7 @@ import tempfile
 import unittest
 import uuid
 from pathlib import Path
-from schwab_cli.store import PositionStore
+from tradeplans.store.positions import PositionStore
 from tests.helpers import position
 
 

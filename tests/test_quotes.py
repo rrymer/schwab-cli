@@ -1,8 +1,8 @@
 """Schwab quote handling without live credentials."""
 import unittest
 from unittest.mock import patch
-from schwab_cli import quotes
-from schwab_cli.cli import build_parser
+from tradeplans.brokers.schwab import quotes
+from tradeplans.cli.dispatcher import build_parser
 
 
 class QuoteTests(unittest.TestCase):

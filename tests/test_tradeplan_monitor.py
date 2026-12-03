@@ -2,9 +2,9 @@
 import unittest
 from unittest.mock import patch
 
-from schwab_cli.tradeplans.contracts import Literal, Operation, Reference
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
-from schwab_cli.tradeplans.monitor import (
+from tradeplans.strategy.contracts import Literal, Operation, Reference
+from tradeplans.strategy.loader import YamlDocumentLoader
+from tradeplans.strategy.monitor import (
     PlanConditionError, SnapshotConditionEvaluator, observe_step, schwab_snapshot,
 )
 
@@ -68,19 +68,19 @@ class ConditionTests(unittest.TestCase):
             with self.subTest(expression=expression), self.assertRaises(PlanConditionError):
                 self.evaluate(expression, context)
 
-    @patch("schwab_cli.quotes.get_quotes")
+    @patch("tradeplans.brokers.schwab.quotes.get_quotes")
     def test_live_quote_snapshot(self, quotes):
         quotes.return_value = {"SPY": {"quote": {"lastPrice": 510.25}}}
         self.assertEqual(schwab_snapshot(self.plan), {"spy.close": 510.25})
         quotes.assert_called_once_with(["SPY"])
 
-    @patch("schwab_cli.quotes.get_quotes")
+    @patch("tradeplans.brokers.schwab.quotes.get_quotes")
     def test_missing_quote_does_not_trigger(self, quotes):
         quotes.return_value = {}
         with self.assertRaises(PlanConditionError):
             schwab_snapshot(self.plan)
 
-    @patch("schwab_cli.api.get_positions")
+    @patch("tradeplans.brokers.schwab.api.get_positions")
     def test_live_position_snapshot(self, positions):
         positions.return_value = [{"securitiesAccount": {"positions": [
             {"instrument": {"symbol": "SPY"}, "longQuantity": 7, "shortQuantity": 2}

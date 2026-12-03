@@ -5,11 +5,11 @@ from dataclasses import FrozenInstanceError
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
-from schwab_cli.tradeplans.contracts import (
+from tradeplans.strategy.contracts import (
     ConditionEvaluator, Equity, Expression, Literal, Operation, Option, Reference,
     Stream, Symbol,
 )
-from schwab_cli.tradeplans.core import (
+from tradeplans.strategy.core import (
     Action, Advance, Buy, Close, DocumentLoader, EquityPosition, Order,
     OrderInstruction, OrderKind, OrderSpec, Repeat, Rule, Strategy,
     StrategyStep, TimeInForce,

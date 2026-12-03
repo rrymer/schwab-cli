@@ -3,10 +3,10 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from schwab_cli.tradeplans import Strategy, get_loader
-from schwab_cli.tradeplans.core import Advance, DocumentLoader
-from schwab_cli.tradeplans.loader import DocumentLoadError, YamlDocumentLoader
-from schwab_cli.tradeplans.semantics import TradePlanSemanticError
+from tradeplans.strategy import Strategy, get_loader
+from tradeplans.strategy.core import Advance, DocumentLoader
+from tradeplans.strategy.loader import DocumentLoadError, YamlDocumentLoader
+from tradeplans.strategy.semantics import TradePlanSemanticError
 
 
 VALID = """

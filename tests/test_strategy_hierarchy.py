@@ -1,10 +1,10 @@
 """End-to-end loading, observation, and formatting for the nested hierarchy."""
 import unittest
 
-from schwab_cli.tradeplans import Strategy, YamlDocumentLoader
-from schwab_cli.tradeplans.core import Advance, Close, Repeat
-from schwab_cli.tradeplans.monitor import observe_step
-from schwab_cli.tradeplans.semantics import TradePlanSemanticError
+from tradeplans.strategy import Strategy, YamlDocumentLoader
+from tradeplans.strategy.core import Advance, Close, Repeat
+from tradeplans.strategy.monitor import observe_step
+from tradeplans.strategy.semantics import TradePlanSemanticError
 
 
 SHORT = """

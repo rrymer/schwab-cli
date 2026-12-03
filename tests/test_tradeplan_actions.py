@@ -2,12 +2,12 @@
 import unittest
 from dataclasses import FrozenInstanceError
 
-from schwab_cli.tradeplans.contracts import Literal, Reference
-from schwab_cli.tradeplans.core import (
+from tradeplans.strategy.contracts import Literal, Reference
+from tradeplans.strategy.core import (
     Action, Advance, Buy, Cancel, CancelScope, Close, Log, Open,
     OrderKind, OrderSpec, Sell, TimeInForce, Trade,
 )
-from schwab_cli.tradeplans.semantics import (
+from tradeplans.strategy.semantics import (
     ActionCompiler, ExpressionCompiler, TradePlanSemanticError,
 )
 
