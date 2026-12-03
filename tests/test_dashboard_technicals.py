@@ -8,8 +8,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import patch
 
-from schwab_cli import dashboard_technicals as tech, monitor, positions, store
-from schwab_cli.cli import build_parser
+from tradeplans.analytics import technicals as tech
+from tradeplans.monitoring import positions as monitor
+from tradeplans.portfolio import positions
+from tradeplans.store import positions as store
+from tradeplans.cli.dispatcher import build_parser
 from tests.helpers import position, snapshot
 
 

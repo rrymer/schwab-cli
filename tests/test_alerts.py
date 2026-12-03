@@ -3,10 +3,11 @@ import io
 import unittest
 from unittest.mock import Mock, patch
 
-from schwab_cli import alerts, conf
-from schwab_cli.integrations import EmailDeliveryError, Message, Provider
-from schwab_cli.cli import build_parser, dispatch
-from schwab_cli.store import PositionStore
+from tradeplans.monitoring import alerts
+from tradeplans import conf
+from tradeplans.integrations.provider import EmailDeliveryError, Message, Provider
+from tradeplans.cli.dispatcher import build_parser, dispatch
+from tradeplans.store.positions import PositionStore
 from tests.helpers import position, snapshot
 
 

@@ -3,12 +3,12 @@ import unittest
 from decimal import Decimal
 from unittest.mock import Mock
 
-from schwab_cli.execution import Journal, StrategyRunner
-from schwab_cli.tradeplans.core import (
+from tradeplans.execution import Journal, StrategyRunner
+from tradeplans.strategy.core import (
     Buy, Cancel, CancelScope, Close, Order, OrderInstruction, OrderKind, PriceEffect, TimeInForce,
 )
-from schwab_cli.tradeplans.monitor import PlanConditionError
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
+from tradeplans.strategy.monitor import PlanConditionError
+from tradeplans.strategy.loader import YamlDocumentLoader
 
 
 PLAN = """
@@ -91,7 +91,7 @@ class BuildOrderTests(unittest.TestCase):
         self.factory.assert_not_called()
 
     def test_trade_and_cancel_do_not_accept_wrong_position(self):
-        from schwab_cli.tradeplans.core import EquityPosition, Equity
+        from tradeplans.strategy.core import EquityPosition, Equity
         position = EquityPosition(alias="different", symbol=Equity("SPY"))
         with self.assertRaisesRegex(ValueError, "alias"):
             OrderInstruction(
@@ -108,7 +108,7 @@ class BuildOrderTests(unittest.TestCase):
             request.quantity = 500
 
     def test_close_without_quantity_requires_later_reconciliation(self):
-        from schwab_cli.tradeplans.core import OrderSpec
+        from tradeplans.strategy.core import OrderSpec
         action = Close(target="shares", order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY))
         self.runner.build_order(action)
         request = self.factory.call_args.args[0]

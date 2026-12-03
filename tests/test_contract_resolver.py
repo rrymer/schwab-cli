@@ -6,14 +6,14 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from decimal import Decimal
 
-from schwab_cli.tradeplans.contracts import (
+from tradeplans.strategy.contracts import (
     ExerciseType, Option, OptionRight, SettlementType, Symbol,
 )
-from schwab_cli.tradeplans.resolver import ContractResolutionError, ContractResolver
-from schwab_cli.tradeplans.loader import YamlDocumentLoader
-from schwab_cli.tradeplans import get_loader
-from schwab_cli.tradeplans.semantics import TradePlanSemanticError
-from schwab_cli.tradeplans.core import Open, OptionsPosition
+from tradeplans.strategy.resolver import ContractResolutionError, ContractResolver
+from tradeplans.strategy.loader import YamlDocumentLoader
+from tradeplans.strategy import get_loader
+from tradeplans.strategy.semantics import TradePlanSemanticError
+from tradeplans.strategy.core import Open, OptionsPosition
 
 
 NAME = "SPXW  261218P06000000"

@@ -7,11 +7,11 @@ from contextlib import redirect_stdout
 from datetime import datetime, timezone
 from unittest.mock import patch
 
-from schwab_cli import analytics
-from schwab_cli.analytics_service import calculate_market, resolve_metric
-from schwab_cli.cli import CommandError, build_parser, dispatch
-from schwab_cli import analytics_service
-from schwab_cli.store import PositionStore
+from tradeplans.analytics import indicators as analytics
+from tradeplans.analytics.service import calculate_market, resolve_metric
+from tradeplans.cli.dispatcher import CommandError, build_parser, dispatch
+from tradeplans.analytics import service as analytics_service
+from tradeplans.store.positions import PositionStore
 from tests.helpers import position
 
 
@@ -149,14 +149,14 @@ class ServiceTests(unittest.TestCase):
             {"datetime": 1000, "close": 100.0},
             {"datetime": 2000, "close": 101.0},
         ]}
-        from schwab_cli import market_data
+        from tradeplans.brokers.schwab import market_data
         out = io.StringIO()
         with patch.object(market_data, "get_price_history", return_value=data), redirect_stdout(out):
             self.assertEqual(dispatch(args), 0)
         self.assertEqual(out.getvalue().strip().splitlines(), ["datetime,close", "2000,101.0"])
 
     def test_metric_history_rejects_candle_options_without_fetching(self):
-        from schwab_cli import analytics_service
+        from tradeplans.analytics import service as analytics_service
         for extra in (["--fields", "close"], ["--json"], ["--frequency-type", "minute"],
                       ["--limit", "5"]):
             with self.subTest(extra=extra), patch.object(analytics_service, "calculate_market") as compute:

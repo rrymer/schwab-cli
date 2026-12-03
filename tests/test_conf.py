@@ -2,8 +2,12 @@
 import unittest
 from unittest.mock import patch
 
-from schwab_cli import alerts, conf, monitor, orders, market_data
-from schwab_cli.cli import build_parser
+from tradeplans.monitoring import alerts
+from tradeplans import conf
+from tradeplans.monitoring import positions as monitor
+from tradeplans.brokers.schwab import orders
+from tradeplans.brokers.schwab import market_data
+from tradeplans.cli.dispatcher import build_parser
 
 
 class ConfigurationTests(unittest.TestCase):

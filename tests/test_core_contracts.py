@@ -4,8 +4,8 @@ from decimal import Decimal
 
 import unittest
 
-from schwab_cli.tradeplans.contracts import Equity, Literal, Option, OptionRight, SettlementType, ExerciseType
-from schwab_cli.tradeplans.core import (
+from tradeplans.strategy.contracts import Equity, Literal, Option, OptionRight, SettlementType, ExerciseType
+from tradeplans.strategy.core import (
     Advance, Buy, Cancel, Close, EquityPosition, LegSide, Log,
     Open, OptionLeg, OptionsPosition, OrderKind, OrderSpec, PriceEffect,
     Repeat, Rule, Strategy, StrategyStep, TimeInForce,

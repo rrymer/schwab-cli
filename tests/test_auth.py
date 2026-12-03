@@ -1,7 +1,7 @@
 import time
 import unittest
 from unittest.mock import patch
-from schwab_cli import auth
+from tradeplans.brokers.schwab import auth
 
 
 class AuthTests(unittest.TestCase):
