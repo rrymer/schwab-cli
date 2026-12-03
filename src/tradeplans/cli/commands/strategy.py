@@ -137,6 +137,24 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
         TaskGroup([primary if primary is not None else run_task(args)]).run()
 
 
+def list_runs(args: argparse.Namespace) -> int:
+    """Read persisted instance metadata without opening an execution session."""
+    from tradeplans.store.instances import list_instances
+    if (args.dry_run or args.submit or args.dashboard or args.once or args.journal
+            or args.data is not None or args.data_file is not None or args.pretty is not None):
+        raise CommandError("--list cannot be combined with execution or journal output options")
+    if args.path and args.plan_path:
+        raise CommandError("Specify only one plan filter")
+    rows = list_instances(plan_path=args.plan_path or args.path)
+    print(f'{"INSTANCE":<36} {"PLAN":<24} {"STEP":<20} {"STATUS":<14} LAST EVENT (UTC)')
+    for row in rows:
+        print(f'{row.short_id:<36} {row.plan_id or "-":<24} {row.step:<20} '
+              f'{row.status:<14} {row.last_activity or "-"}')
+    if not rows:
+        print("No matching persisted strategy instances.")
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     if args.strategy_command == "init":
         target = initialize_strategy(args.path)
@@ -144,6 +162,8 @@ def run(args: argparse.Namespace) -> int:
         print("Edit the example values before use. No strategy instance activated.")
         return 0
     if args.strategy_command == "run":
+        if args.list_runs:
+            return list_runs(args)
         run_group(args)
         return 0
     raise CommandError("Unknown strategy command")

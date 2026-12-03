@@ -22,6 +22,18 @@ class StartupReconciliationError(RuntimeError):
 
 
 @dataclass(frozen=True)
+class ReservedOrder:
+    """Persisted reservation, not a new authorization to submit."""
+    invocation_id: str
+    step_key: str
+    action_path: str
+    action: str
+    target: str
+    payload: Mapping[str, Any]
+    order_id: int | None
+
+
+@dataclass(frozen=True)
 class RecoveredInstance:
     """Journal-derived state. Never infer a missing instance as a fresh one."""
 
@@ -33,6 +45,7 @@ class RecoveredInstance:
     invoked_rules: tuple[tuple[str, int], ...] = ()
     rearmed_rules: tuple[tuple[str, int], ...] = ()
     incomplete_rule: tuple[str, int] | None = None
+    pending_order: ReservedOrder | None = None
 
     def __post_init__(self) -> None:
         if not self.instance_id or not self.definition_hash or not self.active_step_key:
@@ -83,21 +96,25 @@ class StrategyRunnerStartup:
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         event_journal: Journal | None = None,
     ) -> StrategyRunner:
-        """Start runner orchestration using the existing recovery boundary.
-
-        Until durable activation is implemented, start() requires a previously
-        recorded instance just like resume(). It must never silently create
-        a new instance or bypass broker reconciliation.
-        """
-        return self.resume(
-            instance_id,
-            strategy=strategy,
-            definition_hash=definition_hash,
-            observations=observations,
-            evaluator=evaluator,
-            order_factory=order_factory,
-            event_journal=event_journal,
-        )
+        """Explicitly activate a fresh instance, never resume an old one."""
+        if event_journal is not self.journal or not event_journal.durable:
+            raise StartupReconciliationError("Fresh activation requires the acquired durable journal")
+        if (getattr(self.journal, "instance_id", None) != instance_id
+                or getattr(self.journal, "definition_hash", None) != definition_hash):
+            raise StartupReconciliationError("Activation identity differs from journal")
+        strategy.validate_rules(check_style=False).raise_for_errors()
+        if self.journal.recover(instance_id) is not None:
+            raise StartupReconciliationError("Instance already exists; use explicit resume")
+        initial = RecoveredInstance(instance_id, definition_hash, strategy.entry.key, 0)
+        discrepancies = tuple(self.broker.reconcile(initial))
+        if discrepancies:
+            raise StartupReconciliationError("Broker preflight failed: " + "; ".join(discrepancies))
+        self.journal.activate(strategy.entry.key, plan_id=strategy.id,
+                              terminal_steps=tuple(key for key, step in strategy.steps.items() if step.is_terminal))
+        runner = StrategyRunner(strategy, observations=observations, evaluator=evaluator,
+                                order_factory=order_factory, journal=event_journal)
+        runner.initialize_execution(instance_id=instance_id, definition_hash=definition_hash)
+        return runner
 
     def resume(
         self,
@@ -109,6 +126,7 @@ class StrategyRunnerStartup:
         evaluator: ConditionEvaluator | None = None,
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         event_journal: Journal | None = None,
+        restore_order: Callable[[ReservedOrder, Strategy, Any, Journal], Order] | None = None,
     ) -> StrategyRunner:
         """Recover an existing instance; never implicitly create one.
 
@@ -132,25 +150,64 @@ class StrategyRunnerStartup:
             raise StartupReconciliationError(
                 f"Unknown persisted active step: {recovered.active_step_key!r}"
             )
+        if getattr(self.journal, "durable", False) is True and event_journal is not self.journal:
+            raise StartupReconciliationError("Durable recovery requires the same acquired event journal")
+        pending = recovered.pending_order
+        active_rule = None
+        action_index = None
+        order = None
         if recovered.unresolved_invocations:
-            raise StartupReconciliationError(
-                "Unresolved action submissions require broker discovery and "
-                "explicit reconciliation before resume: "
-                + ", ".join(recovered.unresolved_invocations)
-            )
-        if recovered.incomplete_rule is not None:
-            raise StartupReconciliationError("Incomplete rule invocation requires explicit recovery")
+            if (pending is None or recovered.unresolved_invocations != (pending.invocation_id,)
+                    or type(pending.order_id) is not int or pending.order_id <= 0):
+                raise StartupReconciliationError("Unresolved reservation without a linked broker order; operator review required")
+            if (recovered.incomplete_rule is None or restore_order is None
+                    or event_journal is not self.journal or not event_journal.durable):
+                raise StartupReconciliationError("Unresolved linked order lacks recoverable rule or runtime dependencies")
+            import re
+            from tradeplans.strategy.core import Trade
+            step_key, rule_index = recovered.incomplete_rule
+            if step_key != recovered.active_step_key or pending.step_key != step_key:
+                raise StartupReconciliationError("Reserved order belongs to a different step")
+            rules = strategy.steps[step_key].rules
+            if not 0 <= rule_index < len(rules):
+                raise StartupReconciliationError("Invalid active rule")
+            active_rule = rules[rule_index]
+            if recovered.incomplete_rule not in recovered.invoked_rules or recovered.incomplete_rule in recovered.rearmed_rules:
+                raise StartupReconciliationError("Inconsistent active rule eligibility")
+            prefix = f"{step_key}/rule[{rule_index}]/"
+            match = re.fullmatch(r"action\[(\d+)\]", pending.action_path.removeprefix(prefix))
+            if not pending.action_path.startswith(prefix) or match is None:
+                raise StartupReconciliationError("Unrecognized reserved action path")
+            action_index = int(match.group(1))
+            if not 0 <= action_index < len(active_rule.actions):
+                raise StartupReconciliationError("Invalid reserved action index")
+            action = active_rule.actions[action_index]
+            if not isinstance(action, Trade) or (action.verb, action.target) != (pending.action, pending.target):
+                raise StartupReconciliationError("Reserved action differs from pinned rule")
+            order = restore_order(pending, strategy, action, event_journal)
+            if (not isinstance(order, Order) or order.journal is not event_journal
+                    or order.source_action is not action or not order.is_restored):
+                raise StartupReconciliationError("Invalid restored order")
+        elif pending is not None:
+            raise StartupReconciliationError("Unexpected pending reservation")
+        elif recovered.incomplete_rule is not None:
+            raise StartupReconciliationError("Incomplete rule invocation without unresolved order requires explicit recovery")
         discrepancies = tuple(self.broker.reconcile(recovered))
         if discrepancies:
             raise StartupReconciliationError(
                 "Broker and journal disagree: " + "; ".join(discrepancies)
             )
-        return StrategyRunner(
-            strategy,
-            observations=observations,
-            evaluator=evaluator,
-            order_factory=order_factory,
-            journal=event_journal,
+        # Startup owns recovery interpretation; the runner gets explicit state.
+        runner = StrategyRunner(
+            strategy, observations=observations, evaluator=evaluator,
+            order_factory=order_factory, journal=event_journal,
             active_step_key=recovered.active_step_key,
-            rule_recovery=recovered,
         )
+        runner.initialize_execution(
+            instance_id=recovered.instance_id, definition_hash=recovered.definition_hash,
+            invoked_rules=recovered.invoked_rules, rearmed_rules=recovered.rearmed_rules,
+        )
+        runner.active_rule = active_rule
+        runner.active_action = active_rule.actions[action_index] if active_rule is not None else None
+        runner.active_order = order
+        return runner

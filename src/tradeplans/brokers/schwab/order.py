@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from decimal import Decimal
 from typing import Any, Mapping
 
 from tradeplans.strategy.core import (
@@ -122,6 +123,49 @@ class SchwabOrder(Order):
         self._snapshot: dict | None = None
         self._recorded: OrderStatus | None = None
         self._resolved = False
+
+    @classmethod
+    def restore(cls, reservation, strategy, action, journal, *, transport, ownership):
+        """Rehydrate a linked order without reserving, submitting or pricing again."""
+        from hashlib import sha256
+        # Bind concrete Schwab HTTP transport to the persisted account.
+        account = getattr(transport, "_account_hash", None)
+        if account is not None and sha256(account.encode()).hexdigest() != journal.account_key:
+            raise ValueError("Recovered transport account differs from journal")
+        if isinstance(action, Cancel):
+            raise ValueError("Cancellation recovery is not supported")
+        payload = deepcopy(dict(reservation.payload))
+        position = strategy.positions[action.target]
+        quantity = action.sizing if action.sizing is not None else action.quantity
+        instruction = OrderInstruction(
+            action=action, position=position, quantity=quantity, kind=action.order.kind,
+            tif=action.order.tif, price_effect=action.order.price_effect,
+            limit_price=Decimal(str(payload["price"])) if "price" in payload else None,
+            stop_price=Decimal(str(payload["stopPrice"])) if "stopPrice" in payload else None,
+        )
+        owned = None
+        if isinstance(action, Close):
+            first = payload["orderLegCollection"][0]
+            units = int(first["quantity"])
+            if isinstance(position, OptionsPosition):
+                units //= position.legs[0].ratio
+            owned = -units if isinstance(position, EquityPosition) and first["instruction"] == "BUY_TO_COVER" else units
+        if build_payload(instruction, owned=owned) != payload:
+            raise ValueError("Reserved payload differs from pinned action")
+        identity = ExecutionContext(instance_id=journal.instance_id, definition_hash=journal.definition_hash,
+                                    step_key=reservation.step_key, action_path=reservation.action_path,
+                                    invocation_id=reservation.invocation_id)
+        order = cls(instruction, journal=journal, context=identity, transport=transport, ownership=ownership)
+        order._validate_id(reservation.order_id)
+        order.order_id = reservation.order_id
+        order._payload = payload
+        order._reserved = order._attempted = True
+        order._restored = True
+        return order
+
+    @property
+    def is_restored(self):
+        return getattr(self, "_restored", False)
 
     @property
     def source_action(self):

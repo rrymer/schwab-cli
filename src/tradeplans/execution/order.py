@@ -91,6 +91,11 @@ class Order(ABC):
         return append_checked(self.journal, event)
 
     @property
+    def is_restored(self) -> bool:
+        """True only for an already linked order restored from a journal."""
+        return False
+
+    @property
     @abstractmethod
     def source_action(self) -> Action:
         """Immutable strategy action that originated this order."""

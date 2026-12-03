@@ -1,0 +1,106 @@
+"""Read-only discovery of durable strategy instances."""
+from contextlib import closing
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from tradeplans.store import database
+from tradeplans.strategy.loader import YamlDocumentLoader
+
+
+@dataclass(frozen=True)
+class InstanceSummary:
+    instance_id: str
+    short_id: str
+    plan_id: str | None
+    definition_hash: str
+    step: str
+    status: str
+    last_activity: str | None
+
+
+def _prefix(value, ids):
+    for length in range(min(8, len(value)), len(value) + 1):
+        prefix = value[:length]
+        if sum(item.startswith(prefix) for item in ids) == 1:
+            return prefix
+    return value
+
+
+def _read(path):
+    source = database.default_db_path() if path is None else Path(path).expanduser().resolve()
+    if not source.exists():
+        return []
+    with closing(database._open(source, "ro")) as db:
+        if database._version(db) != database.SCHEMA_VERSION:
+            raise database.DatabaseError("Unsupported journal schema; run db migrate explicitly")
+        return [dict(row) for row in db.execute("""
+            SELECT i.*,
+                (SELECT data_json FROM strategy_event e
+                 WHERE e.instance_id=i.instance_id AND e.kind='PLAN_VERSION_ACTIVATED'
+                 ORDER BY sequence LIMIT 1) AS activation,
+                (SELECT occurred_at FROM strategy_event e WHERE e.instance_id=i.instance_id
+                 ORDER BY sequence DESC LIMIT 1) AS last_activity,
+                (SELECT kind FROM strategy_event e WHERE e.instance_id=i.instance_id
+                 AND e.kind IN ('RULE_INVOKED','RULE_COMPLETED')
+                 ORDER BY sequence DESC LIMIT 1) AS last_rule,
+                EXISTS(SELECT 1 FROM action_invocation a WHERE a.instance_id=i.instance_id
+                       AND a.resolved=0) AS pending,
+                EXISTS(SELECT 1 FROM strategy_owned_leg l WHERE l.instance_id=i.instance_id
+                       AND l.quantity != 0) AS exposed
+            FROM strategy_instance i
+        """)]
+
+
+def resolve_instance_id(prefix, *, path=None):
+    if not isinstance(prefix, str) or not prefix.strip():
+        raise ValueError("Instance ID required")
+    ids = [row["instance_id"] for row in _read(path)]
+    if prefix in ids:
+        return prefix
+    matches = [value for value in ids if value.startswith(prefix)]
+    if len(matches) != 1:
+        raise ValueError("Ambiguous instance ID" if matches else "Unknown instance ID")
+    return matches[0]
+
+
+def list_instances(*, plan_path=None, path=None):
+    plan = None
+    definition_hash = None
+    if plan_path is not None:
+        source = Path(plan_path).expanduser().read_bytes()
+        definition_hash = sha256(source).hexdigest()
+        plan = YamlDocumentLoader().load(source.decode("utf-8"))
+    rows = _read(path)
+    ids = [row["instance_id"] for row in rows]
+    summaries = []
+    for row in rows:
+        metadata = json.loads(row["activation"] or "{}")
+        plan_id = metadata.get("plan")
+        same_definition = definition_hash is not None and row["definition_hash"] == definition_hash
+        if plan is not None and not same_definition and plan_id != plan.id:
+            continue
+        if same_definition and plan_id is None:
+            plan_id = plan.id
+        if row["suspended"]:
+            status = "Suspended"
+        elif row["pending"] or row["last_rule"] == "RULE_INVOKED":
+            status = "Interrupted"
+        elif (not row["exposed"] and (
+                row["active_step_key"] in metadata.get("terminal_steps", [])
+                or (same_definition and row["active_step_key"] in plan.steps
+                    and plan.steps[row["active_step_key"]].is_terminal))):
+            status = "Completed"
+        else:
+            status = "Unfinished"
+        activity = row["last_activity"]
+        if activity is not None:
+            activity = datetime.fromisoformat(activity).astimezone(timezone.utc).isoformat()
+        summaries.append(InstanceSummary(
+            row["instance_id"], _prefix(row["instance_id"], ids), plan_id,
+            row["definition_hash"], row["active_step_key"], status, activity))
+    summaries.sort(key=lambda row: (row.last_activity or "", row.instance_id), reverse=True)
+    summaries.sort(key=lambda row: row.status == "Completed")
+    return summaries

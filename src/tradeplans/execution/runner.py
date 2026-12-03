@@ -63,27 +63,41 @@ class StrategyRunner:
         self._invoked_rules: set[tuple[str, int]] = set()
         self._rearmed_rules: set[tuple[str, int]] = set()
         self._context: Mapping[str, Any] | None = None
-        self._rule_recovery = rule_recovery
+        self.instance_id = None
+        self.definition_hash = None
+        self.active_rule: Rule | None = None
+        self.active_action: Action | None = None
+        self.active_order: Order | None = None
+        # Compatibility for transient simulation constructors; startup uses explicit state.
         if rule_recovery is not None:
             if rule_recovery.active_step_key != resolved_step or rule_recovery.incomplete_rule is not None:
                 raise ValueError("Cannot restore incomplete rule or mismatched step")
-            self._invoked_rules.update(rule_recovery.invoked_rules)
-            self._rearmed_rules.update(rule_recovery.rearmed_rules)
-            for step_key, index in self._invoked_rules | self._rearmed_rules:
-                if step_key not in strategy.steps or not 0 <= index < len(strategy.steps[step_key].rules):
-                    raise ValueError("Recovered rule is absent from pinned definition")
-            if not self._rearmed_rules <= self._invoked_rules:
-                raise ValueError("Recovered rearming lacks invocation")
-            if any(strategy.steps[s].rules[i].repeat is not Repeat.ON_FALSE
-                   for s, i in self._rearmed_rules):
-                raise ValueError("Recovered rearming conflicts with repeat policy")
+            self.initialize_execution(instance_id=rule_recovery.instance_id,
+                                      definition_hash=rule_recovery.definition_hash,
+                                      invoked_rules=rule_recovery.invoked_rules,
+                                      rearmed_rules=rule_recovery.rearmed_rules)
+
+    def initialize_execution(self, *, instance_id, definition_hash, invoked_rules=(), rearmed_rules=()):
+        if self.instance_id is not None:
+            raise ValueError("Execution identity already initialized")
+        self.instance_id, self.definition_hash = instance_id, definition_hash
+        self._invoked_rules.update(invoked_rules)
+        self._rearmed_rules.update(rearmed_rules)
+        for step_key, index in self._invoked_rules | self._rearmed_rules:
+            if step_key not in self.strategy.steps or not 0 <= index < len(self.strategy.steps[step_key].rules):
+                raise ValueError("Recovered rule is absent from pinned definition")
+        if not self._rearmed_rules <= self._invoked_rules:
+            raise ValueError("Recovered rearming lacks invocation")
+        if any(self.strategy.steps[s].rules[i].repeat is not Repeat.ON_FALSE
+               for s, i in self._rearmed_rules):
+            raise ValueError("Recovered rearming conflicts with repeat policy")
 
     def _record(self, kind, *, step_key=None, data=None):
-        if self._rule_recovery is None or self.journal is None:
+        if self.instance_id is None or self.journal is None:
             return
         self.emit_event(StrategyEvent(
-            kind=kind, instance_id=self._rule_recovery.instance_id,
-            definition_hash=self._rule_recovery.definition_hash,
+            kind=kind, instance_id=self.instance_id,
+            definition_hash=self.definition_hash,
             step_key=step_key or self.active_step_key, data=data or {},
         ))
 
@@ -151,7 +165,7 @@ class StrategyRunner:
     def act(self, action: Action) -> None:
         """Dispatch an action; keep order handling out of the strategy loop."""
         if isinstance(action, (Trade, Cancel)):
-            outcome = self.process_order(action)
+            outcome = self.process_order(self.build_order(action)) if self.active_order is not None else self.process_order(action)
             if not outcome.succeeded:
                 reason = f"{action.verb} {action.target}: {outcome.value}"
                 if action.on_failure is OnFailure.SUSPEND:
@@ -212,6 +226,10 @@ class StrategyRunner:
         return request
 
     def build_order(self, action: Trade | Cancel) -> Any:
+        if self.active_order is not None:
+            if self.active_order.source_action is not action:
+                raise ValueError("Active order differs from requested action")
+            return self.active_order
         if self.order_factory is None:
             raise NotImplementedError(
                 f"Cannot execute {action.verb}: SQLite reservations, repeat "
@@ -240,7 +258,7 @@ class StrategyRunner:
             self._record(EventKind.RUN_SUSPENDED, data={"reason": reason})
         logging.getLogger(__name__).error("Strategy %s suspended: %s", self.strategy.id, reason)
 
-    def process_order(self, action: Trade | Cancel) -> OrderOutcome:
+    def process_order(self, action: Trade | Cancel | Order) -> OrderOutcome:
         """Reserve, submit, and synchronously reconcile one order.
 
         The injected handle owns durable event writes and broker status
@@ -252,10 +270,15 @@ class StrategyRunner:
                 "Diagnostic journal cannot authorize order submission; "
                 "configure a durable SQLite journal"
             )
+        source_action = action.source_action if isinstance(action, Order) else action
         try:
-            order = self.build_order(action)
-            order.reserve()  # Must durably commit before ANY broker request.
-            order.submit()
+            order = action if isinstance(action, Order) else self.build_order(action)
+            action = source_action
+            if order.journal is not self.journal:
+                raise ValueError("Order journal differs from runner")
+            if not order.is_restored:
+                order.reserve()  # Must durably commit before ANY broker request.
+                order.submit()
             while True:
                 status = order.get_status()
                 order.record_status(status)
@@ -284,7 +307,7 @@ class StrategyRunner:
                     raise RuntimeError(f"Unrecognized order status: {status!r}")
                 self.wait()
         except Exception as exc:
-            self.suspend(f"Unresolved {action.verb} {action.target}: {exc}")
+            self.suspend(f"Unresolved {source_action.verb} {source_action.target}: {exc}")
             raise
 
 
@@ -317,6 +340,8 @@ class StrategyRunner:
         if self.suspended:
             raise RuntimeError(f"Strategy suspended: {self.suspend_reason}")
         step = self.get_step()
+        if self.active_order is not None:
+            return self._update_recovered_order()
         if step.is_terminal:
             return True
         self._context = None
@@ -338,8 +363,10 @@ class StrategyRunner:
                 self._record_rule(EventKind.RULE_INVOKED, rule_key, rule)
                 self._invoked_rules.add(rule_key)
                 self._rearmed_rules.discard(rule_key)
+                self.active_rule = rule
                 actions = self.get_actions(rule)
                 for action in actions:
+                    self.active_action = action
                     if isinstance(action, Advance):
                         self.advance_step()
                     else:
@@ -348,10 +375,11 @@ class StrategyRunner:
                             break
                 if not self.suspended:
                     self._record_rule(EventKind.RULE_COMPLETED, rule_key, rule)
+                    self.active_rule = self.active_action = None
         except BaseException:
             # Any failed commit or interrupted sequence must not permit another
             # update in this process. Recovery independently checks the journal.
-            if self._rule_recovery is not None:
+            if self.instance_id is not None:
                 self.suspended = True
                 self.suspend_reason = "Interrupted durable update; recovery required"
             raise
@@ -359,3 +387,31 @@ class StrategyRunner:
             self._context = None
         # An ADVANCE to a terminal step is observed on the next update().
         return False
+
+    def _update_recovered_order(self) -> bool:
+        """Reconcile the existing commitment; never evaluate stale predicates."""
+        rule, action, order = self.active_rule, self.active_action, self.active_order
+        if rule is None or action is None or order is None or not order.is_restored:
+            self.suspend("Inconsistent recovered order pointers")
+            raise RuntimeError(self.suspend_reason)
+        step = self.get_step()
+        key = (step.key, next(i for i, item in enumerate(step.rules) if item is rule))
+        index = next(i for i, item in enumerate(rule.actions) if item is action)
+        try:
+            # act applies the pinned action's failure policy.
+            self.act(action)
+            if self.suspended:
+                return False
+            remaining = rule.actions[index + 1:]
+            # Only a final ADVANCE is safe; no additional trade or log replay.
+            if remaining and not (len(remaining) == 1 and isinstance(remaining[0], Advance)):
+                self.suspend("Recovered order resolved; remaining rule actions require operator review")
+                return False
+            if remaining:
+                self.advance_step()
+            self._record_rule(EventKind.RULE_COMPLETED, key, rule)
+            self.active_order = self.active_action = self.active_rule = None
+            return False
+        except BaseException:
+            self.suspended = True
+            raise

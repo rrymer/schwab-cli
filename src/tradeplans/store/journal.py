@@ -17,7 +17,7 @@ from typing import Any
 
 from tradeplans.execution.broker import ExecutionContext, ReservationJournal
 from tradeplans.execution.order import OrderInstruction
-from tradeplans.execution.startup import RecoveredInstance
+from tradeplans.execution.startup import RecoveredInstance, ReservedOrder
 from tradeplans.execution.state import EventKind, StrategyEvent
 from tradeplans.execution.rule_state import RULE_EVENTS, RuleState
 from tradeplans.strategy.core import EquityPosition, OptionsPosition, LegSide
@@ -149,13 +149,20 @@ class SQLiteJournal(ReservationJournal):
                     _json(dict(event.data))))
         return replace(event, sequence=sequence)
 
-    def activate(self, entry_step: str) -> StrategyEvent:
+    def activate(self, entry_step: str, *, plan_id: str | None = None,
+                 terminal_steps: tuple[str, ...] = ()) -> StrategyEvent:
         """Explicit creation only; existing identities cannot be reactivated."""
         if not isinstance(entry_step, str) or not entry_step.strip():
             raise ValueError("Entry step required")
+        if any(not isinstance(step, str) or not step for step in terminal_steps):
+            raise ValueError("Terminal step keys must be nonempty strings")
+        metadata = {"plan": plan_id} if plan_id is not None else {}
+        if terminal_steps:
+            metadata["terminal_steps"] = list(terminal_steps)
         event = StrategyEvent(kind=EventKind.PLAN_VERSION_ACTIVATED,
                               instance_id=self.instance_id, definition_hash=self.definition_hash,
-                              step_key=entry_step)
+                              step_key=entry_step,
+                              data=metadata)
         with self._transaction() as db:
             if db.execute("SELECT 1 FROM strategy_instance WHERE instance_id=?",
                           (self.instance_id,)).fetchone():
@@ -370,9 +377,20 @@ class SQLiteJournal(ReservationJournal):
             if instance["suspended"]:
                 raise JournalError("Instance is durably suspended")
             rules = self._rule_state(db)
+            pending = self._pending(db)
+            reservation = None
+            if pending is not None:
+                if pending["order_id"] is not None and not db.execute(
+                    "SELECT 1 FROM broker_order_link WHERE account_key=? AND order_id=? AND instance_id=? AND invocation_id=?",
+                    (self.account_key, pending["order_id"], self.instance_id, pending["invocation_id"]),
+                ).fetchone():
+                    raise JournalError("Reservation has no matching broker link")
+                reservation = ReservedOrder(pending["invocation_id"], pending["step_key"],
+                                            pending["action_path"], pending["action"], pending["target"],
+                                            json.loads(pending["payload_json"]), pending["order_id"])
             return RecoveredInstance(instance_id, self.definition_hash,
                                      instance["active_step_key"], last, unresolved,
-                                     tuple(sorted(rules.invoked)), tuple(sorted(rules.rearmed)), rules.active)
+                                     tuple(sorted(rules.invoked)), tuple(sorted(rules.rearmed)), rules.active, reservation)
 
     def events(self) -> tuple[StrategyEvent, ...]:
         with self._transaction() as db:
