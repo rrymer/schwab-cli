@@ -83,14 +83,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "strategy" and args.strategy_command == "run":
             if args.list_runs:
                 return strategy.list_runs(args)
-            if args.resume is not None and not args.adopt_only:
+            if args.resume is not None and not (args.adopt_only or args.submit):
                 raise CommandError("Durable strategy resume is not enabled yet")
             if args.plan_path is not None:
                 raise CommandError("--plan requires --list; supply YAML as positional argument to run")
             if args.path is None:
                 raise CommandError("Strategy YAML path required")
-        if args.command == "strategy" and args.strategy_command == "run" and args.submit:
-            raise CommandError("Live strategy execution is not enabled")
         if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard and not args.journal:
             raise CommandError("--dry-run --dashboard requires --journal PATH")
         offline = (args.command == "strategy" and args.strategy_command == "run"
@@ -104,7 +102,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not offline and (args.command not in ("init", "strategy") or _is_task(args)):
             conf.ensure_config_file()
         if args.command == "strategy" and args.strategy_command == "run":
-            if args.adopt_only:
+            if args.adopt_only or args.submit:
                 return strategy.run_adoption(args)
             strategy.run_group(args, primary=None if args.journal is not None else build_task(args))
             return 0

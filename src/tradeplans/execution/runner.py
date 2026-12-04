@@ -166,7 +166,13 @@ class StrategyRunner:
     def act(self, action: Action) -> None:
         """Dispatch an action; keep order handling out of the strategy loop."""
         if isinstance(action, (Trade, Cancel)):
-            outcome = self.process_order(self.build_order(action)) if self.active_order is not None else self.process_order(action)
+            # Diagnostic/simulation subclasses retain the legacy action hook.
+            if self.order_factory is not None or self.active_order is not None:
+                self.active_order = self.build_order(action)
+                outcome = self.process_order(self.active_order)
+                self.active_order = None  # Only after durable terminal resolution.
+            else:
+                outcome = self.process_order(action)
             if not outcome.succeeded:
                 reason = f"{action.verb} {action.target}: {outcome.value}"
                 if action.on_failure is OnFailure.SUSPEND:

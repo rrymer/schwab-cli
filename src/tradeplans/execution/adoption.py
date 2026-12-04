@@ -46,7 +46,7 @@ class AccountAdopter:
             holdings[key] = long - short
         return holdings
 
-    def check_orders(self):
+    def check_orders(self, *, allowed_order_id=None):
         # Schwab account order history has a one-year maximum query span.
         # A truncated or unknown response is not evidence of absence.
         end = datetime.now(timezone.utc)
@@ -55,6 +55,10 @@ class AccountAdopter:
             start=start.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
             end=end.isoformat(timespec="milliseconds").replace("+00:00", "Z"))
         def check(order):
+            if allowed_order_id is not None and order.get("orderId") == allowed_order_id:
+                if order.get("childOrderStrategies"):
+                    raise JournalError("Unexpected linked child orders")
+                return
             if order.get("status") in {"FILLED", "CANCELED", "EXPIRED", "REJECTED", "REPLACED"}:
                 # Child orders may remain active after their parent fills.
                 for child in order.get("childOrderStrategies", []):
