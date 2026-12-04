@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Any, Mapping
 
 from tradeplans.strategy.contracts import Literal, Operation, Reference
-from tradeplans.strategy.core import Advance, Strategy
+from tradeplans.strategy.core import Advance, Strategy, OptionsPosition
 
 
 def _expression(value: Any) -> str:
@@ -63,6 +63,11 @@ def format_strategy(strategy: Strategy) -> str:
         lines.append(f"    {alias}: {type(position).__name__}({symbols})")
         if position.parameters:
             lines.append(f"      parameters: {_value(position.parameters)}")
+        if isinstance(position, OptionsPosition):
+            for index, leg in enumerate(position.legs):
+                lines.append(f"      leg {leg.name or index}: {leg.side.value} {leg.ratio} {leg.contract.name}")
+                if leg.parameters:
+                    lines.append(f"        parameters: {_value(leg.parameters)}")
     lines.append("  Steps:")
     for step in strategy.steps.values():
         lines.append(f"    {step.key} -> {step.destination or '[terminal]'}")
