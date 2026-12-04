@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
+import math
 from types import MappingProxyType
 from typing import Any, ClassVar, Mapping
 
@@ -42,9 +43,17 @@ class PositionDefinition(ABC):
     """A named set of instruments, never a mutable broker holding."""
 
     alias: str
+    parameters: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         _nonempty(self.alias, "position alias")
+        if not isinstance(self.parameters, Mapping):
+            raise TypeError("Position parameters must be a mapping")
+        for key, value in self.parameters.items():
+            _nonempty(key, "position parameter name")
+            if "." in key or type(value) not in (int, float, bool, str) or (type(value) is float and not math.isfinite(value)):
+                raise ValueError("Position parameters require undotted names and finite scalar values")
+        object.__setattr__(self, "parameters", _frozen_mapping(self.parameters))
 
     @property
     @abstractmethod
@@ -421,7 +430,11 @@ class Strategy:
             walk(key)
 
     def parameter_context(self) -> dict[str, Any]:
-        return {f"parameters.{key}": value for key, value in self.parameters.items()}
+        context = {f"parameters.{key}": value for key, value in self.parameters.items()}
+        for alias, position in self.positions.items():
+            context.update({f"positions.{alias}.parameters.{key}": value
+                            for key, value in position.parameters.items()})
+        return context
 
     def validate_rules(self, *, check_style: bool = True) -> ValidationReport:
         """Validate actions/refs; optionally lint authored ID order and names.
@@ -471,6 +484,10 @@ class Strategy:
                     if len(parts) == 2 and parts[0] == "parameters":
                         if parts[1] not in self.parameters or type(self.parameters[parts[1]]) not in (int, float, bool, str):
                             errors.append(f"Unknown or non-scalar parameter {reference!r}")
+                    elif len(parts) == 4 and parts[0] == "positions" and parts[2] == "parameters":
+                        position = self.positions.get(parts[1])
+                        if position is None or parts[3] not in position.parameters:
+                            errors.append(f"{step.key}.rule[{rule_index}]: unknown position parameter {reference!r}")
                     elif len(parts) == 4 and parts[:2] == ["account", "positions"]:
                         if parts[2] not in self.positions or parts[3] not in {"quantity", "is_flat"}:
                             errors.append(f"{step.key}.rule[{rule_index}]: unknown account reference {reference!r}")

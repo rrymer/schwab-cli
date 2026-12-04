@@ -75,9 +75,10 @@ def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int
     result: dict[str, float | bool] = {}
     quote_requests: dict[str, tuple[str, str]] = {}
     position_requests: dict[str, tuple[str, str]] = {}
+    parameters = strategy.parameter_context()
     for ref in refs:
-        if ref in strategy.parameter_context():
-            result[ref] = strategy.parameter_context()[ref]
+        if ref in parameters:
+            result[ref] = parameters[ref]
             continue
         if ref.startswith("account.positions."):
             _, _, alias, attr = ref.split(".")

@@ -261,14 +261,15 @@ class StrategyCompiler:
             path = f"strategy.positions.{alias}"
             spec = _mapping(entry, path)
             kind = _text(spec.get("type"), f"{path}.type").upper()
+            parameters = _mapping(spec.get("parameters", {}), f"{path}.parameters")
             if kind == "EQUITY":
-                _fields(spec, {"type", "symbol"}, path)
+                _fields(spec, {"type", "symbol", "parameters"}, path)
                 positions[alias] = EquityPosition(
-                    alias=alias,
+                    alias=alias, parameters=parameters,
                     symbol=Equity(_text(spec.get("symbol"), f"{path}.symbol")),
                 )
             elif kind == "OPTIONS":
-                _fields(spec, {"type", "legs"}, path)
+                _fields(spec, {"type", "legs", "parameters"}, path)
                 legs = _sequence(spec.get("legs"), f"{path}.legs")
                 if self.resolver is None:
                     raise TradePlanSemanticError(
@@ -292,7 +293,7 @@ class StrategyCompiler:
                         ) from exc
                     position_legs.append(OptionLeg(contract, side, ratio))
                 positions[alias] = OptionsPosition(
-                    alias=alias, legs=tuple(position_legs)
+                    alias=alias, legs=tuple(position_legs), parameters=parameters
                 )
             else:
                 raise TradePlanSemanticError(

@@ -974,3 +974,35 @@ enter:
 ```
 
 Assumes a new instance and unallocated existing contracts. If holdings are already claimed, adoption fails closed. The reservation journal permits an OPEN into a matching owned option leg set with the same directions and proportional quantities; repeated action paths remain blocked. The OPEN action is not executable through the current CLI; adoption-only mode stops at it without submitting. A partial terminal fill requires operator review, not automatic replenishment. For adoption-only testing remove the OPEN rule.
+
+### Position-scoped parameters
+
+Both EQUITY and OPTIONS declarations accept an optional immutable `parameters` mapping. Position parameters require nonempty undotted names and scalar string, boolean or finite numeric values. Strategy-level parameters retain their existing syntax. Explicit scope is required; there is no inheritance, shadowing or target-dependent shorthand.
+
+```yaml
+parameters:
+  max_exposure: 2000
+positions:
+  long_put:
+    type: OPTIONS
+    parameters: {target_quantity: 4, stop_loss: 0.50}
+    legs:
+      - {symbol: "IBIT  261231P00025000", side: BUY, ratio: 1}
+  long_call:
+    type: OPTIONS
+    parameters: {target_quantity: 2, stop_loss: 1.00}
+    legs:
+      - {symbol: "IBIT  261231C00035000", side: BUY, ratio: 1}
+```
+
+These are fragments inside strategy, with illustrative symbols and values. Use `parameters.max_exposure` for a global parameter, `positions.long_put.parameters.target_quantity` for the put's configured quantity, and `positions.long_put.quantity` for its observed owned quantity. All existing expression sites, including conditions, adoption quantities, trade sizing and order prices, can reference the explicit parameter path. For example:
+
+```yaml
+sizing:
+  op: "-"
+  args:
+    - ref: positions.long_put.parameters.target_quantity
+    - ref: positions.long_put.quantity
+```
+
+Unknown references fail at load time. Parameter values are definition-owned and override any identically named observation keys; the exact YAML hash pins their values during durable recovery. Editing a parameter changes that hash and prevents resume of the old instance. Parameters express intent, not independently enforced trading limits. Live submission is still disabled.

@@ -61,6 +61,8 @@ def format_strategy(strategy: Strategy) -> str:
     for alias, position in strategy.positions.items():
         symbols = ", ".join(symbol.name for symbol in position.symbols)
         lines.append(f"    {alias}: {type(position).__name__}({symbols})")
+        if position.parameters:
+            lines.append(f"      parameters: {_value(position.parameters)}")
     lines.append("  Steps:")
     for step in strategy.steps.values():
         lines.append(f"    {step.key} -> {step.destination or '[terminal]'}")
