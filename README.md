@@ -2,16 +2,16 @@
 
 TradePlans is a Python library for defining, validating, monitoring and, ultimately, executing declarative trading strategies. Charles Schwab is the current broker integration. The command-line interface provides account monitoring, market data, analytics, alerts, explicit order submission and strategy previews.
 
-**Development status:** YAML loading, diagnostic execution, synthetic playback, durable journal/recovery primitives and explicit read-only broker adoption are implemented. Automated strategy order submission remains disabled. Live order authorization, complete account reconciliation and production order-factory wiring are still required.
+**Development status:** YAML loading, diagnostic execution, simulation, durable adoption and conservative recovery are implemented. Explicit `strategy run --submit` enables a restricted initial live-close path: one declared long position, one owned contract or share, LIMIT GTC only. Live API compatibility has not yet been verified end to end. Automated opening, cancellation and multileg execution remain disabled.
 
 ## Create a strategy
 
 ```bash
 uv run tradeplans strategy init ./my-strategy.yaml
-uv run tradeplans positions add --plan ./my-strategy.yaml
+uv run tradeplans strategy run ./my-strategy.yaml --dry-run --once
 ```
 
-The first command generates a commented, validated equity strategy with entry, stop, target and flat-position rules plus alternative order and option patterns. It refuses to overwrite existing files and performs no broker requests, database initialization or strategy activation. Edit the illustrative prices and symbol before use. The second command validates and previews the definition.
+The first command generates a commented, validated equity strategy with entry, stop, target and flat-position rules plus alternative order and option patterns. It refuses to overwrite existing files and performs no broker requests, database initialization or strategy activation. Edit the illustrative prices and symbol before use. The second command validates and simulates one update without submitting a broker order; live read-only observations may require credentials.
 
 ## Library quick start
 
@@ -47,13 +47,13 @@ strategy:
       rules: []
 ```
 
-Validate the definition from the CLI:
+Simulate one update from the CLI:
 
 ```bash
-uv run tradeplans positions add --plan ./plan.yaml
+uv run tradeplans strategy run ./plan.yaml --dry-run --once
 ```
 
-This is a preview, not an order submission. See [TradePlan loading and semantics](docs/tradeplan-loading.md) for the complete strategy language, option structures, repeat policies and action failure handling.
+This is a simulation, not an order submission. For validation without execution or broker observations, use the library loader above. See [TradePlan loading and semantics](docs/tradeplan-loading.md) for the complete strategy language, option structures, repeat policies and action failure handling.
 
 ## Package organization
 
@@ -674,7 +674,7 @@ semantics.
 Use the same YAML parser from the CLI and from notebooks:
 
 ```bash
-tradeplans positions add --plan ./plans/example.yaml
+tradeplans strategy run ./plans/example.yaml --dry-run --once
 ```
 
 ```python
@@ -691,7 +691,7 @@ a step without a destination is terminal. Ordinary actions accept
 `on_failure: accept` or `on_failure: suspend` (default). Unresolved broker
 effects cannot be accepted. Legacy blocks, then/next and STOP are unsupported.
 The loader safely parses, compiles and validates the finite plan graph.
-No strategy orders are submitted. Both `positions add --plan ... --submit` and `strategy run ... --submit` remain disabled. See
+Diagnostic and simulated strategy runs do not submit strategy orders. `positions add` is exclusively for manual single-leg orders; `strategy run ... --submit` explicitly authorizes the restricted live-close runtime described below. See
 [TradePlan loading](docs/tradeplan-loading.md) for the current supported subset.
 
 ### Adopt an existing position
@@ -710,6 +710,21 @@ The first command starts a fresh durable instance and evaluates one update. The 
 `ADOPT` claims a specified quantity of existing long equity shares or single-leg standard long equity option contracts. It does not buy, sell, cancel, or move securities at Schwab. `account.positions.<alias>.quantity` reports the matching account holding; `positions.<alias>.quantity` reports this instance's attributed quantity. Claims are persistent in SQLite. Do not manually trade the same instruments during management; aggregate holdings cannot establish individual lot attribution. There is no ownership-release or abandonment command yet. Test with mocks or an isolated database before adopting real holdings.
 
 The option loader in adoption mode requires exact Schwab chain metadata; missing or unsupported terms fail closed. Adoption mode does not support dashboard, synthetic data, or a separate JSONL journal. A triggered trade action suspends rather than submitting. See [execution architecture](docs/execution.md#adopt-existing-holdings-read-only-broker-mode) for operational limits.
+
+### Restricted live close execution
+
+Read the [complete example and restrictions](docs/tradeplan-loading.md#initial-live-close-example) before enabling broker writes. Test the exact contract and definition with adoption-only mode first. Use the same unchanged YAML and instance ID for live resume.
+
+```bash
+uv run tradeplans strategy run plan.yaml --adopt-only --once
+uv run tradeplans strategy run --list --plan plan.yaml
+# LIVE: may transmit a real closing order when its rule fires.
+uv run tradeplans strategy run plan.yaml --submit --resume INSTANCE_ID --once
+```
+
+A fresh `--submit` run is also supported, creating a new durable instance. Do not start a second instance to recover an interrupted submission. `--once` means one runner update, not one HTTP request: if a close is selected it blocks while polling the order until terminal resolution or interruption. Ctrl+C stops the local process, not the broker's working GTC order. Resume with the exact YAML and linked instance ID; never retry an ambiguous unlinked submission.
+
+Only a single long equity share or single standard long option contract owned by the instance may close; LIMIT GTC, ONCE and SUSPEND are required. A price expression must resolve to a positive finite number. Referenced quotes must be real-time with timestamps no older than 60 seconds (two seconds of future clock tolerance). Missing data stops execution; quote freshness is not a fill guarantee. Account/order checks cannot prevent external manual trading races. Do not use the same instrument concurrently outside this runtime. No live API test or real order has yet been performed as part of this implementation.
 
 ### Terminal dashboard
 

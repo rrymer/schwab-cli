@@ -593,11 +593,11 @@ First implement the typed immutable definition + loader/validation, then the sim
 
 ## Current implementation and usage
 
-Earlier worked examples and acceptance cases describe intended semantics, not an enabled production trading runtime. In particular cancellation, repeated order reservation, version migration and automated broker submission remain unavailable.
+Earlier worked examples and acceptance cases describe intended semantics, not an enabled production trading runtime. In particular cancellation, repeated order reservation, version migration and automated opening remain unavailable. Only explicit restricted live CLOSE is implemented.
 
 The current parser accepts the `strategy.positions`, `strategy.steps`, and
 ordered `rules/actions` hierarchy described above. Legacy `plan.blocks`,
-`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring are read-only. Explicit adoption mode persists ownership locally but cannot submit broker orders. Live execution remains gated on production authorization and account reconciliation.
+`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring are read-only. Explicit adoption mode persists ownership locally but cannot submit broker orders. Explicit --submit enables a restricted single-unit live-close path; broader execution remains gated.
 
 ### Example `myplan.yaml`
 
@@ -814,7 +814,7 @@ strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 This deliberately does **not** infer SPX contract conventions from the root,
 use market quotes, or contact Schwab. The default loader rejects OPTIONS declarations if no resolver is injected. Adoption mode explicitly supplies the restricted Schwab metadata provider.
 
-The monitor remains read-only. Both strategy submission paths are disabled; durable reservations and linked-order recovery exist, but complete production authorization and reconciliation are not yet wired.
+The monitor remains read-only. The positions command is reserved for manual orders and does not load plans. Strategy run --submit supports only the restricted close path described below.
 
 ### Loading a TradePlan from a notebook
 
@@ -922,7 +922,7 @@ strategy:
 
 Run only the entry update with `tradeplans strategy run plan.yaml --adopt-only --once`. This reads broker holdings, checks outstanding orders and all existing local claims, records POSITION_ADOPTED and advances. Account exposure is unchanged. A second invocation without resume creates a different instance; it cannot claim already allocated contracts. To inspect or resume, use `tradeplans strategy run --list --plan plan.yaml` and `tradeplans strategy run plan.yaml --adopt-only --resume INSTANCE_ID --once`.
 
-The CLOSE rules above are future trading intent: if triggered in adoption mode, execution suspends without sending an order. A missing quote, contract metadata discrepancy, external holdings mismatch or conflicting order prevents safe continuation. The contract resolver uses exact chain metadata and rejects unsupported or missing terms. Manual trades can race account reads; local allocation is not tax-lot attribution or a broker-side lock. Ownership release is not implemented. Test with an isolated database before claiming real holdings.
+The CLOSE rules above remain non-executable in adoption-only mode. The MARKET example is also outside the restricted live scope; use the live-close example below. A missing quote, contract metadata discrepancy, external holdings mismatch or conflicting order prevents safe continuation. The contract resolver uses exact chain metadata and rejects unsupported or missing terms. Manual trades can race account reads; local allocation is not tax-lot attribution or a broker-side lock. Ownership release is not implemented. Test with an isolated database before claiming real holdings.
 
 
 ### Target quantity and dynamic sizing
@@ -1005,7 +1005,7 @@ sizing:
     - ref: positions.long_put.quantity
 ```
 
-Unknown references fail at load time. Parameter values are definition-owned and override any identically named observation keys; the exact YAML hash pins their values during durable recovery. Editing a parameter changes that hash and prevents resume of the old instance. Parameters express intent, not independently enforced trading limits. Live submission is still disabled.
+Unknown references fail at load time. Parameter values are definition-owned and override any identically named observation keys; the exact YAML hash pins their values during durable recovery. Editing a parameter changes that hash and prevents resume of the old instance. Parameters express intent, not independently enforced trading limits. Live submission is limited to the explicit close-only runtime.
 
 ### Named option legs and structured option identifiers
 
@@ -1030,3 +1030,63 @@ positions:
 ```
 
 This constructs the identifier `IBIT  261231P00025000`. It does not infer multiplier, settlement or exercise convention. Use `positions.long_put.legs.put.parameters.stop_loss` in conditions or order price expressions. The Python helpers `compose_option_symbol(root, right, strike, expiration)` and `decompose_option_symbol(symbol)` are available in `tradeplans.strategy.resolver`. Decomposition returns (root, right, Decimal strike, date expiration), not authoritative underlying or other contract metadata. An option root is not necessarily its underlying ticker. Exact provider resolution remains mandatory.
+
+
+### Initial live-close example
+
+This complete example is for a single existing long option contract. Replace the illustrative symbol and trigger/limit values with an exact verified contract and deliberately selected prices. It is an execution example, not a trading recommendation.
+
+~~~yaml
+strategy:
+  id: live_close_example
+  name: Close adopted long put
+  version: 1
+  streams:
+    put: {source: "SCHWAB:IBIT  261231P00025000", timeframe: quote}
+  positions:
+    long_put:
+      type: OPTIONS
+      parameters:
+        exit_trigger: 2.00
+        exit_limit: 2.00
+      legs:
+        - name: put
+          underlying: IBIT
+          right: PUT
+          strike: 25
+          expiration: "2026-12-31"
+          side: BUY
+  entry: enter
+  steps:
+    enter:
+      destination: manage
+      rules:
+        - repeat: ONCE
+          when: {op: ">=", args: [{ref: account.positions.long_put.quantity}, 1]}
+          actions:
+            - {action: ADOPT, target: long_put, quantity: 1}
+            - {action: ADVANCE}
+    manage:
+      destination: done
+      rules:
+        - repeat: ONCE
+          when: {op: ">=", args: [{ref: put.bid}, {ref: positions.long_put.parameters.exit_trigger}]}
+          actions:
+            - action: CLOSE
+              target: long_put
+              quantity: 1
+              on_failure: suspend
+              order:
+                type: LIMIT
+                tif: GTC
+                limit_price: {ref: positions.long_put.parameters.exit_limit}
+            - {action: ADVANCE}
+    done:
+      rules: []
+~~~
+
+First run `tradeplans strategy run plan.yaml --adopt-only --once`. Verify the printed instance ID, manage step, and one owned unit. If the contract metadata cannot be verified, stop; the restricted live resolver must return authoritative standard option terms. Do not change the YAML after adoption; the exact bytes are hash-pinned.
+
+The explicit command `tradeplans strategy run plan.yaml --submit --resume INSTANCE_ID --once` can send a real SELL_TO_CLOSE order when the rule triggers. If the rule is false, the single update ends without submission. Without --once it continues evaluating. If the rule is true, the update waits for terminal broker status; a working GTC limit may remain open even after interrupting the local runner. Resume only the same linked instance, never submit again merely because an acknowledgement is missing.
+
+The initial live validator requires exactly one declared position, one owned unit, LIMIT GTC, ONCE, SUSPEND, and at most a final ADVANCE after CLOSE. It rejects MARKET and other order types, opening, cancellation and multileg orders. The close rule advances only on successful terminal fill; rejected/canceled/expired orders suspend. Parameters and dynamic sizing remain supported but may not bypass the one-unit restriction. See [execution details](execution.md#restricted-live-close-composition) for freshness checks, recovery restrictions and known limitations.

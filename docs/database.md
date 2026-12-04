@@ -54,3 +54,7 @@ the same transaction; errors roll back both DDL and the version. Never
 downgrade an unknown future version. Test migration against a realistic
 prior-version database and ensure packaged SQL resources are available.
 The validator recognizes the supported version 1 and 2 schema shapes and the validated legacy version 0 equivalent; version 0 with unrelated tables is rejected.
+
+## Restricted live close
+
+The live-close runtime uses the existing version 2 schema without migration. A closing invocation commits ACTION_RESERVED with its frozen SELL_TO_CLOSE (option) or SELL (equity) payload before POST; ORDER_LINKED records the broker ID. ORDER_OBSERVED atomically projects cumulative execution deltas into strategy_owned_leg, and ACTION_RESOLVED commits terminal evidence. A zero owned quantity is omitted from the ownership read projection, but its history remains. The same acquired journal and account binding are used during resume. Unlinked reservations, incomplete rule sequences and durably suspended instances require operator review; do not edit SQLite to bypass them. See [execution](execution.md#restricted-live-close-composition).

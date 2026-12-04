@@ -53,13 +53,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     positions_add = positions_commands.add_parser(
         "add",
-        help="Preview a YAML TradePlan or preview/submit a single-leg order",
+        help="Preview or submit a single-leg order",
     )
 
-    positions_add.add_argument("symbol", nargs="?")
-    positions_add.add_argument("instruction", nargs="?")
-    positions_add.add_argument("quantity", nargs="?", type=float)
-    positions_add.add_argument("--plan", metavar="PATH", help="Path to a YAML TradePlan (preview only)")
+    positions_add.add_argument("symbol")
+    positions_add.add_argument("instruction")
+    positions_add.add_argument("quantity", type=float)
 
     positions_add.add_argument(
         "--asset-type",
@@ -186,12 +185,12 @@ def build_parser() -> argparse.ArgumentParser:
     scaffold = strategy_commands.add_parser("init", help="Create a validated starter YAML definition")
     scaffold.add_argument("path", help="New .yaml or .yml file (never overwritten)")
 
-    strategy_run = strategy_commands.add_parser("run", help="Run strategy decisions in diagnostic mode; live orders disabled")
+    strategy_run = strategy_commands.add_parser("run", help="Run strategy decisions; explicit close-only live mode available")
     strategy_run.add_argument("path", nargs="?", help="Strategy YAML file")
     strategy_run.add_argument("--plan", dest="plan_path", help="Strategy YAML file for filtering --list")
     selection = strategy_run.add_mutually_exclusive_group()
     selection.add_argument("--list", dest="list_runs", action="store_true", help="List persisted strategy instances, unfinished first")
-    selection.add_argument("--resume", metavar="INSTANCE_ID", help="Resume a durable instance (currently disabled)")
+    selection.add_argument("--resume", metavar="INSTANCE_ID", help="Resume a durable instance in adoption or close-only live mode")
     strategy_run.add_argument("--interval", type=float, default=5.0, help="Seconds between updates (default: 5)")
     strategy_run.add_argument("--once", action="store_true", help="Perform a single update")
     strategy_run.add_argument("--dashboard", action="store_true", help="Display account dashboard alongside strategy updates")
@@ -199,7 +198,7 @@ def build_parser() -> argparse.ArgumentParser:
     mode = strategy_run.add_mutually_exclusive_group()
     mode.add_argument("--dry-run", action="store_true", help="Simulate immediate fills with stdout journal; no broker writes")
     mode.add_argument("--adopt-only", action="store_true", help="Durable ownership adoption; no broker writes")
-    mode.add_argument("--submit", action="store_true", help="Request live execution (currently disabled)")
+    mode.add_argument("--submit", action="store_true", help="Authorize live closing orders only for adopted long positions")
 
     strategy_run.add_argument("--journal", metavar="PATH", help="Write dry-run events to a new JSONL file instead of stdout")
     output = strategy_run.add_mutually_exclusive_group()

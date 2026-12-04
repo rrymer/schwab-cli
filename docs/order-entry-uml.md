@@ -285,7 +285,26 @@ classDiagram
     AccountAdopter --> StrategyRunner : account and owned observations
 ```
 
-ADOPT is not a Trade or an OrderInstruction. It emits POSITION_ADOPTED and updates strategy_owned_leg in one local transaction. ADVANCE remains a separate action. The adoption runtime never installs an order factory or submits a broker order.
+ADOPT is not a Trade or an OrderInstruction. It emits POSITION_ADOPTED and updates strategy_owned_leg in one local transaction. ADVANCE remains a separate action. Adoption-only mode never installs an order factory or submits a broker order. The explicit restricted live runtime extends this service with a factory.
+
+## Implemented live-close composition
+
+~~~mermaid
+classDiagram
+    StrategyRunnerStartup --> StrategyRunner : start / resume
+    StrategyRunner --> OrderFactory : build_order
+    StrategyRunner --> Order : active_order
+    Order <|-- SchwabOrder
+    AccountAdopter <|-- LiveCloseRuntime
+    LiveCloseRuntime --> OrderFactory : configures
+    LiveCloseRuntime --> StrategyRunner : active invocation context
+    LiveCloseRuntime --> SQLiteJournal : reconciled ownership
+    SchwabOrder --> SQLiteJournal : reserve / link / observe / resolve
+    SchwabOrder --> SchwabHTTPTransport : POST / GET
+    OrderFactory ..> SchwabOrder : constructs
+~~~
+
+The existing factory contract and build_order method remain unchanged. LiveCloseRuntime supplies the transport, ownership resolver and active invocation context provider. StrategyRunner retains the active abstract Order and orchestrates its blocking lifecycle; recovery reconstructs the linked Order before the first update. This applies only to the restricted single-unit LIMIT GTC close path, not the proposed bracket design below. See [execution](execution.md#restricted-live-close-composition).
 
 ## Order-entry UML design (proposed)
 

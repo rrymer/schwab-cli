@@ -138,7 +138,7 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
 
 
 def run_adoption(args):
-    """Explicit durable mode; never installs an order factory."""
+    """Explicit durable adoption or restricted live-close mode."""
     from tradeplans.brokers.schwab.api import account_numbers
     from tradeplans.execution.adoption import AccountAdopter
     from tradeplans.execution.startup import StrategyRunnerStartup, StartupReconciliationError
@@ -147,23 +147,36 @@ def run_adoption(args):
     from tradeplans.strategy.loader import YamlDocumentLoader
     from tradeplans.strategy.resolver import ContractResolver
     from tradeplans.brokers.schwab.contracts import resolve_option
+    from tradeplans.execution.live import LiveCloseRuntime, validate_live_close_plan
 
     if args.dashboard or args.journal or args.data is not None or args.data_file is not None or args.pretty is not None:
         raise CommandError("--adopt-only does not support dashboard or synthetic journal options")
+    import math
+    if not math.isfinite(args.interval) or not 0 < args.interval <= 3600:
+        raise CommandError("Interval must be between 0 and 3600 seconds")
     source = Path(args.path).expanduser().read_bytes()
     plan = YamlDocumentLoader(resolver=ContractResolver(resolve_option)).load(source.decode("utf-8-sig"))
+    live = args.submit
+    if live:
+        validate_live_close_plan(plan)
     digest = sha256(source).hexdigest()
     instance = resolve_instance_id(args.resume) if args.resume else str(uuid4())
     account = account_numbers()
     try:
         with SQLiteJournal(instance, digest, account) as journal:
-            service = AccountAdopter(plan, journal, account)
+            service = LiveCloseRuntime(plan, journal, account) if live else AccountAdopter(plan, journal, account)
             startup = StrategyRunnerStartup(journal, service)
             method = startup.resume if args.resume else startup.start
+            dependencies = {"order_factory": service.factory} if live else {}
+            if live and args.resume:
+                dependencies["restore_order"] = service.restore_order
             runner = method(instance, strategy=plan, definition_hash=digest,
-                            event_journal=journal, observations=service.snapshot)
+                            event_journal=journal, observations=service.snapshot, **dependencies)
             runner.adopter = service
-            print(f"ADOPT ONLY: {instance}; broker writes disabled", flush=True)
+            runner.poll_seconds = args.interval
+            if live:
+                service.runner = runner
+            print(f"{'LIVE CLOSE ONLY' if live else 'ADOPT ONLY'}: {instance}", flush=True)
             def update():
                 done = runner.update()
                 if runner.suspended:
@@ -205,6 +218,8 @@ def run(args: argparse.Namespace) -> int:
     if args.strategy_command == "run":
         if args.list_runs:
             return list_runs(args)
+        if args.submit or args.adopt_only:
+            return run_adoption(args)
         run_group(args)
         return 0
     raise CommandError("Unknown strategy command")

@@ -51,7 +51,8 @@ def observe_step(
 
 
 def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int] | None = None,
-                    account_positions: Mapping[str, int] | None = None) -> dict[str, float | bool]:
+                    account_positions: Mapping[str, int] | None = None,
+                    max_quote_age_seconds: float | None = None) -> dict[str, float | bool]:
     """Conservative read-only adapter for supported quote and equity holdings.
 
     This account-level snapshot is NOT plan ownership reconciliation. It must
@@ -144,6 +145,13 @@ def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int
         quotes = get_quotes(symbols)
         for ref, (symbol, attr) in quote_requests.items():
             record = quotes.get(symbol)
+            if max_quote_age_seconds is not None:
+                from time import time
+                quote = record.get("quote", {}) if isinstance(record, dict) else {}
+                stamp = quote.get("tradeTime" if attr == "close" else "quoteTime")
+                if (record is None or record.get("realtime") is not True or type(stamp) not in (int, float)
+                        or not math.isfinite(stamp) or not -2 <= time() - stamp / 1000 <= max_quote_age_seconds):
+                    raise PlanConditionError(f"Missing, delayed or stale {attr} quote for {symbol}")
             if attr == "close":
                 price = quote_price(record)
             else:

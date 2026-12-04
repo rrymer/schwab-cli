@@ -1,32 +1,9 @@
 """Utilities for working with TradePlans documents."""
-import json
 import os
 from pathlib import Path
 from tradeplans.strategy.core import DocumentLoader
 from tradeplans.strategy.loader import YamlDocumentLoader, FileDocumentLoader
 from tradeplans.strategy.resolver import ContractResolver
-
-
-def preview_trade_plan(path: str | os.PathLike[str], *, submit: bool = False,
-                       gmail_notify: bool = False) -> None:
-    """Validate and preview a plan; never submit orders."""
-    if submit:
-        raise ValueError(
-            "--submit with --plan is disabled: TradePlans execution, "
-            "safeguards and recovery are not implemented"
-        )
-    if gmail_notify:
-        raise ValueError("--gmail-notify requires a submitted order; plans are preview-only")
-    plan = get_loader(path).load()
-    print(json.dumps({
-        "source": str(Path(path).expanduser()),
-        "plan_id": plan.id,
-        "strategy": plan.name,
-        "entry": plan.entry.key,
-        "steps": list(plan.steps),
-        "status": "validated strategy hierarchy; not executable",
-    }, indent=2))
-    print("DRY RUN: no order submitted. TradePlan execution is not implemented.")
 
 
 def get_loader(
