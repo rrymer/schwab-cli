@@ -89,6 +89,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 raise CommandError("--plan requires --list; supply YAML as positional argument to run")
             if args.path is None:
                 raise CommandError("Strategy YAML path required")
+            if args.submit or args.adopt_only:
+                from pathlib import Path
+                if not Path(args.path).expanduser().is_file():
+                    raise CommandError("Strategy YAML file does not exist")
         if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard and not args.journal:
             raise CommandError("--dry-run --dashboard requires --journal PATH")
         offline = (args.command == "strategy" and args.strategy_command == "run"

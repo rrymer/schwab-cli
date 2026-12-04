@@ -64,9 +64,12 @@ class LiveCloseRuntime(AccountAdopter):
         # strategy snapshot; a manual transaction can still race these reads.
         self.check_orders()
         self.verify_claims(self.holdings())
+        # Recheck quote freshness after the account reads. Do not change the
+        # immutable instruction or recalculate the selected rule.
+        self.snapshot()
         owned = self.journal.quantity(instruction, context)
-        if owned <= 0:
-            raise JournalError("Live CLOSE requires a positive owned position")
+        if owned != 1:
+            raise JournalError("Initial live CLOSE requires exactly one owned contract or share")
         # First live slice is deliberately limited to one unit per order.
         if (instruction.quantity if instruction.quantity is not None else owned) != 1:
             raise JournalError("Initial live CLOSE is limited to one contract or share")
@@ -74,6 +77,11 @@ class LiveCloseRuntime(AccountAdopter):
 
     def cancel_target(self, instruction, context):
         raise JournalError("Live cancellation is disabled")
+
+    def adopt(self, action, step, action_path, invocation_id, *, quantity):
+        if quantity != 1:
+            raise JournalError("Initial live adoption requires exactly one unit")
+        return super().adopt(action, step, action_path, invocation_id, quantity=quantity)
 
     def snapshot(self):
         self.check_orders()

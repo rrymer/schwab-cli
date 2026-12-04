@@ -138,7 +138,7 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
 
 
 def run_adoption(args):
-    """Explicit durable mode; never installs an order factory."""
+    """Explicit durable adoption or restricted live-close mode."""
     from tradeplans.brokers.schwab.api import account_numbers
     from tradeplans.execution.adoption import AccountAdopter
     from tradeplans.execution.startup import StrategyRunnerStartup, StartupReconciliationError
@@ -151,6 +151,9 @@ def run_adoption(args):
 
     if args.dashboard or args.journal or args.data is not None or args.data_file is not None or args.pretty is not None:
         raise CommandError("--adopt-only does not support dashboard or synthetic journal options")
+    import math
+    if not math.isfinite(args.interval) or not 0 < args.interval <= 3600:
+        raise CommandError("Interval must be between 0 and 3600 seconds")
     source = Path(args.path).expanduser().read_bytes()
     plan = YamlDocumentLoader(resolver=ContractResolver(resolve_option)).load(source.decode("utf-8-sig"))
     live = args.submit
