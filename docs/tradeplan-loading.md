@@ -814,7 +814,7 @@ strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 This deliberately does **not** infer SPX contract conventions from the root,
 use market quotes, or contact Schwab. The default loader rejects OPTIONS declarations if no resolver is injected. Adoption mode explicitly supplies the restricted Schwab metadata provider.
 
-The monitor remains read-only. The positions add --plan submission path remains disabled. Strategy run --submit supports only the restricted close path described below.
+The monitor remains read-only. The positions command is reserved for manual orders and does not load plans. Strategy run --submit supports only the restricted close path described below.
 
 ### Loading a TradePlan from a notebook
 

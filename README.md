@@ -8,10 +8,10 @@ TradePlans is a Python library for defining, validating, monitoring and, ultimat
 
 ```bash
 uv run tradeplans strategy init ./my-strategy.yaml
-uv run tradeplans positions add --plan ./my-strategy.yaml
+uv run tradeplans strategy run ./my-strategy.yaml --dry-run --once
 ```
 
-The first command generates a commented, validated equity strategy with entry, stop, target and flat-position rules plus alternative order and option patterns. It refuses to overwrite existing files and performs no broker requests, database initialization or strategy activation. Edit the illustrative prices and symbol before use. The second command validates and previews the definition.
+The first command generates a commented, validated equity strategy with entry, stop, target and flat-position rules plus alternative order and option patterns. It refuses to overwrite existing files and performs no broker requests, database initialization or strategy activation. Edit the illustrative prices and symbol before use. The second command validates and simulates one update without submitting a broker order; live read-only observations may require credentials.
 
 ## Library quick start
 
@@ -47,13 +47,13 @@ strategy:
       rules: []
 ```
 
-Validate the definition from the CLI:
+Simulate one update from the CLI:
 
 ```bash
-uv run tradeplans positions add --plan ./plan.yaml
+uv run tradeplans strategy run ./plan.yaml --dry-run --once
 ```
 
-This is a preview, not an order submission. See [TradePlan loading and semantics](docs/tradeplan-loading.md) for the complete strategy language, option structures, repeat policies and action failure handling.
+This is a simulation, not an order submission. For validation without execution or broker observations, use the library loader above. See [TradePlan loading and semantics](docs/tradeplan-loading.md) for the complete strategy language, option structures, repeat policies and action failure handling.
 
 ## Package organization
 
@@ -674,7 +674,7 @@ semantics.
 Use the same YAML parser from the CLI and from notebooks:
 
 ```bash
-tradeplans positions add --plan ./plans/example.yaml
+tradeplans strategy run ./plans/example.yaml --dry-run --once
 ```
 
 ```python
@@ -691,7 +691,7 @@ a step without a destination is terminal. Ordinary actions accept
 `on_failure: accept` or `on_failure: suspend` (default). Unresolved broker
 effects cannot be accepted. Legacy blocks, then/next and STOP are unsupported.
 The loader safely parses, compiles and validates the finite plan graph.
-Plain preview and diagnostic commands do not submit strategy orders. `positions add --plan ... --submit` remains disabled; `strategy run ... --submit` explicitly authorizes the restricted live-close runtime described below. See
+Diagnostic and simulated strategy runs do not submit strategy orders. `positions add` is exclusively for manual single-leg orders; `strategy run ... --submit` explicitly authorizes the restricted live-close runtime described below. See
 [TradePlan loading](docs/tradeplan-loading.md) for the current supported subset.
 
 ### Adopt an existing position
