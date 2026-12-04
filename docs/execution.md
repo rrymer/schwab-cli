@@ -1,6 +1,6 @@
 # Strategy runner: execution lifecycle and persistence
 
-**Current implementation and design notes.** The immutable strategy model, synchronous runner, SQLite journal, Schwab transport/order adapter, conservative recovery and read-only adoption mode are implemented. Sections explicitly labeled idealized or proposed are future design, not a promise of current capability. Automated strategy order submission is disabled. V1 uses a single-host synchronous Python process and cooperative CLI scheduler; order status polling remains blocking.
+**Current implementation and design notes.** The immutable strategy model, synchronous runner, SQLite journal, Schwab transport/order adapter, conservative recovery and read-only adoption mode are implemented. Sections explicitly labeled idealized or proposed are future design, not a promise of current capability. Explicit close-only strategy submission is implemented; live API verification is pending. General automated order submission is disabled. V1 uses a single-host synchronous Python process and cooperative CLI scheduler; order status polling remains blocking.
 
 An immutable **Strategy** defines permission and intent. A **StrategyRunner** owns evaluation and invocation. A durable **journal** records what we decided to do and correlates our requests to Schwab. The **broker** alone is authoritative for actual orders, cancellations and executions. Neither a successful HTTP response nor a local journal entry proves a fill.
 
@@ -27,7 +27,7 @@ if rule is not None:
 
 `get_step()` returns the restored active `StrategyStep`; `runner.step` exposes that same step and `StrategyStep.is_terminal` identifies a step with no destination. The runner checks terminal status before fetching observations, preserving the current implementation's next-pass completion signal after ADVANCE. A terminal step returns `True` without market or broker calls and does not execute its own rules. A nonterminal step with no matching rule returns `False`; `evaluate_rules()` evaluates **all** predicates with the shared Monitor evaluator and returns the first true `Rule` or `None`; `get_actions()` returns the rule's ordered actions. `update_stream()` owns the observation refresh and writes the in-progress `self._context`, defaulting to Monitor's `schwab_snapshot(strategy)` for the currently supported read-only quote/equity snapshot. A custom observation provider can be injected at construction, and `update(context=...)` remains a test override that skips the fetch. This preview adapter does **not** establish broker/plan ownership and cannot authorize live trading. The context is scoped to one update and cleared after failures; missing/invalid observations fail closed.
 
-**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` to `process_order(action)` and applies the action's `on_failure` policy to its typed outcome. It routes `Log` to `process_log(action)` and `Adopt` to `adopt_position(action)` using a configured durable adoption service. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
+**Action dispatch:** `act(action)` routes `Trade` (BUY/SELL/OPEN/CLOSE) and `Cancel` through the configured factory into `active_order`, then calls `process_order(order)` (legacy diagnostic/simulation action dispatch is retained) and applies the action's `on_failure` policy to its typed outcome. It routes `Log` to `process_log(action)` and `Adopt` to `adopt_position(action)` using a configured durable adoption service. The explicit `ADVANCE` path stays in `update()` and calls `advance_step()`; unknown action types fail closed.
 
 **Blocking order lifecycle implemented:** `process_order() -> OrderOutcome` calls `build_order(action)`, requires `order.reserve()` to succeed before submission, calls `order.submit()`, and repeatedly reads and records normalized broker status. Working/partially filled statuses wait and poll. An exception or unknown status suspends the runner and propagates the error; there is no blind retry.
 
@@ -40,7 +40,7 @@ if rule is not None:
 
 Use `outcome.succeeded`, not Boolean coercion of an enum. `act()` logs and continues for a resolved unsuccessful outcome with `on_failure: accept`; with `on_failure: suspend` (the default), it logs the reason and stops the rule. Neither policy allows unresolved broker state or failed journal writes to be ignored.
 
-The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with injected transport, context provider and ownership resolver. Production transport, atomic reservations and linked-order recovery primitives exist. Durable suspension is journaled when an execution identity is configured. Full production order authorization and account reconciliation remain incomplete; external notifications are not wired. This is **not live trading ready**.
+The configured `schwab_order_factory` and `SchwabOrder` adapter exist, with injected transport, context provider and ownership resolver. Production transport, atomic reservations and linked-order recovery primitives exist. Durable suspension is journaled when an execution identity is configured. Restricted live-close composition is implemented; broader authorization and reconciliation remain incomplete. External notifications are not wired. Real broker compatibility remains unverified.
 
 **Rule-owned repeat:** `Rule.repeat` now defines `ONCE`, `ON_FALSE` or `ALWAYS` for the **whole ordered action list**. Actions have no repeat property. `evaluate_rules()` observes all predicates and selects the first eligible true rule; a consumed true rule does not hide later eligible rules. After invocation, `ONCE` disarms; `ON_FALSE` rearms only after a later observed false; `ALWAYS` can run again once the previous blocking pass is resolved. Durable runners record invocation, completion and false observations; startup restores eligibility. Repeated order reservations remain conservatively blocked. The runner marks a rule consumed before its first action so an exception does not immediately cause an in-process replay.
 
@@ -68,7 +68,7 @@ flowchart TD
 
 A restored order skips reserve and submit. It retains the exact reserved payload and linked ID. After terminal resolution, only rule completion or a final ADVANCE is permitted; any other remaining actions suspend. Interrupted rules without linked orders, unlinked reservations, changed hashes and durably suspended instances fail closed. No automated discovery or replay of uncertain submissions.
 
-The generic linked-order recovery path is available through the Python API with injected dependencies. CLI resume is available only in `--adopt-only` mode at a clean rule boundary; it refuses pending broker orders. The journal session must remain acquired for the entire runner lifetime.
+The generic linked-order recovery path is available through the Python API with injected dependencies. CLI resume is available with `--adopt-only` at a clean rule boundary or with `--submit` for a clean boundary or a linked single-unit close. Adoption-only mode refuses pending broker orders. The journal session must remain acquired for the entire runner lifetime.
 
 ## 1. Idealized event loop
 
@@ -138,7 +138,7 @@ def run_forever(runner, *, poll_seconds: float = 5.0):
 
 The example illustrates **control flow**, not production-ready exception handling. Real code should use an interruptible monotonic-time wait, classify read errors separately from ambiguous submissions, honor Schwab API throttling, and ensure `close()` never substitutes for **durable reservation-before-submit**. Shutdown closes the SQLite connection cleanly, but trading safety depends on completed SQLite commits during the loop, not on shutdown.
 
-**A broker order may live longer than a tick.** `tick()` submits at most an authorized instruction, journals its correlation, and returns. A later tick observes the still-working order. It must not wait inside an action for a fill or resubmit while unresolved.
+**Future nonblocking design (not the current runtime): a broker order may live longer than a tick.** `tick()` submits at most an authorized instruction, journals its correlation, and returns. A later tick observes the still-working order. It must not wait inside an action for a fill or resubmit while unresolved.
 
 **Sequential means one decision owner, not one blocking transaction lasting until fill.** Each new decision uses a fresh observation. A failed quote/broker fetch produces no new trading action, and an ambiguous submission is never retried blindly.
 ### Loop contract
@@ -148,7 +148,7 @@ The example illustrates **control flow**, not production-ready exception handlin
 3. **Observe.** Build a coherent snapshot for all required rule references and order/position checks. Invalid/stale/missing observations are **unknown**, never Boolean false and never rearm ON_FALSE.
 4. **Update repeat policy.** Read every relevant rule predicate even if an earlier rule wins, to capture false observations. ONCE may reserve one invocation of a rule per instance/version; ON_FALSE requires a new observed false after invocation and then true; ALWAYS may initiate again only after the previous rule invocation resolves. A rearmed action with a working earlier order is **not executable**.
 5. **Select a rule.** Check the current step's rules in authored order. Choose the first true rule with eligible work. A true rule with all actions consumed cannot shadow later eligible rules. No selected rule means remain on the same step.
-6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. **Do not block the loop until a working order fills.** Record its linkage, then return to another synchronous tick to poll broker state; resume dependent actions only after their prerequisites are reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized. Continue after a resolved unsuccessful action only if its declared policy is accept; otherwise suspend.
+6. **Execute sequentially.** An action list is an ordered, durably resumable continuation. Before an external operation, validate remaining exposure and instruction, commit an invocation reservation with the complete payload, then submit/cancel. **Future design:** do not block the loop until a working order fills. The current implementation polls synchronously. Record its linkage, then return to another synchronous tick to poll broker state; resume dependent actions only after their prerequisites are reconciled. An explicit CANCEL needs broker-confirmed terminal status and refreshed partial fills before a replacement CLOSE is sized. Continue after a resolved unsuccessful action only if its declared policy is accept; otherwise suspend.
 7. **Advance explicitly.** Only argument-free ADVANCE, last in its rule, can select the declared destination. Persist STEP_ADVANCED before changing the active pointer. A working order or unknown submission may block progression. Trade actions never auto-advance. A terminal step ends the instance.
 8. **Wait or suspend.** Working orders remain working even if a predicate turns false. No automatic cancel, retry, order splitting, or recovery trade. Suspended instances require reconciliation and potentially an operator decision.
 
@@ -510,11 +510,7 @@ normalized order lifecycle status. The runner currently suspends on both;
 no exception authorizes a blind retry. DELETE success is not terminal fill
 or cancellation evidence; the order adapter must still observe status.
 
-The transport is injectable through the existing Schwab order factory but
-is not automatically wired into the CLI or runner startup. Durable reservation,
-ownership reconciliation and recovery remain prerequisites for live strategy
-execution. The legacy manual submission path is unchanged. All new transport
-tests mock HTTP and authentication; no live writes are used for verification.
+The transport is injectable through the existing Schwab order factory. The restricted live-close runtime supplies the account-bound HTTP transport, context provider and ownership resolver. Other strategy writes remain disabled.
 
 
 ### Cooperative CLI task dispatch
@@ -570,3 +566,53 @@ StrategyRunnerStartup.start explicitly activates a new instance under an acquire
 Use `tradeplans strategy run plan.yaml --adopt-only --once` to create a durable instance and evaluate one update. Use `--adopt-only --resume INSTANCE_ID` to resume a clean rule boundary. This mode does not install an order factory. All order actions fail closed. ADOPT requires an explicit positive quantity, ONCE entry rule and SUSPEND failure policy. Account position references use account.positions.ALIAS.quantity or is_flat; positions.ALIAS refers to attributed holdings. Adoption supports long equities and single long standard equity options. The journal commits POSITION_ADOPTED and ownership in one transaction, checks claims across all instances, and refuses unresolved reservations. Broker reads check account quantities and conflicting working orders within the available order history (364 days, reject capped results). Manual activity remains an external race and aggregate holdings cannot establish lot attribution. Do not trade manually in instruments under management. No broker writes are enabled. No abandonment/release operation yet.
 
 The adoption service uses account-bound GET requests, verifies exact declared symbols and signed quantities, rejects conflicting working orders (including child orders), and checks existing claims against available holdings. Its snapshot injects separate account and journal-owned quantities into the common evaluator. The current adapter parameter is named `simulated_positions` even when passed real journal-owned quantities; this is an implementation naming artifact, not synthetic ownership. No POST or DELETE transport is installed. A trade action suspends. Use an isolated database for testing because ownership claims persist and cannot yet be released through the CLI.
+
+
+### Restricted live-close composition
+
+`LiveCloseRuntime` in `execution/live.py` is the account-bound composition root for the first live slice. It extends the adoption service, creates `SchwabHTTPTransport(account_hash)`, and configures the existing `schwab_order_factory(transport=..., ownership=..., context=...)`. The CLI acquires SQLiteJournal before startup and holds it throughout the run. Startup supplies observations and the factory to StrategyRunner; the runtime receives the resulting runner reference. `build_order()` and the two-argument factory interface are unchanged.
+
+~~~mermaid
+sequenceDiagram
+    participant CLI
+    participant Startup
+    participant Runner
+    participant Runtime as LiveCloseRuntime
+    participant Order as SchwabOrder
+    participant DB as SQLiteJournal
+    participant Broker as Schwab
+    CLI->>Startup: start or resume with dependencies
+    Startup->>Runtime: reconcile
+    Startup->>Runner: construct and initialize
+    CLI->>Runtime: bind runner
+    Runner->>Runtime: fresh observations
+    Runner->>Runner: select rule and active action
+    Runner->>DB: RULE_INVOKED
+    Runner->>Runtime: factory(instruction, journal)
+    Runtime-->>Runner: concrete Order
+    Runner->>Order: reserve
+    Order->>Runtime: reconcile owned quantity
+    Runtime->>Broker: account, orders and quotes GET
+    Order->>DB: ACTION_RESERVED
+    Runner->>Order: submit
+    Order->>Broker: POST once
+    Order->>DB: ORDER_LINKED
+    loop until terminal
+        Runner->>Order: get_status and record_status
+        Order->>Broker: GET order
+        Order->>DB: ORDER_OBSERVED and fill projection
+    end
+    Order->>DB: ACTION_RESOLVED
+    Runner->>Runner: clear active_order
+    Runner->>DB: optional STEP_ADVANCED; RULE_COMPLETED
+~~~
+
+The factory receives the pinned active action and obtains a fresh invocation UUID plus the canonical step/rule/action path from the runner. Construction performs no broker I/O. The ownership resolver rechecks account holdings, conflicting orders, and referenced quote freshness before reading the journal-owned quantity and authorizing reservation. A new reservation commits before POST. The runner retains the order pointer until terminal resolution; failures suspend rather than blindly retry. Diagnostic and simulation callers retain the legacy process_order(Action) compatibility path.
+
+**Initial scope:** exactly one declared position, long equity or one BUY option leg with ratio 1. Live adoption requires quantity 1; live closing requires exactly one owned unit and a resolved close quantity of one (or omitted to close that unit). Only LIMIT GTC CLOSE with SUSPEND in a non-entry ONCE rule is allowed, with optional final ADVANCE. ADOPT, LOG and ADVANCE remain available outside close rules. No OPEN, BUY, SELL, CANCEL, MARKET, STOP, multileg or synthetic data/dashboard/JSONL mode. These are conservative rollout limits, not universal strategy language restrictions.
+
+**Freshness:** live snapshots require the Schwab top-level realtime flag and quoteTime for bid/ask or tradeTime for close, in milliseconds, no older than 60 seconds and no more than two seconds in the future. No fallback to stale or delayed quotes. The pre-reservation check fetches a fresh snapshot without reevaluating the rule or repricing the immutable instruction. Account reads and POST are not atomic with other broker activity.
+
+**Recovery:** `--submit --resume INSTANCE_ID` may reconstruct one linked close from the pinned action, original payload and order ID. The runtime excludes only that linked order from its conflicting-order scan; it defers comparing ownership to broker holdings until the outstanding execution evidence can be projected. The restored order skips reservation and POST. No other action except final ADVANCE may be replayed. Unlinked reservations and incomplete rules without pending orders refuse resume; durable suspension also refuses resume. A Ctrl+C interruption can preserve a linked order for recovery, but an ordinary polling exception can durably suspend it. A GTC order may keep working after local exit. Do not start another instance or manually resubmit to bypass recovery.
+
+The account scan checks up to 364 days of history and rejects truncated responses, but cannot prove absence of older working orders or prevent concurrent manual trades. The implementation has not been exercised against the live Schwab API. Run the mock lifecycle tests with `uv run python -m unittest tests.test_live_close -v`. A full close is evidenced by broker executions and the zeroed local ownership projection, not the POST response.
