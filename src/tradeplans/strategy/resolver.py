@@ -26,6 +26,8 @@ def decompose_option_symbol(symbol: str) -> tuple[str, OptionRight, Decimal, dat
     if match is None:
         raise ContractResolutionError("Unsupported option contract symbol")
     root, encoded, side, raw_strike = match.groups()
+    if len(root) < 6 and " " not in symbol:
+        raise ContractResolutionError("Option root requires padding")
     try:
         expiry = date(2000 + int(encoded[:2]), int(encoded[2:4]), int(encoded[4:6]))
     except ValueError as exc:

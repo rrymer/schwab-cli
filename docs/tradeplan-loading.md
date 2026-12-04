@@ -1006,3 +1006,27 @@ sizing:
 ```
 
 Unknown references fail at load time. Parameter values are definition-owned and override any identically named observation keys; the exact YAML hash pins their values during durable recovery. Editing a parameter changes that hash and prevents resume of the old instance. Parameters express intent, not independently enforced trading limits. Live submission is still disabled.
+
+### Named option legs and structured option identifiers
+
+Leg names are optional, unique within the position and cannot contain dots. An unnamed leg remains valid, but a leg with parameters must have a name. Parameters are immutable finite scalar values, with no inheritance or implicit lookup. References use `positions.<alias>.legs.<name>.parameters.<key>` in any supported expression. Execution targets remain position aliases; naming a leg does not authorize leg-specific orders or add leg-specific market observations.
+
+Either declare the exact symbol, or declare the four structured fields below. Do not mix the forms. Quote expiration dates to keep YAML values as strings. The optional `root` distinguishes an OCC contract root from its underlying (for example SPXW versus SPX); when omitted, the underlying is used as the root. Strike is a positive exact decimal with at most three fractional places; no rounding. The resulting canonical symbol still requires an injected metadata resolver, which validates the encoded right, strike and expiration and the declared underlying. The restricted live Schwab provider currently supports standard physically settled American equity options only; index examples require suitable injected metadata.
+
+```yaml
+positions:
+  long_put:
+    type: OPTIONS
+    parameters: {target_quantity: 4}
+    legs:
+      - name: put
+        underlying: IBIT
+        right: PUT
+        strike: 25
+        expiration: "2026-12-31"
+        side: BUY
+        ratio: 1
+        parameters: {stop_loss: 0.50}
+```
+
+This constructs the identifier `IBIT  261231P00025000`. It does not infer multiplier, settlement or exercise convention. Use `positions.long_put.legs.put.parameters.stop_loss` in conditions or order price expressions. The Python helpers `compose_option_symbol(root, right, strike, expiration)` and `decompose_option_symbol(symbol)` are available in `tradeplans.strategy.resolver`. Decomposition returns (root, right, Decimal strike, date expiration), not authoritative underlying or other contract metadata. An option root is not necessarily its underlying ticker. Exact provider resolution remains mandatory.
