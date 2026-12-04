@@ -5,7 +5,7 @@ import math
 from dataclasses import dataclass
 from typing import Any, Mapping
 from tradeplans.strategy.contracts import ConditionEvaluator
-from tradeplans.strategy.core import Strategy
+from tradeplans.strategy.core import Strategy, action_expressions
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 
 
@@ -35,6 +35,7 @@ def observe_step(
         raise PlanConditionError(f"Unknown strategy step: {name}")
     step = strategy.steps[name]
     evaluator = evaluator or SnapshotConditionEvaluator()
+    context = {**context, **strategy.parameter_context()}
     for rule in step.rules:
         outcome = evaluator.evaluate(rule.condition, context)
         if type(outcome) is not bool:
@@ -49,7 +50,8 @@ def observe_step(
     return PlanObservation(strategy.id, name, False, "", None)
 
 
-def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int] | None = None) -> dict[str, float | bool]:
+def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int] | None = None,
+                    account_positions: Mapping[str, int] | None = None) -> dict[str, float | bool]:
     """Conservative read-only adapter for supported quote and equity holdings.
 
     This account-level snapshot is NOT plan ownership reconciliation. It must
@@ -67,16 +69,24 @@ def schwab_snapshot(strategy: Strategy, *, simulated_positions: Mapping[str, int
         for step in strategy.steps.values():
             for rule in step.rules:
                 for action in rule.actions:
-                    order = getattr(action, "order", None)
-                    for field in ("limit_price", "stop_price"):
-                        expr = getattr(order, field, None)
-                        if expr is not None:
-                            refs.update(expr.references())
+                    for expr in action_expressions(action):
+                        refs.update(expr.references())
     streams = {stream.alias: stream for stream in strategy.streams}
     result: dict[str, float | bool] = {}
     quote_requests: dict[str, tuple[str, str]] = {}
     position_requests: dict[str, tuple[str, str]] = {}
+    parameters = strategy.parameter_context()
     for ref in refs:
+        if ref in parameters:
+            result[ref] = parameters[ref]
+            continue
+        if ref.startswith("account.positions."):
+            _, _, alias, attr = ref.split(".")
+            if account_positions is None or alias not in account_positions or attr not in ("quantity", "is_flat"):
+                raise PlanConditionError(f"Account observation unavailable: {ref}")
+            qty = account_positions[alias]
+            result[ref] = qty if attr == "quantity" else qty == 0
+            continue
         if ref.startswith("positions."):
             parts = ref.split(".")
             if len(parts) != 3:

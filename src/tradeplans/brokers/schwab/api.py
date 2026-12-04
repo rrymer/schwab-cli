@@ -59,9 +59,9 @@ def account_numbers() -> str:
     return hash_value
 
 
-def get_positions() -> list[dict[str, Any]]:
+def get_positions(*, account_hash: str | None = None) -> list[dict[str, Any]]:
     """Retrieve positions for the unique Schwab account."""
-    hash_value = account_numbers()
+    hash_value = account_numbers() if account_hash is None else account_hash
 
     payload = _get(
         f"/accounts/{quote(hash_value, safe='')}",
@@ -85,4 +85,14 @@ def get_order(order_id: int) -> dict[str, Any]:
     if (not isinstance(payload, dict) or payload.get("orderId") != order_id
             or not isinstance(payload.get("status"), str)):
         raise SchwabAPIError("Unexpected Schwab order response")
+    return payload
+
+
+def get_account_orders(account_hash: str, *, start: str, end: str) -> list[dict[str, Any]]:
+    """Read account order history; caller rejects potentially truncated results."""
+    payload = _get(f"/accounts/{quote(account_hash, safe='')}/orders", params={
+        "fromEnteredTime": start, "toEnteredTime": end, "maxResults": "3000",
+    })
+    if not isinstance(payload, list) or len(payload) >= 3000:
+        raise SchwabAPIError("Incomplete account order history")
     return payload

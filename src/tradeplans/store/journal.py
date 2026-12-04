@@ -1,7 +1,7 @@
 """Durable, single-host execution journal and conservative ownership projection.
 
 One journal session owns an instance using a non-expiring OS file lock.
-No automatic recovery of uncertain submissions; no account holdings are adopted.
+No automatic recovery of uncertain submissions; explicit adoption only.
 """
 from __future__ import annotations
 
@@ -180,6 +180,69 @@ class SQLiteJournal(ReservationJournal):
             "SELECT * FROM strategy_owned_leg WHERE instance_id=? AND target=? AND quantity<>0",
             (self.instance_id, target))}
 
+    def account_owned_legs(self):
+        """All attributed quantities, including suspended/historical owners."""
+        with self._transaction() as db:
+            return self._account_owned(db)
+
+    def _account_owned(self, db):
+        result = {}
+        for row in db.execute("""SELECT l.asset_type,l.symbol,l.quantity
+            FROM strategy_owned_leg l JOIN strategy_instance i USING(instance_id)
+            WHERE i.account_key=? AND l.quantity<>0""", (self.account_key,)):
+            key = (row["asset_type"], row["symbol"])
+            # Opposing claims cannot safely be reconciled against net holdings.
+            old = result.get(key, 0)
+            if old * row["quantity"] < 0:
+                raise JournalError("Conflicting ownership signs")
+            result[key] = old + row["quantity"]
+        return result
+
+    def adopt_position(self, event: StrategyEvent, *, holdings, requested):
+        """Atomically claim verified account legs; never create broker orders."""
+        self._check_event(event)
+        if event.kind is not EventKind.POSITION_ADOPTED or not all(
+                (event.step_key, event.action_path, event.invocation_id, requested)):
+            raise JournalError("Incomplete adoption identity")
+        target = event.data.get("target")
+        if not isinstance(target, str) or not target:
+            raise JournalError("Invalid adoption target")
+        expected = [{"asset_type": a, "symbol": s, "quantity": q}
+                    for (a, s), q in sorted(requested.items())]
+        if event.data.get("legs") != expected:
+            raise JournalError("Adoption evidence differs from requested legs")
+        with self._transaction() as db:
+            instance = self._instance(db)
+            state = self._rule_state(db)
+            if (instance["suspended"] or self._pending(db)
+                    or instance["active_step_key"] != event.step_key
+                    or state.active is None or state.active[0] != event.step_key
+                    or not event.action_path.startswith(f"{event.step_key}/rule[{state.active[1]}]/")):
+                raise JournalError("Adoption requires a matching active rule")
+            if self._owned(db, target) or db.execute(
+                "SELECT 1 FROM strategy_event WHERE instance_id=? AND kind=? AND action_path=?",
+                (self.instance_id, event.kind.value, event.action_path),
+            ).fetchone():
+                raise JournalError("Target already adopted")
+            # Unresolved submissions elsewhere may alter account availability.
+            if db.execute("""SELECT 1 FROM action_invocation a
+                JOIN strategy_instance i USING(instance_id)
+                WHERE i.account_key=? AND a.resolved=0""", (self.account_key,)).fetchone():
+                raise JournalError("Account has unresolved strategy orders")
+            claims = self._account_owned(db)
+            for key, qty in requested.items():
+                actual = holdings.get(key, 0)
+                claimed = claims.get(key, 0)
+                if (type(qty) is not int or qty == 0 or actual * qty <= 0
+                        or claimed * qty < 0 or abs(claimed) + abs(qty) > abs(actual)):
+                    raise JournalError("Insufficient unallocated account holdings")
+            for (asset, symbol), qty in requested.items():
+                db.execute("""INSERT INTO strategy_owned_leg VALUES (?,?,?,?,?)
+                    ON CONFLICT(instance_id,target,asset_type,symbol)
+                    DO UPDATE SET quantity=excluded.quantity""",
+                           (self.instance_id, target, asset, symbol, qty))
+            return self._append(db, event)
+
     def reserve_order(self, event: StrategyEvent) -> StrategyEvent:
         self._check_event(event)
         if event.kind is not EventKind.ACTION_RESERVED or not all((event.step_key, event.action_path, event.invocation_id)):
@@ -217,7 +280,17 @@ class SQLiteJournal(ReservationJournal):
                 if set(owned) != {(a, s) for a, s, _, _ in legs}:
                     raise JournalError("Close does not cover the owned leg set")
             elif owned:
-                raise JournalError("Entry into an already owned target is not supported yet")
+                # Only increase a matching option structure; never reverse exposure.
+                if (action != "OPEN" or set(owned) != {(a, s) for a, s, _, _ in legs}
+                        or any(a != "OPTION" or side not in ("BUY_TO_OPEN", "SELL_TO_OPEN")
+                               or owned[(a, s)] * _SIGNS[side] <= 0
+                               for a, s, side, _ in legs)):
+                    raise JournalError("Entry conflicts with owned exposure")
+                # Existing and new quantities must have identical leg proportions.
+                a0, s0, _, q0 = legs[0]
+                if any(abs(owned[(a, s)]) * q0 != abs(owned[(a0, s0)]) * qty
+                       for a, s, _, qty in legs):
+                    raise JournalError("Entry changes owned leg proportions")
             db.execute("INSERT INTO action_invocation(instance_id,invocation_id,step_key,action_path,action,target,payload_json) VALUES (?,?,?,?,?,?,?)",
                        (self.instance_id, event.invocation_id, event.step_key, event.action_path,
                         action, target, _json(payload)))

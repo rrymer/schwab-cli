@@ -10,12 +10,12 @@ from typing import Any, Mapping, TypeVar
 
 from tradeplans.strategy.contracts import Equity, Expression, Literal, Operation, Reference, Stream
 from tradeplans.strategy.core import (
-    Action, Advance, Buy, Cancel, CancelScope, Close, EquityPosition,
+    Action, Adopt, Advance, Buy, Cancel, CancelScope, Close, EquityPosition,
     LegSide, Log, OnFailure, Open, OptionLeg, OptionsPosition, OrderKind, OrderSpec,
     PositionDefinition, PriceEffect, Repeat, Rule, Sell, Strategy, StrategyStep,
     TimeInForce,
 )
-from tradeplans.strategy.resolver import ContractResolutionError, ContractResolver
+from tradeplans.strategy.resolver import ContractResolutionError, ContractResolver, compose_option_symbol
 
 
 class TradePlanSemanticError(ValueError):
@@ -85,7 +85,7 @@ class ExpressionCompiler:
 
     _OPERATORS = frozenset({
         "AND", "OR", "NOT", "=", "==", "!=", "<", "<=", ">", ">=",
-        "+", "-", "*", "/",
+        "+", "-", "*", "/", "MIN", "MAX",
     })
 
     def compile(self, value: Any, *, path: str = "expression") -> Expression:
@@ -140,6 +140,12 @@ class ActionCompiler:
     def __init__(self, expressions: ExpressionCompiler | None = None):
         self.expressions = expressions if expressions is not None else ExpressionCompiler()
 
+    def _quantity(self, value: Any, path: str) -> int | Expression:
+        # Preserve the existing integer API; mappings compile to expressions.
+        if isinstance(value, dict):
+            return self.expressions.compile(value, path=path)
+        return _integer(value, path, min_value=1)
+
     def _order(self, value: Any, path: str) -> OrderSpec:
         data = _mapping(value, path)
         _fields(data, {"type", "tif", "limit_price", "stop_price", "price_effect"}, path)
@@ -185,15 +191,21 @@ class ActionCompiler:
                     f"{path}.order",
                 ),
                 sizing=(
-                    _integer(data["sizing"], f"{path}.sizing", min_value=1)
+                    self._quantity(data["sizing"], f"{path}.sizing")
                     if "sizing" in data else None
                 ),
                 quantity=(
-                    _integer(data["quantity"], f"{path}.quantity", min_value=1)
+                    self._quantity(data["quantity"], f"{path}.quantity")
                     if "quantity" in data else None
                 ),
                 **metadata,
             )
+
+        if verb == "ADOPT":
+            _fields(data, self._ACTION_FIELDS | {"target", "quantity"}, path)
+            return Adopt(target=_text(data.get("target"), f"{path}.target"),
+                         quantity=self._quantity(data.get("quantity"), f"{path}.quantity"),
+                         **metadata)
 
         if verb == "CANCEL":
             _fields(data, self._ACTION_FIELDS | {"target", "scope"}, path)
@@ -249,14 +261,15 @@ class StrategyCompiler:
             path = f"strategy.positions.{alias}"
             spec = _mapping(entry, path)
             kind = _text(spec.get("type"), f"{path}.type").upper()
+            parameters = _mapping(spec.get("parameters", {}), f"{path}.parameters")
             if kind == "EQUITY":
-                _fields(spec, {"type", "symbol"}, path)
+                _fields(spec, {"type", "symbol", "parameters"}, path)
                 positions[alias] = EquityPosition(
-                    alias=alias,
+                    alias=alias, parameters=parameters,
                     symbol=Equity(_text(spec.get("symbol"), f"{path}.symbol")),
                 )
             elif kind == "OPTIONS":
-                _fields(spec, {"type", "legs"}, path)
+                _fields(spec, {"type", "legs", "parameters"}, path)
                 legs = _sequence(spec.get("legs"), f"{path}.legs")
                 if self.resolver is None:
                     raise TradePlanSemanticError(
@@ -266,9 +279,19 @@ class StrategyCompiler:
                 for index, raw in enumerate(legs):
                     leg_path = f"{path}.legs[{index}]"
                     data = _mapping(raw, leg_path)
-                    _fields(data, {"side", "symbol", "ratio"}, leg_path)
+                    _fields(data, {"side", "symbol", "ratio", "name", "parameters",
+                                   "underlying", "right", "strike", "expiration", "root"}, leg_path)
                     side = _enum(LegSide, data.get("side"), f"{leg_path}.side")
-                    symbol = _text(data.get("symbol"), f"{leg_path}.symbol")
+                    structured = {"underlying", "right", "strike", "expiration", "root"}
+                    if "symbol" in data:
+                        if structured & data.keys():
+                            raise TradePlanSemanticError(f"{leg_path}: use symbol OR structured contract fields")
+                        symbol = _text(data["symbol"], f"{leg_path}.symbol")
+                    else:
+                        if not (structured - {"root"}) <= data.keys():
+                            raise TradePlanSemanticError(f"{leg_path}: underlying, right, strike and expiration required")
+                        symbol = compose_option_symbol(data.get("root", data["underlying"]),
+                                                       data["right"], data["strike"], data["expiration"])
                     ratio = _integer(
                         data.get("ratio", 1), f"{leg_path}.ratio", min_value=1
                     )
@@ -278,9 +301,13 @@ class StrategyCompiler:
                         raise TradePlanSemanticError(
                             f"{leg_path}: could not resolve {symbol!r}: {exc}"
                         ) from exc
-                    position_legs.append(OptionLeg(contract, side, ratio))
+                    if "underlying" in data and contract.underlying.name != data["underlying"]:
+                        raise TradePlanSemanticError(f"{leg_path}: resolved underlying differs from declaration")
+                    position_legs.append(OptionLeg(contract, side, ratio,
+                        name=_text(data["name"], f"{leg_path}.name") if "name" in data else None,
+                        parameters=_mapping(data.get("parameters", {}), f"{leg_path}.parameters")))
                 positions[alias] = OptionsPosition(
-                    alias=alias, legs=tuple(position_legs)
+                    alias=alias, legs=tuple(position_legs), parameters=parameters
                 )
             else:
                 raise TradePlanSemanticError(

@@ -137,6 +137,15 @@ class SchwabOrder(Order):
         payload = deepcopy(dict(reservation.payload))
         position = strategy.positions[action.target]
         quantity = action.sizing if action.sizing is not None else action.quantity
+        from tradeplans.strategy.contracts import Expression
+        if isinstance(quantity, Expression):
+            # Recover the frozen resolved quantity, never re-evaluate market/position refs.
+            first = payload["orderLegCollection"][0]
+            units = first["quantity"]
+            ratio = position.legs[0].ratio if isinstance(position, OptionsPosition) else 1
+            if type(units) is not int or units <= 0 or units % ratio:
+                raise ValueError("Invalid persisted resolved quantity")
+            quantity = units // ratio
         instruction = OrderInstruction(
             action=action, position=position, quantity=quantity, kind=action.order.kind,
             tif=action.order.tif, price_effect=action.order.price_effect,

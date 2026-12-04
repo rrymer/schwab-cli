@@ -1,10 +1,10 @@
-# Schwab CLI architecture UML
+# TradePlans architecture UML
 
 This document covers the **implemented** strategy parsing/semantic marshalling pipeline and the **proposed** Schwab order-entry design. Mermaid diagrams render directly in GitHub Markdown.
 
-## Strategy parsing and marshalling (current implementation, including legacy PlanStep)
+## Historical parsing and marshalling design (legacy PlanStep)
 
-> **Architecture gap:** `PlanStep`, `Transition`, and the step-oriented `TradePlan` workflow are still implemented on `main`, although our preferred design is to use `Strategy → Rule → Action` directly. The diagrams below are an **as-built snapshot**, not the target architecture. We have **not** removed the classes or migrated the compiler, loader, monitor, pretty printer, or topology validation. Any future refactor must deliberately preserve structural validation rather than dropping it.
+> **Historical snapshot:** Legacy PlanStep/Transition and blocks are not the supported current model. The current model is Strategy → StrategyStep → Rule → Action. See [loading](tradeplan-loading.md) and [execution](execution.md). The diagrams in this section are retained for design history.
 
 The class diagram follows the current code in `tradeplans/utils.py`, `loader.py`, `semantics.py`, `contracts.py`, and `formatting.py`. Here **marshalling** means constructing typed domain objects from YAML and formatting a `TradePlan` for display, **not** round-tripping it back to YAML or generating broker requests.
 
@@ -269,6 +269,23 @@ classDiagram
 `TradePlanFormatter` is a **diagram label for the module-level function** `format_trade_plan(plan)`, **not a Python class**. `print(plan)` calls `TradePlan.__str__()` and that function to render the compiled plan's streams, rules, actions and transitions. No YAML serializer or reversible marshalling API is implemented. `repr(plan)` retains the standard dataclass representation.
 
 ---
+
+## Implemented adoption path
+
+```mermaid
+classDiagram
+    NamedAction <|-- Adopt
+    class Adopt {
+        +target: str
+        +quantity: int
+    }
+    StrategyRunner --> AccountAdopter : adopt_position
+    AccountAdopter --> SQLiteJournal : atomic ownership claim
+    AccountAdopter --> SchwabReadAPI : holdings and orders GET
+    AccountAdopter --> StrategyRunner : account and owned observations
+```
+
+ADOPT is not a Trade or an OrderInstruction. It emits POSITION_ADOPTED and updates strategy_owned_leg in one local transaction. ADVANCE remains a separate action. The adoption runtime never installs an order factory or submits a broker order.
 
 ## Order-entry UML design (proposed)
 

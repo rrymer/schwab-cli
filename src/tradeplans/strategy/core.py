@@ -9,6 +9,7 @@ from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from decimal import Decimal
 from enum import Enum
+import math
 from types import MappingProxyType
 from typing import Any, ClassVar, Mapping
 
@@ -42,9 +43,17 @@ class PositionDefinition(ABC):
     """A named set of instruments, never a mutable broker holding."""
 
     alias: str
+    parameters: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         _nonempty(self.alias, "position alias")
+        if not isinstance(self.parameters, Mapping):
+            raise TypeError("Position parameters must be a mapping")
+        for key, value in self.parameters.items():
+            _nonempty(key, "position parameter name")
+            if "." in key or type(value) not in (int, float, bool, str) or (type(value) is float and not math.isfinite(value)):
+                raise ValueError("Position parameters require undotted names and finite scalar values")
+        object.__setattr__(self, "parameters", _frozen_mapping(self.parameters))
 
     @property
     @abstractmethod
@@ -76,6 +85,8 @@ class OptionLeg:
     contract: Option
     side: LegSide
     ratio: int = 1
+    name: str | None = None
+    parameters: Mapping[str, Any] = field(default_factory=dict, hash=False)
 
     def __post_init__(self) -> None:
         if not isinstance(self.contract, Option):
@@ -84,6 +95,19 @@ class OptionLeg:
             raise TypeError("OptionLeg.side must be a LegSide")
         if type(self.ratio) is not int or self.ratio <= 0:
             raise ValueError("OptionLeg.ratio must be a positive integer")
+        if self.name is not None:
+            _nonempty(self.name, "leg name")
+            if "." in self.name:
+                raise ValueError("Leg names must not contain dots")
+        if not isinstance(self.parameters, Mapping):
+            raise TypeError("Leg parameters must be a mapping")
+        if self.parameters and self.name is None:
+            raise ValueError("Leg parameters require a named leg")
+        for key, value in self.parameters.items():
+            _nonempty(key, "leg parameter name")
+            if "." in key or type(value) not in (int, float, bool, str) or (type(value) is float and not math.isfinite(value)):
+                raise ValueError("Leg parameters require undotted names and finite scalar values")
+        object.__setattr__(self, "parameters", _frozen_mapping(self.parameters))
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -97,6 +121,9 @@ class OptionsPosition(PositionDefinition):
             raise ValueError("OptionsPosition requires at least one leg")
         if not all(isinstance(leg, OptionLeg) for leg in self.legs):
             raise TypeError("OptionsPosition legs must be OptionLeg instances")
+        names = [leg.name for leg in self.legs if leg.name is not None]
+        if len(names) != len(set(names)):
+            raise ValueError("Duplicate option leg name")
         underlyings = {leg.contract.underlying.name for leg in self.legs}
         if len(underlyings) != 1:
             raise ValueError("OptionsPosition must have one underlying")
@@ -205,8 +232,8 @@ class OrderSpec:
 class Trade(NamedAction, ABC):
     target: str
     order: OrderSpec
-    quantity: int | None = None
-    sizing: int | None = None
+    quantity: int | Expression | None = None
+    sizing: int | Expression | None = None
 
     def __post_init__(self) -> None:
         super().__post_init__()
@@ -214,7 +241,7 @@ class Trade(NamedAction, ABC):
         if not isinstance(self.order, OrderSpec):
             raise TypeError("Trade order must be an OrderSpec")
         for name, value in (("quantity", self.quantity), ("sizing", self.sizing)):
-            if value is not None and (type(value) is not int or value <= 0):
+            if value is not None and not isinstance(value, Expression) and (type(value) is not int or value <= 0):
                 raise ValueError(f"{name} must be a positive integer")
         if self.quantity is not None and self.sizing is not None:
             raise ValueError("Specify sizing for entry or quantity for closing, not both")
@@ -256,6 +283,22 @@ class Cancel(NamedAction):
         _nonempty(self.target, "cancel target")
         if not isinstance(self.scope, CancelScope):
             raise TypeError("scope must be CancelScope")
+
+
+@dataclass(frozen=True, kw_only=True)
+class Adopt(NamedAction):
+    """Attribute existing account exposure without placing an order."""
+    target: str
+    quantity: int | Expression
+    verb: ClassVar[str] = "ADOPT"
+
+    def __post_init__(self) -> None:
+        super().__post_init__()
+        _nonempty(self.target, "adoption target")
+        if not isinstance(self.quantity, Expression) and (type(self.quantity) is not int or self.quantity <= 0):
+            raise ValueError("ADOPT requires a positive integer quantity")
+        if self.on_failure is not OnFailure.SUSPEND:
+            raise ValueError("ADOPT failure must suspend")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -404,6 +447,18 @@ class Strategy:
         for key in self.steps:
             walk(key)
 
+    def parameter_context(self) -> dict[str, Any]:
+        context = {f"parameters.{key}": value for key, value in self.parameters.items()}
+        for alias, position in self.positions.items():
+            context.update({f"positions.{alias}.parameters.{key}": value
+                            for key, value in position.parameters.items()})
+            if isinstance(position, OptionsPosition):
+                for leg in position.legs:
+                    if leg.name is not None:
+                        context.update({f"positions.{alias}.legs.{leg.name}.parameters.{key}": value
+                                        for key, value in leg.parameters.items()})
+        return context
+
     def validate_rules(self, *, check_style: bool = True) -> ValidationReport:
         """Validate actions/refs; optionally lint authored ID order and names.
 
@@ -425,8 +480,10 @@ class Strategy:
                 if check_style:
                     _check_names(rule.actions, path, errors)
                 for action in rule.actions:
-                    if isinstance(action, (Trade, Cancel)) and action.target not in self.positions:
+                    if isinstance(action, (Trade, Cancel, Adopt)) and action.target not in self.positions:
                         errors.append(f"{path}: undeclared position {action.target!r}")
+                    if isinstance(action, Adopt) and (step.key != self.entry.key or rule.repeat is not Repeat.ONCE):
+                        errors.append(f"{path}: ADOPT requires an ONCE entry rule")
                     if isinstance(action, Trade):
                         if (action.order.kind is OrderKind.LIMIT
                             and action.order.tif is TimeInForce.DAY
@@ -440,11 +497,28 @@ class Strategy:
                         errors.append(f"{path}: CLOSE uses quantity, not sizing")
         # Reference paths are statically checked, not resolved from the broker.
         stream_aliases = {stream.alias for stream in self.streams}
+        parameter_context = self.parameter_context()
         for step in steps:
             for rule_index, rule in enumerate(step.rules):
-                for reference in rule.condition.references():
+                expressions = [rule.condition]
+                for action in rule.actions:
+                    expressions.extend(action_expressions(action))
+                for reference in set().union(*(expr.references() for expr in expressions)):
                     parts = reference.split(".")
-                    if len(parts) == 3 and parts[0] == "positions":
+                    if len(parts) == 2 and parts[0] == "parameters":
+                        if parts[1] not in self.parameters or type(self.parameters[parts[1]]) not in (int, float, bool, str):
+                            errors.append(f"Unknown or non-scalar parameter {reference!r}")
+                    elif len(parts) == 6 and parts[0] == "positions" and parts[2] == "legs" and parts[4] == "parameters":
+                        if reference not in parameter_context:
+                            errors.append(f"{step.key}.rule[{rule_index}]: unknown leg parameter {reference!r}")
+                    elif len(parts) == 4 and parts[0] == "positions" and parts[2] == "parameters":
+                        position = self.positions.get(parts[1])
+                        if position is None or parts[3] not in position.parameters:
+                            errors.append(f"{step.key}.rule[{rule_index}]: unknown position parameter {reference!r}")
+                    elif len(parts) == 4 and parts[:2] == ["account", "positions"]:
+                        if parts[2] not in self.positions or parts[3] not in {"quantity", "is_flat"}:
+                            errors.append(f"{step.key}.rule[{rule_index}]: unknown account reference {reference!r}")
+                    elif len(parts) == 3 and parts[0] == "positions":
                         alias, attribute = parts[1:]
                         position = self.positions.get(alias)
                         valid_attributes = {"quantity", "is_flat", "pnl", "market_value"}
@@ -466,6 +540,14 @@ class Strategy:
     def __str__(self) -> str:
         from tradeplans.strategy.formatting import format_strategy
         return format_strategy(self)
+
+def action_expressions(action: Action) -> tuple[Expression, ...]:
+    values = [getattr(action, "quantity", None), getattr(action, "sizing", None)]
+    order = getattr(action, "order", None)
+    if order is not None:
+        values.extend((order.limit_price, order.stop_price))
+    return tuple(value for value in values if isinstance(value, Expression))
+
 
 class DocumentLoader(ABC):
     """Marshals source text to the immutable v2 Strategy; never uses a broker."""

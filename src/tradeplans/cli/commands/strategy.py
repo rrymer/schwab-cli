@@ -137,10 +137,51 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
         TaskGroup([primary if primary is not None else run_task(args)]).run()
 
 
+def run_adoption(args):
+    """Explicit durable mode; never installs an order factory."""
+    from tradeplans.brokers.schwab.api import account_numbers
+    from tradeplans.execution.adoption import AccountAdopter
+    from tradeplans.execution.startup import StrategyRunnerStartup, StartupReconciliationError
+    from tradeplans.store.instances import resolve_instance_id
+    from tradeplans.store.journal import SQLiteJournal, JournalError
+    from tradeplans.strategy.loader import YamlDocumentLoader
+    from tradeplans.strategy.resolver import ContractResolver
+    from tradeplans.brokers.schwab.contracts import resolve_option
+
+    if args.dashboard or args.journal or args.data is not None or args.data_file is not None or args.pretty is not None:
+        raise CommandError("--adopt-only does not support dashboard or synthetic journal options")
+    source = Path(args.path).expanduser().read_bytes()
+    plan = YamlDocumentLoader(resolver=ContractResolver(resolve_option)).load(source.decode("utf-8-sig"))
+    digest = sha256(source).hexdigest()
+    instance = resolve_instance_id(args.resume) if args.resume else str(uuid4())
+    account = account_numbers()
+    try:
+        with SQLiteJournal(instance, digest, account) as journal:
+            service = AccountAdopter(plan, journal, account)
+            startup = StrategyRunnerStartup(journal, service)
+            method = startup.resume if args.resume else startup.start
+            runner = method(instance, strategy=plan, definition_hash=digest,
+                            event_journal=journal, observations=service.snapshot)
+            runner.adopter = service
+            print(f"ADOPT ONLY: {instance}; broker writes disabled", flush=True)
+            def update():
+                done = runner.update()
+                if runner.suspended:
+                    raise CommandError(runner.suspend_reason)
+                print(json.dumps({"instance_id": instance, "step": runner.active_step_key,
+                                  "owned": {alias: journal.owned_legs(alias).get(key, 0)
+                                            for alias, key in service.keys.items()}}), flush=True)
+                return done or args.once or runner.get_step().is_terminal
+            TaskGroup([Task(update, args.interval)]).run()
+    except (JournalError, StartupReconciliationError, NotImplementedError) as exc:
+        raise CommandError(str(exc)) from exc
+    return 0
+
+
 def list_runs(args: argparse.Namespace) -> int:
     """Read persisted instance metadata without opening an execution session."""
     from tradeplans.store.instances import list_instances
-    if (args.dry_run or args.submit or args.dashboard or args.once or args.journal
+    if (args.dry_run or getattr(args, "adopt_only", False) or args.submit or args.dashboard or args.once or args.journal
             or args.data is not None or args.data_file is not None or args.pretty is not None):
         raise CommandError("--list cannot be combined with execution or journal output options")
     if args.path and args.plan_path:

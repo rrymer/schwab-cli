@@ -526,7 +526,7 @@ The journal's job is to preserve **decisions and correlation**, not to compete w
 
 The critical ordering is **durably commit `ACTION_RESERVED` before sending a broker request** (for example, a committed append in SQLite or a file append with appropriate durability guarantees), then link the broker order ID as soon as known. A crash after reservation but before receiving the ID leaves an **ambiguous submission**, not permission to retry. Reconciliation searches account orders/executions with instrument, parameters, account, and submission time, but an ambiguous match leads to suspension and notification.
 
-On restart, the runner loads the **exact saved strategy version**, replays its events to find the active step, reservations, and last false observations, reconstructs each known `SchwabOrder` from the recorded broker identifiers and its immutable source `Action`, and fetches fresh Schwab order and position state. It also investigates reservations without a linked broker ID. **Only after reconciliation succeeds** does rule evaluation resume. Nothing automatically reruns simply because an in-memory object was lost.
+On restart, the caller supplies the exact original YAML bytes; SQLite verifies their hash. A clean rule boundary resumes fresh evaluation. A linked unresolved order with a matching active rule can be reconstructed through the Python API and polled without submission. Other interrupted rule sequences, unlinked reservations, hash mismatches and durably suspended instances refuse recovery. CLI adoption resume supports only clean rule boundaries.
 
 This avoids relying on a broker-provided *idempotency key* or an elaborate transactional order database. It **does not** magically guarantee exactly-once external side effects across an unknowable network failure: when the result cannot be proven, the runner fails closed instead of resubmitting. Journal writes, broker HTTP posts, and Git synchronization are not one atomic transaction. Git can receive asynchronous backups, but the primary reservation journal must be durably available **locally before submission**.
 
@@ -577,7 +577,7 @@ These are observable behaviors to implement and test with **broker calls patched
 | Entry is rejected or expires without any fill | Notify and mark the strategy/action stalled; no blind retry or silent completion |
 | True higher-priority rule whose actions were consumed | Skip it, allowing a later eligible rule to fire |
 | `ADVANCE` after confirmed flat position | Journal the step change and activate destination; without `ADVANCE`, stay |
-| Crash after durable reservation, before broker ID | Query recent broker activity; **never** blind-retry; suspend if identification is ambiguous |
+| Crash after durable reservation, before broker ID | Refuse recovery; **never** blind-retry |
 | Crash after broker ID recorded | Reconstruct a fresh `SchwabOrder` handle, retrieve its current state, resume only after reconciliation |
 | Strategy YAML reordered/changed after execution | Demand explicit migration; never inherit action eligibility by coincidental array index |
 | Option spread with unmatched residual leg | Do not declare flat, submit an implicit leg order, or advance; notify/suspend |
@@ -593,11 +593,11 @@ First implement the typed immutable definition + loader/validation, then the sim
 
 ## Current implementation and usage
 
+Earlier worked examples and acceptance cases describe intended semantics, not an enabled production trading runtime. In particular cancellation, repeated order reservation, version migration and automated broker submission remain unavailable.
+
 The current parser accepts the `strategy.positions`, `strategy.steps`, and
 ordered `rules/actions` hierarchy described above. Legacy `plan.blocks`,
-`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring
-are read-only; the execution adapter remains gated on durable reservations,
-ownership reconciliation, and a production broker transport.
+`then.next`, and `STOP` syntax is no longer supported. Loading and monitoring are read-only. Explicit adoption mode persists ownership locally but cannot submit broker orders. Live execution remains gated on production authorization and account reconciliation.
 
 ### Example `myplan.yaml`
 
@@ -679,7 +679,7 @@ supplied context mappings.
 
 The immutable definitions live in `core.py`: abstract `Action`, ordinary
 `NamedAction`, abstract `Trade` with `Buy`, `Sell`, `Open`, and `Close`,
-plus `Cancel`, `Log`, and argument-free `Advance`.
+plus `Cancel`, `Adopt`, `Log`, and argument-free `Advance`.
 `ExpressionCompiler`, `ActionCompiler`, and `StrategyCompiler` in
 `semantics.py` compile expressions, actions, and the strategy hierarchy.
 Compilation does not submit orders.
@@ -729,7 +729,7 @@ Option legs are declared on the position, not the action. Each leg has a
 symbol, direction, and optional positive integer ratio. An injected
 `ContractResolver` supplies the contract metadata and validates the encoded
 expiration, strike, and right. Unknown symbols, mismatches, or a missing
-resolver fail closed. No Schwab metadata provider is connected yet.
+resolver fail closed. Adoption mode injects the Schwab chain resolver for standard American-style physically settled equity options; other loaders still require explicit resolver injection.
 
 For example, the following fragments define an options position and open it
 as one composite order, not independent leg submissions:
@@ -812,11 +812,9 @@ strategy = YamlDocumentLoader(resolver=resolver).load(yaml_text)
 ```
 
 This deliberately does **not** infer SPX contract conventions from the root,
-use market quotes, or contact Schwab. Dynamic contract lookup will be
-implemented through a provider adapter separately. For now, the default
-loader rejects OPTIONS position declarations if no resolver is injected.
+use market quotes, or contact Schwab. The default loader rejects OPTIONS declarations if no resolver is injected. Adoption mode explicitly supplies the restricted Schwab metadata provider.
 
-The monitor remains read-only. `positions add --plan --submit` is not enabled. Durable reservations, broker transport, ownership reconciliation and recovery remain prerequisites for live execution.
+The monitor remains read-only. Both strategy submission paths are disabled; durable reservations and linked-order recovery exist, but complete production authorization and reconciliation are not yet wired.
 
 ### Loading a TradePlan from a notebook
 
@@ -864,3 +862,171 @@ lower-level interface:
 plan = YamlDocumentLoader().load(yaml_text)
 ```
 
+
+### Adopt an existing position
+
+`ADOPT` is an ordinary named action, not a trade. It requires a declared target, positive integer quantity or quantity expression, an ONCE rule in the entry step, and the default SUSPEND failure policy. It accepts optional id/name but no order, sizing or price fields. For initial delivery, supported positions are long equities and single long standard American-style physically settled equity options (ratio 1). Account references resolve exact symbols, not underlying tickers or inferred spread structures.
+
+| Reference | Meaning in adoption mode |
+| --- | --- |
+| `account.positions.long_call.quantity` | Signed matching broker account quantity |
+| `account.positions.long_call.is_flat` | Matching account quantity equals zero |
+| `positions.long_call.quantity` | This instance's attributed quantity |
+| `positions.long_call.is_flat` | This instance has no attributed quantity |
+
+PnL and market value are not implemented for these adoption observations. The account namespace is supplied by the adoption runtime, not by ordinary preview or live-quote dry run. Offline synthetic contexts may supply explicit values, but ADOPT itself requires the durable service and is not simulated.
+
+Complete illustrative plan (replace the example symbol and prices with the actual position; these are not trading recommendations):
+
+```yaml
+strategy:
+  id: manage_existing_call
+  name: Manage existing call
+  version: 1
+  streams:
+    call: {source: "SCHWAB:IBIT  270115C00035000", timeframe: quote}
+  positions:
+    long_call:
+      type: OPTIONS
+      legs:
+        - {symbol: "IBIT  270115C00035000", side: BUY, ratio: 1}
+  entry: enter
+  steps:
+    enter:
+      destination: manage
+      rules:
+        - name: adopt_call
+          repeat: ONCE
+          when: {op: ">=", args: [{ref: account.positions.long_call.quantity}, 1]}
+          actions:
+            - {action: ADOPT, target: long_call, quantity: 1}
+            - {action: ADVANCE}
+    manage:
+      destination: done
+      rules:
+        - name: stop_loss
+          repeat: ONCE
+          when: {op: "<=", args: [{ref: call.bid}, 0.50]}
+          actions:
+            - {action: CLOSE, target: long_call, order: {type: MARKET, tif: DAY}}
+            - {action: ADVANCE}
+        - name: take_profit
+          repeat: ONCE
+          when: {op: ">=", args: [{ref: call.bid}, 2.00]}
+          actions:
+            - {action: CLOSE, target: long_call, order: {type: LIMIT, tif: GTC, limit_price: 2.00}}
+            - {action: ADVANCE}
+    done:
+      rules: []
+```
+
+Run only the entry update with `tradeplans strategy run plan.yaml --adopt-only --once`. This reads broker holdings, checks outstanding orders and all existing local claims, records POSITION_ADOPTED and advances. Account exposure is unchanged. A second invocation without resume creates a different instance; it cannot claim already allocated contracts. To inspect or resume, use `tradeplans strategy run --list --plan plan.yaml` and `tradeplans strategy run plan.yaml --adopt-only --resume INSTANCE_ID --once`.
+
+The CLOSE rules above are future trading intent: if triggered in adoption mode, execution suspends without sending an order. A missing quote, contract metadata discrepancy, external holdings mismatch or conflicting order prevents safe continuation. The contract resolver uses exact chain metadata and rejects unsupported or missing terms. Manual trades can race account reads; local allocation is not tax-lot attribution or a broker-side lock. Ownership release is not implemented. Test with an isolated database before claiming real holdings.
+
+
+### Target quantity and dynamic sizing
+
+Declare a scalar parameter under `strategy.parameters`. Conditions, order prices, ADOPT quantity, OPEN/BUY/SELL sizing and CLOSE quantity may reference it. Existing integer quantity syntax is unchanged. Arithmetic uses the same pure expression evaluator as predicates, including binary MIN and MAX. Quantity results must be positive, finite, integral and within signed int64 range. Parameter values come from the pinned definition and cannot be overwritten by observation inputs. The resolved order quantity is frozen in the reserved payload; recovery never recomputes it.
+
+For a declared single long option position `long_put` and option quote stream `put`, the following entry fragment adopts up to the target and opens only the remainder. Place parameters inside strategy, and enter inside steps.
+
+```yaml
+parameters:
+  target_quantity: 4
+```
+
+```yaml
+enter:
+  destination: manage
+  rules:
+    - name: filled
+      repeat: ONCE
+      when: {op: ">=", args: [{ref: positions.long_put.quantity}, {ref: parameters.target_quantity}]}
+      actions:
+        - {action: ADVANCE}
+    - name: adopt_put
+      repeat: ONCE
+      when: {op: ">", args: [{ref: account.positions.long_put.quantity}, 0]}
+      actions:
+        - action: ADOPT
+          target: long_put
+          quantity:
+            op: MIN
+            args:
+              - ref: account.positions.long_put.quantity
+              - ref: parameters.target_quantity
+    - name: open_remaining
+      repeat: ONCE
+      when: {op: "<", args: [{ref: positions.long_put.quantity}, {ref: parameters.target_quantity}]}
+      actions:
+        - action: OPEN
+          target: long_put
+          sizing:
+            op: "-"
+            args:
+              - ref: parameters.target_quantity
+              - ref: positions.long_put.quantity
+          order:
+            type: LIMIT
+            tif: GTC
+            limit_price: {ref: put.ask}
+```
+
+Assumes a new instance and unallocated existing contracts. If holdings are already claimed, adoption fails closed. The reservation journal permits an OPEN into a matching owned option leg set with the same directions and proportional quantities; repeated action paths remain blocked. The OPEN action is not executable through the current CLI; adoption-only mode stops at it without submitting. A partial terminal fill requires operator review, not automatic replenishment. For adoption-only testing remove the OPEN rule.
+
+### Position-scoped parameters
+
+Both EQUITY and OPTIONS declarations accept an optional immutable `parameters` mapping. Position parameters require nonempty undotted names and scalar string, boolean or finite numeric values. Strategy-level parameters retain their existing syntax. Explicit scope is required; there is no inheritance, shadowing or target-dependent shorthand.
+
+```yaml
+parameters:
+  max_exposure: 2000
+positions:
+  long_put:
+    type: OPTIONS
+    parameters: {target_quantity: 4, stop_loss: 0.50}
+    legs:
+      - {symbol: "IBIT  261231P00025000", side: BUY, ratio: 1}
+  long_call:
+    type: OPTIONS
+    parameters: {target_quantity: 2, stop_loss: 1.00}
+    legs:
+      - {symbol: "IBIT  261231C00035000", side: BUY, ratio: 1}
+```
+
+These are fragments inside strategy, with illustrative symbols and values. Use `parameters.max_exposure` for a global parameter, `positions.long_put.parameters.target_quantity` for the put's configured quantity, and `positions.long_put.quantity` for its observed owned quantity. All existing expression sites, including conditions, adoption quantities, trade sizing and order prices, can reference the explicit parameter path. For example:
+
+```yaml
+sizing:
+  op: "-"
+  args:
+    - ref: positions.long_put.parameters.target_quantity
+    - ref: positions.long_put.quantity
+```
+
+Unknown references fail at load time. Parameter values are definition-owned and override any identically named observation keys; the exact YAML hash pins their values during durable recovery. Editing a parameter changes that hash and prevents resume of the old instance. Parameters express intent, not independently enforced trading limits. Live submission is still disabled.
+
+### Named option legs and structured option identifiers
+
+Leg names are optional, unique within the position and cannot contain dots. An unnamed leg remains valid, but a leg with parameters must have a name. Parameters are immutable finite scalar values, with no inheritance or implicit lookup. References use `positions.<alias>.legs.<name>.parameters.<key>` in any supported expression. Execution targets remain position aliases; naming a leg does not authorize leg-specific orders or add leg-specific market observations.
+
+Either declare the exact symbol, or declare the four structured fields below. Do not mix the forms. Quote expiration dates to keep YAML values as strings. The optional `root` distinguishes an OCC contract root from its underlying (for example SPXW versus SPX); when omitted, the underlying is used as the root. Strike is a positive exact decimal with at most three fractional places; no rounding. The resulting canonical symbol still requires an injected metadata resolver, which validates the encoded right, strike and expiration and the declared underlying. The restricted live Schwab provider currently supports standard physically settled American equity options only; index examples require suitable injected metadata.
+
+```yaml
+positions:
+  long_put:
+    type: OPTIONS
+    parameters: {target_quantity: 4}
+    legs:
+      - name: put
+        underlying: IBIT
+        right: PUT
+        strike: 25
+        expiration: "2026-12-31"
+        side: BUY
+        ratio: 1
+        parameters: {stop_loss: 0.50}
+```
+
+This constructs the identifier `IBIT  261231P00025000`. It does not infer multiplier, settlement or exercise convention. Use `positions.long_put.legs.put.parameters.stop_loss` in conditions or order price expressions. The Python helpers `compose_option_symbol(root, right, strike, expiration)` and `decompose_option_symbol(symbol)` are available in `tradeplans.strategy.resolver`. Decomposition returns (root, right, Decimal strike, date expiration), not authoritative underlying or other contract metadata. An option root is not necessarily its underlying ticker. Exact provider resolution remains mandatory.
