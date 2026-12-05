@@ -5,7 +5,7 @@ from unittest.mock import Mock, patch
 
 from tradeplans.execution import StrategyRunner
 from tradeplans.execution.action import bind_action
-from tradeplans.strategy.core import Advance, Cancel, CancelScope, Log, Repeat, RunOutcome, OrderOutcome
+from tradeplans.strategy.core import Advance, Cancel, CancelScope, Repeat, RunOutcome, OrderOutcome
 from tradeplans.strategy.loader import YamlDocumentLoader
 from tradeplans.strategy.monitor import PlanConditionError, observe_step
 

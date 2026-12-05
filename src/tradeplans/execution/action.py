@@ -20,8 +20,9 @@ to the runner's outcome/error boundary.
 
 Refactor status
 ---------------
-The runner supplies resolved arguments and services; simulation still
-requires its own downstream execution adapter.
+The runner supplies resolved arguments and services. Diagnostic and
+simulation executors are explicitly injected and isolated from durable
+broker execution.
 """
 from __future__ import annotations
 

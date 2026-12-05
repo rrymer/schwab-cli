@@ -50,8 +50,9 @@ Encapsulation: the runner owns changes to execution-control state.
 Refactor status
 ---------------
 The action invocation/outcome boundary and resolved arguments are wired.
-Recovery retains a conservative final-ADVANCE guard. Simulation and live
-broker factory composition remain separate integration work.
+Recovery retains a conservative final-ADVANCE guard. Simulation and
+diagnostic execution use explicit non-live executors. Live broker factory
+composition remains separate integration work.
 """
 
 from __future__ import annotations
@@ -111,8 +112,8 @@ class StrategyRunner:
 
     Current limitations
     -------------------
-    Recovery-specific constraints and simulation integration remain;
-    this intermediate refactor is not a working live execution path.
+    Recovery-specific constraints remain; the live broker factory is not
+    wired into the CLI. Simulation uses an explicit non-live executor.
     """
     def __init__(
         self,
@@ -453,8 +454,8 @@ class StrategyRunner:
         Require consistent restored pointers. Only a final ADVANCE may
         follow reconciliation; other remaining actions require review.
         This guard is deliberately conservative and remains action-specific
-        until the recovery contract is refactored. Actual restored-order
-        execution through act() is not yet wired.
+        until the recovery contract is refactored. The restored order is
+        passed to the action without resolving a new instruction.
         """
         rule, action, order = self.active_rule, self.active_action, self.active_order
         if rule is None or action is None or order is None or not order.is_restored:

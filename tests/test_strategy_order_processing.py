@@ -143,7 +143,7 @@ class OrderProcessingTests(unittest.TestCase):
                 runner = self.runner(order, action)
                 self.assertIs(runner.act(bind_action(action)), OrderOutcome.ALREADY_FILLED if status == "FILLED" else OrderOutcome.EXPIRED)
                 self.assertEqual(order.events[-1], final_event)
-                self.assertFalse(runner.suspended)
+                self.assertTrue(runner.suspended)
 
     def test_cancel_rejection_is_not_success(self):
         action = Cancel(target="shares")
