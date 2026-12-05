@@ -146,6 +146,19 @@ class ActionOutcome(str, Enum):
         raise NotImplementedError
 
 
+class RunOutcome(ActionOutcome):
+    """Generic action results interpreted by the strategy runner."""
+
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    ADVANCE = "ADVANCE"
+    UNRESOLVED = "UNRESOLVED"
+
+    @property
+    def succeeded(self) -> bool:
+        return self in (RunOutcome.SUCCEEDED, RunOutcome.ADVANCE)
+
+
 class OrderOutcome(ActionOutcome):
     SUCCEEDED = "SUCCEEDED"
     REJECTED = "REJECTED"
@@ -161,6 +174,10 @@ class OrderOutcome(ActionOutcome):
 
 class Action(ABC):
     """Stateless instruction. Runtime eligibility belongs to the runner."""
+
+    def act(self) -> ActionOutcome:
+        """Execute this action; concrete runtime implementations are bound separately."""
+        raise NotImplementedError(f"{self.verb}.act is not implemented")
 
     @property
     @abstractmethod
@@ -180,9 +197,9 @@ class NamedAction(Action):
             raise TypeError("on_failure must be OnFailure")
 
 
-@dataclass(frozen=True)
-class Advance(Action):
-    """Argument-free progression to the enclosing step's destination."""
+@dataclass(frozen=True, kw_only=True)
+class Advance(NamedAction):
+    """Progression to the enclosing step's destination; no action-specific arguments."""
 
     verb: ClassVar[str] = "ADVANCE"
 

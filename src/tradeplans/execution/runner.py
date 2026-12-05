@@ -1,7 +1,61 @@
-"""Linear StrategyRunner orchestration using Monitor predicate semantics.
+"""Strategy execution orchestration.
 
-Broker execution is intentionally blocked until the SQLite journal can
-reserve each action before any external side effect.
+Architectural role
+------------------
+Execution-control layer: run one immutable Strategy through its steps,
+rules and actions using a current observation context.
+
+Pattern
+-------
+Orchestrator / state machine. Actions implement the Command pattern;
+the runner invokes commands and interprets their outcomes.
+
+Responsibilities
+----------------
+- Acquire observations and supply context to the expression evaluator.
+- Resolve execution-time expressions before invoking actions.
+- Own rule eligibility, invocation history and rearming under repeat policies.
+- Select the first eligible true rule and invoke its actions in declared order.
+- Interpret ActionOutcome, apply failure policy and own step progression,
+  suspension and execution-state transitions.
+- Record run-state transitions through the journal interface.
+
+Non-responsibilities
+--------------------
+Expression semantics belong to ConditionEvaluator; rule eligibility is
+runner state, not evaluator state. Action behavior belongs to action.py
+and the action's act() implementation. Order construction and execution
+belong to the order layer. Definition compilation, broker communication
+and persistence implementations belong to their respective modules.
+
+Dependencies
+------------
+Strategy definitions, evaluator and observation contracts, action outcome
+contracts and the journal. The intended direction is runner -> action ->
+order -> broker/journal. Subordinate operations receive explicit inputs
+and return outcomes; they must not reference or mutate the runner.
+
+Design principles
+-----------------
+SRP / cohesion: own execution control, including rule eligibility, rather
+than the implementation of each operation.
+OCP: extend the action set through act() and ActionOutcome, not through
+new action-type branches in normal runner dispatch.
+LSP / ISP: collaborators should satisfy their behavioral contracts and
+expose only the operations required by their consumers.
+DIP / low coupling: use abstract contracts and explicitly supplied
+dependencies rather than selecting concrete implementations in actions.
+Encapsulation: the runner owns changes to execution-control state.
+
+Refactor status
+---------------
+The action invocation/outcome boundary is implemented, but action methods
+are not yet bound and resolved arguments are not yet passed to act().
+Legacy adoption, order construction, polling and logging helpers remain
+below pending extraction. Recovery still contains a restricted,
+action-specific replay guard. Default observation wiring and legacy
+adoption dependency discovery also remain. The principles above describe
+the target boundary, not a claim that the refactor is complete.
 """
 
 from __future__ import annotations
@@ -15,7 +69,7 @@ from decimal import Decimal
 from typing import Any
 
 from tradeplans.strategy.contracts import ConditionEvaluator, Expression
-from tradeplans.strategy.core import Action, Adopt, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from tradeplans.strategy.core import Action, ActionOutcome, RunOutcome, Adopt, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
@@ -23,6 +77,46 @@ from tradeplans.execution.state import EventKind, Journal, StrategyEvent, append
 
 
 class StrategyRunner:
+    """Coordinate one synchronous, stateful strategy instance.
+
+    Pattern
+    -------
+    Orchestrator / state machine; caller of action commands.
+
+    State ownership
+    ---------------
+    Active step, rule and action; invocation and rearming history;
+    current observation context; execution identity and suspension state.
+    The active order pointer is retained for the existing recovery path.
+
+    Collaborators
+    -------------
+    Strategy supplies immutable intent. ConditionEvaluator evaluates
+    expressions, without deciding rule eligibility. The observation
+    provider supplies signals. Action.act() supplies operation outcomes.
+    Journal records execution-control events.
+
+    Invariants
+    ----------
+    Select at most one rule per update and invoke actions in order.
+    Consume rule eligibility before executing its first action.
+    Do not invoke further actions after suspension. Persist rule and
+    step transitions before applying their corresponding in-memory changes
+    when a durable execution identity and journal are configured.
+    Do not blindly replay interrupted rules or unresolved orders.
+
+    Extension contract
+    ------------------
+    Normal dispatch accepts ActionOutcome from Action.act() without
+    branching on action type. The future resolved-argument contract will
+    supply dependencies downstream without passing this runner.
+
+    Current limitations
+    -------------------
+    Action implementations and argument injection are unfinished.
+    Legacy execution helpers and recovery-specific constraints remain;
+    this intermediate refactor is not a working live execution path.
+    """
     """One synchronous, stateful strategy instance.
 
     Startup supplies the recovered active step. The update flow mirrors the
@@ -79,6 +173,12 @@ class StrategyRunner:
                                       rearmed_rules=rule_recovery.rearmed_rules)
 
     def initialize_execution(self, *, instance_id, definition_hash, invoked_rules=(), rearmed_rules=()):
+        """Attach execution identity and validate restored eligibility state.
+
+        Initialization is single-use. Recovered rule keys must exist in
+        the pinned definition; rearmed rules must have been invoked and
+        use ON_FALSE. Invalid recovery raises rather than guessing.
+        """
         if self.instance_id is not None:
             raise ValueError("Execution identity already initialized")
         self.instance_id, self.definition_hash = instance_id, definition_hash
@@ -94,6 +194,7 @@ class StrategyRunner:
             raise ValueError("Recovered rearming conflicts with repeat policy")
 
     def _record(self, kind, *, step_key=None, data=None):
+        """Append a run-state event when execution identity and journal exist."""
         if self.instance_id is None or self.journal is None:
             return
         self.emit_event(StrategyEvent(
@@ -103,20 +204,25 @@ class StrategyRunner:
         ))
 
     def _record_rule(self, kind, key, rule):
+        """Record a rule transition using its pinned step and rule index."""
         self._record(kind, step_key=key[0],
                      data={"rule_index": key[1], "repeat": rule.repeat.value})
 
 
     def emit_event(self, event: StrategyEvent) -> StrategyEvent:
-        """Emit through the journal shared with concrete order handles."""
+        """Append a checked event through the configured journal interface.
+
+        Persistence failures propagate; this method does not implement
+        the storage backend.
+        """
         return append_checked(self.journal, event)
 
     def update_stream(self) -> None:
-        """Refresh this runner's observation context before rule evaluation.
+        """Acquire a fresh observation mapping from the configured provider.
 
-        Uses the shared read-only Monitor snapshot adapter until a richer
-        execution observation source is implemented. This alone does not
-        establish broker order or position ownership for live trading.
+        The runner owns the snapshot, not signal acquisition or expression
+        semantics. The default Monitor adapter is read-only and does not
+        establish broker order or position ownership.
         """
         context = self._observation_source()
         if not isinstance(context, Mapping):
@@ -128,11 +234,16 @@ class StrategyRunner:
         return self.strategy.steps[self.active_step_key]
 
     def evaluate_rules(self, step: StrategyStep) -> Rule | None:
-        """Return the first eligible true rule, evaluating every predicate.
+        """Select the first eligible true rule in declared order.
 
-        ONCE disarms after its first invocation; ON_FALSE requires a new
-        observed false before rearming; ALWAYS may run on every true sample.
-        A recovered runner commits eligibility changes before applying them.
+        Delegate every condition expression to ConditionEvaluator; reject
+        non-Boolean results. Eligibility is execution-control state owned
+        by this runner, not part of expression evaluation.
+
+        ONCE is consumed by invocation; ON_FALSE rearms after an observed
+        false following invocation; ALWAYS remains eligible on true.
+        Record rearming before updating its in-memory state. This method
+        selects a rule but does not invoke it or consume its eligibility.
         """
         if self._context is None:
             raise RuntimeError("evaluate_rules requires an active update snapshot")
@@ -163,25 +274,44 @@ class StrategyRunner:
         """Return ordered action definitions."""
         return rule.actions
 
-    def act(self, action: Action) -> None:
-        """Dispatch an action; keep order handling out of the strategy loop."""
-        if isinstance(action, (Trade, Cancel)):
-            outcome = self.process_order(self.build_order(action)) if self.active_order is not None else self.process_order(action)
-            if not outcome.succeeded:
-                reason = f"{action.verb} {action.target}: {outcome.value}"
+    def act(self, action: Action) -> ActionOutcome:
+        """Invoke the action command and interpret its typed outcome.
+
+        Apply advancement, unconditional suspension for unresolved effects,
+        or the action's failure policy. Invalid results and ordinary
+        exceptions suspend the run and propagate. Action implementations
+        own operation behavior and must not control runner state.
+
+        The current act() signature takes no arguments; resolved context
+        and explicit dependencies will be supplied in the next refactor.
+        """
+        try:
+            outcome = action.act()
+            if not isinstance(outcome, ActionOutcome):
+                raise TypeError("Action.act must return an ActionOutcome")
+            if outcome is RunOutcome.UNRESOLVED:
+                self.suspend(f"{action.verb}: unresolved execution")
+            elif outcome is RunOutcome.ADVANCE:
+                self.advance_step()
+            elif not outcome.succeeded:
+                reason = f"{action.verb}: {outcome.value}"
                 if action.on_failure is OnFailure.SUSPEND:
                     self.suspend(reason)
                 else:
                     logging.getLogger(__name__).warning("Accepted action failure: %s", reason)
-        elif isinstance(action, Adopt):
-            self.adopt_position(action)
-        elif isinstance(action, Log):
-            self.process_log(action)
-        else:
-            raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
+            return outcome
+        except Exception as exc:
+            if not self.suspended:
+                self.suspend(f"{action.verb} failed: {exc}")
+            raise
 
     def adopt_position(self, action: Adopt) -> None:
-        """Only a configured durable adoption service may claim holdings."""
+        """Legacy adoption implementation pending extraction to action.py.
+
+        Resolve quantity and attribute holdings via the durable adoption
+        service. Requires an active action and journal. Dynamic dependency
+        discovery here is transitional, not the intended action contract.
+        """
         adopter = getattr(self, "adopter", None)
         if adopter is None or self.journal is None or not self.journal.durable:
             self.suspend("ADOPT requires explicit durable adoption mode")
@@ -200,6 +330,11 @@ class StrategyRunner:
             raise
 
     def resolve_quantity(self, expression: int | Expression | None) -> int | None:
+        """Resolve a quantity against observations and strategy parameters.
+
+        Return None for unspecified quantity; otherwise require a positive
+        integral int64. Expression evaluation is delegated to the evaluator.
+        """
         if expression is None:
             return None
         context = {**(self._context or {}), **self.strategy.parameter_context()}
@@ -210,12 +345,12 @@ class StrategyRunner:
         return int(value)
 
     def resolve_instruction(self, action: Trade | Cancel) -> OrderInstruction:
-        """Resolve immutable strategy intent and delegate to the selected broker.
+        """Legacy order-specific resolution and instruction construction.
 
-        No dynamic imports or direct broker calls occur here. The injected
-        factory is an approved runtime dependency, not a class name loaded
-        from a strategy document. A concrete order still requires a durable
-        reserve() implementation before process_order() can submit it.
+        Resolve quantity and prices against the execution context and
+        validate the target. The runner will retain expression resolution;
+        action-specific instruction assembly will move downstream.
+        No broker requests occur here.
         """
         if not isinstance(action, (Trade, Cancel)):
             raise TypeError("build_order requires Trade or Cancel")
@@ -258,6 +393,12 @@ class StrategyRunner:
         return request
 
     def build_order(self, action: Trade | Cancel) -> Any:
+        """Legacy factory invocation pending extraction to order.py.
+
+        Reuse a matching active order without recalculating its instruction;
+        otherwise resolve intent and construct an order using the injected
+        factory. Require the resulting Order to share this runner's journal.
+        """
         if self.active_order is not None:
             if self.active_order.source_action is not action:
                 raise ValueError("Active order differs from requested action")
@@ -278,11 +419,16 @@ class StrategyRunner:
         return order
 
     def wait(self) -> None:
-        """Wait between broker status polls; replaceable in deterministic tests."""
+        """Legacy broker polling delay; ownership will move to the order layer."""
         time.sleep(self.poll_seconds)
 
     def suspend(self, reason: str) -> None:
-        """Block further strategy updates after an uncertain order outcome."""
+        """Block further updates and record the first suspension transition.
+
+        Suspension is runner-owned execution state, not an action or order
+        side effect. Set the in-memory guard before attempting persistence
+        so a failed journal append cannot leave the run enabled.
+        """
         already_suspended = self.suspended
         self.suspended = True
         self.suspend_reason = reason
@@ -291,11 +437,16 @@ class StrategyRunner:
         logging.getLogger(__name__).error("Strategy %s suspended: %s", self.strategy.id, reason)
 
     def process_order(self, action: Trade | Cancel | Order) -> OrderOutcome:
-        """Reserve, submit, and synchronously reconcile one order.
+        """Legacy order lifecycle implementation pending extraction to Order.
 
-        The injected handle owns durable event writes and broker status
-        normalization. Neither a submission response nor a timeout proves a
-        fill or a rejection. Never retry an ambiguous submission.
+        Reserve before submission, submit only a new order, and reconcile
+        authoritative status until a terminal outcome. Restored orders
+        bypass reservation and submission. Diagnostic journals cannot
+        authorize broker writes. Uncertain effects suspend and propagate;
+        never retry ambiguous submissions.
+
+        The target Order.execute() contract will own this lifecycle and
+        return outcomes without referencing or suspending a runner.
         """
         if self.journal is not None and not self.journal.durable:
             raise RuntimeError(
@@ -344,15 +495,15 @@ class StrategyRunner:
 
 
     def process_log(self, action: Log) -> None:
-        """Emit a log action (repeat eligibility is not implemented yet)."""
+        """Legacy LOG behavior pending extraction to action.py."""
         logging.getLogger(__name__).info("%s: %s", self.strategy.id, action.message)
 
     def advance_step(self) -> None:
-        """Move to the active step's declared destination in memory.
+        """Apply the active step's declared destination to run state.
 
-        This is only an in-memory transition while trading is disabled.
-        Before live execution, the transition must be reconciled and
-        STEP_ADVANCED durably committed prior to changing this pointer.
+        Validate the destination and record STEP_ADVANCED before updating
+        the in-memory pointer. With a durable journal this commits the
+        transition first; transient runs may have no persistent record.
         """
         step = self.get_step()
         destination = step.destination
@@ -364,10 +515,18 @@ class StrategyRunner:
         self.active_step_key = destination
 
     def update(self, context: Mapping[str, Any] | None = None) -> bool:
-        """Run one sequential pass. Return True if already at a terminal step.
+        """Coordinate one sequential execution pass.
 
-        `context` is an optional test-only override; normal operation obtains
-        fresh observations through update_stream().
+        Refresh observations, select the first eligible true rule, record
+        invocation, and invoke its actions in order until done or suspended.
+        A restored active order takes the recovery path instead of ordinary
+        rule evaluation. Clear the transient snapshot on exit.
+
+        Return True when entering the pass at a terminal step; advancement
+        to a terminal step is observed on the next update. An explicit
+        context overrides the observation provider for deterministic tests.
+        Suspended runs reject updates; interrupted durable updates fail
+        closed and propagate the exception.
         """
         if self.suspended:
             raise RuntimeError(f"Strategy suspended: {self.suspend_reason}")
@@ -400,19 +559,16 @@ class StrategyRunner:
                 actions = self.get_actions(rule)
                 for action in actions:
                     self.active_action = action
-                    if isinstance(action, Advance):
-                        self.advance_step()
-                    else:
-                        self.act(action)
-                        if self.suspended:
-                            break
+                    self.act(action)
+                    if self.suspended:
+                        break
                 if not self.suspended:
                     self._record_rule(EventKind.RULE_COMPLETED, rule_key, rule)
                     self.active_rule = self.active_action = None
         except BaseException:
             # Any failed commit or interrupted sequence must not permit another
             # update in this process. Recovery independently checks the journal.
-            if self.instance_id is not None:
+            if self.instance_id is not None and not self.suspended:
                 self.suspended = True
                 self.suspend_reason = "Interrupted durable update; recovery required"
             raise
@@ -422,7 +578,15 @@ class StrategyRunner:
         return False
 
     def _update_recovered_order(self) -> bool:
-        """Reconcile the existing commitment; never evaluate stale predicates."""
+        """Coordinate recovery of an existing linked order commitment.
+
+        Invoke the pinned action without reevaluating its original rule.
+        Require consistent restored pointers. Only a final ADVANCE may
+        follow reconciliation; other remaining actions require review.
+        This guard is deliberately conservative and remains action-specific
+        until the recovery contract is refactored. Actual restored-order
+        execution through act() is not yet wired.
+        """
         rule, action, order = self.active_rule, self.active_action, self.active_order
         if rule is None or action is None or order is None or not order.is_restored:
             self.suspend("Inconsistent recovered order pointers")
@@ -441,7 +605,10 @@ class StrategyRunner:
                 self.suspend("Recovered order resolved; remaining rule actions require operator review")
                 return False
             if remaining:
-                self.advance_step()
+                self.active_action = remaining[0]
+                self.act(remaining[0])
+                if self.suspended:
+                    return False
             self._record_rule(EventKind.RULE_COMPLETED, key, rule)
             self.active_order = self.active_action = self.active_rule = None
             return False
