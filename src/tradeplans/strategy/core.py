@@ -175,7 +175,7 @@ class OrderOutcome(ActionOutcome):
 class Action(ABC):
     """Stateless instruction. Runtime eligibility belongs to the runner."""
 
-    def act(self) -> ActionOutcome:
+    def act(self, **kwargs: Any) -> ActionOutcome:
         """Execute this action; concrete runtime implementations are bound separately."""
         raise NotImplementedError(f"{self.verb}.act is not implemented")
 
