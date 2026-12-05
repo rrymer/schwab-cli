@@ -18,13 +18,13 @@ def diagnostic_order(instruction):
     action = instruction.action
     raise CommandError(
         f"Diagnostic run stopped at {action.verb} {action.target}; "
-        "no order submitted and no step advanced. Live execution is disabled."
+        "no order submitted and no step advanced. Use --submit for live execution."
     )
 
 
 def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
     if args.submit:
-        raise CommandError("Live strategy execution is not enabled")
+        raise CommandError("Live execution requires the durable run_live path")
     if (args.data is not None or args.data_file is not None) and not args.dry_run:
         raise CommandError("Synthetic data requires --dry-run")
     if args.dry_run:
@@ -80,7 +80,7 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
 def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
     """Dashboard is a companion task, never an independent process lifetime."""
     if args.submit:
-        raise CommandError("Live strategy execution is not enabled")
+        raise CommandError("Live execution requires the durable run_live path")
     if getattr(args, "journal", None) is not None:
         if not args.dry_run or args.pretty is True:
             raise CommandError("--journal requires --dry-run and compact JSONL (not --pretty)")
@@ -135,8 +135,10 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
         TaskGroup([primary if primary is not None else run_task(args)]).run()
 
 
-def run_adoption(args):
-    """Run an explicitly authorized durable adoption or live session."""
+def run_live(args):
+    """Run an explicitly authorized durable live strategy session."""
+    if not args.submit:
+        raise CommandError("Live execution requires --submit")
     from tradeplans.brokers.schwab.api import account_numbers
     from tradeplans.execution.adoption import AccountAdopter
     from tradeplans.execution.startup import StrategyRunnerStartup, StartupReconciliationError
@@ -153,43 +155,39 @@ def run_adoption(args):
         raise CommandError("Durable mode does not support dashboard or synthetic journal options")
     source = Path(args.path).expanduser().read_bytes()
     plan = YamlDocumentLoader(resolver=ContractResolver(resolve_option)).load(source.decode("utf-8-sig"))
-    if args.submit:
-        # First live slice: only existing, explicitly attributed exposure.
-        # Entry, repeat reservations and cancellation need separate review.
-        for step in plan.steps.values():
-            for rule in step.rules:
-                for action in rule.actions:
-                    if isinstance(action, Cancel) or isinstance(action, Trade) and not isinstance(action, Close):
-                        raise CommandError("Initial live mode supports CLOSE, not entry or CANCEL")
-                    if isinstance(action, Close) and (rule.repeat is not Repeat.ONCE or action.on_failure is not OnFailure.SUSPEND):
-                        raise CommandError("Live CLOSE requires ONCE and SUSPEND")
+    # First live slice: only existing, explicitly attributed exposure.
+    # Entry, repeat reservations and cancellation need separate review.
+    for step in plan.steps.values():
+        for rule in step.rules:
+            for action in rule.actions:
+                if isinstance(action, Cancel) or isinstance(action, Trade) and not isinstance(action, Close):
+                    raise CommandError("Initial live mode supports CLOSE, not entry or CANCEL")
+                if isinstance(action, Close) and (rule.repeat is not Repeat.ONCE or action.on_failure is not OnFailure.SUSPEND):
+                    raise CommandError("Live CLOSE requires ONCE and SUSPEND")
     digest = sha256(source).hexdigest()
     instance = resolve_instance_id(args.resume) if args.resume else str(uuid4())
     account = account_numbers()
     try:
         with SQLiteJournal(instance, digest, account) as journal:
             service = AccountAdopter(plan, journal, account)
-            if args.submit and len(set(service.keys.values())) != len(service.keys):
+            if len(set(service.keys.values())) != len(service.keys):
                 raise CommandError("Live position aliases must identify distinct instruments")
             startup = StrategyRunnerStartup(journal, service)
             method = startup.resume if args.resume else startup.start
-            builder = None
-            if args.submit:
-                transport = SchwabHTTPTransport(account)
+            transport = SchwabHTTPTransport(account)
 
-                def builder(instruction, event_journal, identity):
-                    # Recheck actual holdings and conflicting orders immediately
-                    # before construction; journal validates the owned close.
-                    service.check_orders()
-                    service.verify_claims(service.holdings())
-                    return SchwabOrder(instruction, journal=event_journal,
-                                       context=identity, transport=transport, ownership=journal)
+            def builder(instruction, event_journal, identity):
+                # Recheck actual holdings and conflicting orders immediately
+                # before construction; journal validates the owned close.
+                service.check_orders()
+                service.verify_claims(service.holdings())
+                return SchwabOrder(instruction, journal=event_journal,
+                                   context=identity, transport=transport, ownership=journal)
 
             runner = method(instance, strategy=plan, definition_hash=digest,
                             event_journal=journal, observations=service.snapshot,
                             adopter=service, order_builder=builder)
-            print(f"LIVE: {instance}; broker writes enabled" if args.submit else
-                  f"ADOPT ONLY: {instance}; broker writes disabled", flush=True)
+            print(f"LIVE: {instance}; broker writes enabled", flush=True)
             def update():
                 done = runner.update()
                 if runner.suspended:
@@ -207,7 +205,7 @@ def run_adoption(args):
 def list_runs(args: argparse.Namespace) -> int:
     """Read persisted instance metadata without opening an execution session."""
     from tradeplans.store.instances import list_instances
-    if (args.dry_run or getattr(args, "adopt_only", False) or args.submit or args.dashboard or args.once or args.journal
+    if (args.dry_run or args.submit or args.dashboard or args.once or args.journal
             or args.data is not None or args.data_file is not None or args.pretty is not None):
         raise CommandError("--list cannot be combined with execution or journal output options")
     if args.path and args.plan_path:
@@ -231,8 +229,8 @@ def run(args: argparse.Namespace) -> int:
     if args.strategy_command == "run":
         if args.list_runs:
             return list_runs(args)
-        if args.adopt_only or args.submit:
-            return run_adoption(args)
+        if args.submit:
+            return run_live(args)
         run_group(args)
         return 0
     raise CommandError("Unknown strategy command")

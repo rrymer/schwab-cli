@@ -70,8 +70,25 @@ class StrategyRunTests(unittest.TestCase):
             path = Path(root) / "plan.yaml"
             path.write_text(PLAN, encoding="utf-8")
             with (patch("tradeplans.conf.ensure_config_file"),
-                  patch("tradeplans.cli.commands.strategy.run_adoption", return_value=0) as run,
+                  patch("tradeplans.cli.commands.strategy.run_live", return_value=0) as run,
                   patch("tradeplans.cli.dispatcher.build_task") as build):
                 self.assertEqual(main(["strategy", "run", str(path), "--submit"]), 0)
             self.assertTrue(run.call_args.args[0].submit)
             build.assert_not_called()
+
+    def test_adopt_only_is_not_a_cli_mode(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            main(["strategy", "run", "plan.yaml", "--adopt-only"])
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_dry_run_and_submit_are_mutually_exclusive(self):
+        with redirect_stderr(StringIO()), self.assertRaises(SystemExit) as exc:
+            main(["strategy", "run", "plan.yaml", "--dry-run", "--submit"])
+        self.assertEqual(exc.exception.code, 2)
+
+    def test_resume_requires_submit(self):
+        with (patch("tradeplans.conf.ensure_config_file") as config,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(main(["strategy", "run", "plan.yaml", "--resume", "instance"]), 1)
+        config.assert_not_called()
+        self.assertIn("requires --submit", errors.getvalue())
