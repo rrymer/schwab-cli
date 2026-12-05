@@ -180,9 +180,9 @@ class NamedAction(Action):
             raise TypeError("on_failure must be OnFailure")
 
 
-@dataclass(frozen=True)
-class Advance(Action):
-    """Argument-free progression to the enclosing step's destination."""
+@dataclass(frozen=True, kw_only=True)
+class Advance(NamedAction):
+    """Progression to the enclosing step's destination; no action-specific arguments."""
 
     verb: ClassVar[str] = "ADVANCE"
 

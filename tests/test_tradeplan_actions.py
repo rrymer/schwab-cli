@@ -4,7 +4,7 @@ from dataclasses import FrozenInstanceError
 
 from tradeplans.strategy.contracts import Literal, Reference
 from tradeplans.strategy.core import (
-    Action, Advance, Buy, Cancel, CancelScope, Close, Log, Open,
+    Action, Advance, Buy, Cancel, CancelScope, Close, Log, NamedAction, Open,
     OrderKind, OrderSpec, Sell, TimeInForce, Trade,
 )
 from tradeplans.strategy.semantics import (
@@ -43,6 +43,12 @@ class ActionTests(unittest.TestCase):
             value = self.action(name, id=10, name="test", **kwargs)
             self.assertIsInstance(value, expected)
             self.assertEqual((value.id, value.name), (10, "test"))
+
+    def test_advance_is_a_named_action(self):
+        action = Advance(id=10, name="go")
+        self.assertIsInstance(action, NamedAction)
+        self.assertEqual(action.id, 10)
+        self.assertEqual(action.name, "go")
 
     def test_advance_is_restricted_to_exactly_action_key(self):
         self.assertEqual(self.action("ADVANCE"), Advance())
