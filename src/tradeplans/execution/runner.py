@@ -60,6 +60,7 @@ from collections.abc import Callable, Mapping
 import logging
 import math
 from uuid import uuid4
+from hashlib import sha256
 from decimal import Decimal
 from typing import Any
 
@@ -71,7 +72,10 @@ from tradeplans.execution.broker import ExecutionContext, OrderBuilder
 from types import MappingProxyType
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
-from tradeplans.execution.state import EventKind, Journal, StrategyEvent, append_checked
+from tradeplans.execution.state import EventKind, Journal, StdoutJournal, StrategyEvent, append_checked
+
+
+_DEFAULT_JOURNAL = object()
 
 
 class StrategyRunner:
@@ -100,7 +104,8 @@ class StrategyRunner:
     Consume rule eligibility before executing its first action.
     Do not invoke further actions after suspension. Persist rule and
     step transitions before applying their corresponding in-memory changes
-    when a durable execution identity and journal are configured.
+    through the configured journal. Every runner has a journal; durable
+    execution requires explicit startup identity.
     Do not blindly replay interrupted rules or unresolved orders.
 
     Extension contract
@@ -122,7 +127,7 @@ class StrategyRunner:
         active_step_key: str | None = None,
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         order_builder: OrderBuilder | None = None,
-        journal: Journal | None = None,
+        journal: Journal | object = _DEFAULT_JOURNAL,
         adopter: AdoptionService | None = None,
         order_executor: Callable[[OrderInstruction], OrderOutcome] | None = None,
         log_sink: Callable[[str], None] | None = None,
@@ -143,9 +148,13 @@ class StrategyRunner:
             raise ValueError("Configure only one order construction dependency")
         self.order_factory = order_factory
         self.order_builder = order_builder
+        if journal is _DEFAULT_JOURNAL:
+            journal = StdoutJournal()
+        if journal is None:
+            raise ValueError("StrategyRunner requires a journal")
         self.journal = journal
         self.adopter = adopter
-        if order_executor is not None and (order_factory is not None or order_builder is not None or (journal is not None and journal.durable)):
+        if order_executor is not None and (order_factory is not None or order_builder is not None or journal.durable):
             raise ValueError("Non-live executor cannot share a durable order runtime")
         self.order_executor = order_executor
         self.log_sink = log_sink
@@ -193,10 +202,19 @@ class StrategyRunner:
                for s, i in self._rearmed_rules):
             raise ValueError("Recovered rearming conflicts with repeat policy")
 
+    def _ensure_execution_identity(self):
+        """Assign a transient identity only when no durable startup is required."""
+        if self.instance_id is None:
+            if self.journal.durable:
+                raise RuntimeError("Durable execution requires initialized identity")
+            # Programmatic definitions have no original document bytes.
+            # CLI startup supplies the exact source hash instead.
+            self.initialize_execution(instance_id=str(uuid4()),
+                                      definition_hash=sha256(repr(self.strategy).encode()).hexdigest())
+
     def _record(self, kind, *, step_key=None, data=None):
-        """Append a run-state event when execution identity and journal exist."""
-        if self.instance_id is None or self.journal is None:
-            return
+        """Append every run-state event through the configured journal."""
+        self._ensure_execution_identity()
         self.emit_event(StrategyEvent(
             kind=kind, instance_id=self.instance_id,
             definition_hash=self.definition_hash,
@@ -402,6 +420,7 @@ class StrategyRunner:
         """
         if self.suspended:
             raise RuntimeError(f"Strategy suspended: {self.suspend_reason}")
+        self._ensure_execution_identity()
         step = self.get_step()
         if self.active_order is not None:
             return self._update_recovered_order()

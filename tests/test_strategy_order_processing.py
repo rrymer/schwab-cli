@@ -2,6 +2,7 @@
 
 import unittest
 from unittest.mock import Mock
+from dataclasses import replace
 
 from tradeplans.execution import Journal, StrategyRunner
 from tradeplans.execution.action import bind_action
@@ -34,6 +35,7 @@ class FakeOrder(Order):
     def __init__(self, statuses, *, fail_reserve=False, fail_submit=False):
         journal = Mock(spec=Journal)
         journal.durable = True  # Fake committed journal for isolated offline order tests.
+        journal.append.side_effect = lambda event: replace(event, sequence=1)
         super().__init__(journal=journal)
         self.statuses = iter(statuses)
         self.events = []
@@ -86,6 +88,7 @@ class OrderProcessingTests(unittest.TestCase):
         order._action = self.action if action is None else action
         runner = StrategyRunner(self.strategy, order_factory=lambda _, journal: order,
                                 journal=order.journal)
+        runner.initialize_execution(instance_id="test", definition_hash="hash")
         execute = order.execute
         order.execute = lambda **kwargs: execute(**kwargs, wait=lambda _: order.events.append("wait"))
         return runner
@@ -164,6 +167,7 @@ class OrderProcessingTests(unittest.TestCase):
                 order._action = strategy.entry.rules[0].actions[0]
                 runner = StrategyRunner(strategy, order_factory=lambda *_: order,
                                         journal=order.journal)
+                runner.initialize_execution(instance_id="test", definition_hash="hash")
                 runner.update({})
                 self.assertEqual(runner.suspended, policy == "suspend")
                 self.assertEqual(runner.active_step_key, "start" if policy == "suspend" else "done")
@@ -175,6 +179,7 @@ class OrderProcessingTests(unittest.TestCase):
         order._action = strategy.entry.rules[0].actions[0]
         runner = StrategyRunner(strategy, order_factory=lambda *_: order,
                                 journal=order.journal)
+        runner.initialize_execution(instance_id="test", definition_hash="hash")
         with self.assertRaises(TimeoutError):
             runner.update({})
         self.assertTrue(runner.suspended)
@@ -217,7 +222,7 @@ class OrderProcessingTests(unittest.TestCase):
 
     def test_without_factory_order_submission_is_unavailable(self):
         runner = StrategyRunner(self.strategy)
-        with self.assertRaisesRegex(RuntimeError, "execution journal"):
+        with self.assertRaisesRegex(RuntimeError, "durable journal"):
             runner.act(self.action)
 
 

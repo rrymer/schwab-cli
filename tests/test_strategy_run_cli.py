@@ -41,6 +41,8 @@ class StrategyRunTests(unittest.TestCase):
             snapshot.assert_called_once()
             self.assertIn('"message": "hello"', out.getvalue())
             self.assertIn('"step": "done"', out.getvalue())
+            self.assertIn('"kind":"RULE_INVOKED"', out.getvalue())
+            self.assertIn('"kind":"RULE_COMPLETED"', out.getvalue())
 
     def test_trade_stops_without_submission(self):
         with TemporaryDirectory() as root:

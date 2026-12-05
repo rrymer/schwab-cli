@@ -16,7 +16,7 @@ from tradeplans.execution.order import Order, OrderInstruction
 from tradeplans.execution.runner import StrategyRunner
 from tradeplans.execution.action import AdoptionService
 from tradeplans.execution.broker import OrderBuilder
-from tradeplans.execution.state import Journal
+from tradeplans.execution.state import Journal, StdoutJournal
 
 
 class StartupReconciliationError(RuntimeError):
@@ -206,7 +206,7 @@ class StrategyRunnerStartup:
         # Startup owns recovery interpretation; the runner gets explicit state.
         runner = StrategyRunner(
             strategy, observations=observations, evaluator=evaluator,
-            order_factory=order_factory, order_builder=order_builder, journal=event_journal, adopter=adopter,
+            order_factory=order_factory, order_builder=order_builder, journal=event_journal if event_journal is not None else StdoutJournal(), adopter=adopter,
             active_step_key=recovered.active_step_key,
         )
         runner.initialize_execution(

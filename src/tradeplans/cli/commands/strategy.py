@@ -64,6 +64,10 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
         log_sink=lambda message: print(json.dumps({"mode": "diagnostic", "plan": plan.id,
             "action": "LOG", "message": message}), flush=True),
     )
+    from tradeplans.execution.state import EventKind
+    runner.initialize_execution(instance_id=str(uuid4()),
+                                definition_hash=sha256(Path(args.path).expanduser().read_bytes()).hexdigest())
+    runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"diagnostic": True, "plan": plan.id})
     print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "
           "Position observations are account totals, not strategy ownership.", flush=True)
 
