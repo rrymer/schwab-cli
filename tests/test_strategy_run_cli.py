@@ -94,3 +94,47 @@ class StrategyRunTests(unittest.TestCase):
             self.assertEqual(main(["strategy", "run", "plan.yaml", "--resume", "instance"]), 1)
         config.assert_not_called()
         self.assertIn("requires --submit", errors.getvalue())
+
+    def test_named_plan_path_is_accepted(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "plan.yaml"
+            path.write_text(PLAN, encoding="utf-8")
+            with (patch("tradeplans.conf.ensure_config_file"),
+                  patch("tradeplans.cli.commands.strategy.run_live", return_value=0) as run):
+                self.assertEqual(main(["strategy", "run", "--plan", str(path), "--submit"]), 0)
+            self.assertEqual(run.call_args.args[0].path, str(path))
+
+    def test_conflicting_plan_paths_are_rejected(self):
+        with (patch("tradeplans.conf.ensure_config_file") as config,
+              redirect_stderr(StringIO()) as errors):
+            self.assertEqual(main(["strategy", "run", "a.yaml", "--plan", "b.yaml", "--dry-run"]), 1)
+        config.assert_not_called()
+        self.assertIn("Conflicting strategy YAML paths", errors.getvalue())
+
+    def test_non_live_option_runs_resolve_contracts(self):
+        from datetime import datetime, timezone
+        from decimal import Decimal
+        from tradeplans.strategy.contracts import Option, Equity
+        name = "IBIT  261231P00025000"
+        contract = Option(name=name, underlying=Equity("IBIT"),
+            expiration=datetime(2026, 12, 31, 21, tzinfo=timezone.utc),
+            strike=Decimal("25"), right=Option.Right.PUT, multiplier=Decimal("100"),
+            settlement_type=Option.Settlement.PHYSICAL, exercise_type=Option.Exercise.AMERICAN)
+        source = PLAN.replace("shares: {type: EQUITY, symbol: SPY}", """long_put:
+      type: OPTIONS
+      legs:
+        - {side: BUY, underlying: IBIT, right: PUT, strike: 25, expiration: "2026-12-31", ratio: 1}""")
+        with TemporaryDirectory() as root:
+            path = Path(root) / "plan.yaml"
+            path.write_text(source, encoding="utf-8")
+            for flags in ([], ["--dry-run"]):
+                with (self.subTest(flags=flags),
+                      patch("tradeplans.conf.ensure_config_file"),
+                      patch("tradeplans.brokers.schwab.contracts.resolve_option", return_value=contract) as resolve,
+                      patch("tradeplans.execution.runner.schwab_snapshot", return_value={}),
+                      patch("tradeplans.execution.simulation.schwab_snapshot", return_value={}),
+                      patch("tradeplans.brokers.schwab.transport.SchwabHTTPTransport") as transport,
+                      redirect_stdout(StringIO()), redirect_stderr(StringIO())):
+                    self.assertEqual(main(["strategy", "run", "--plan", str(path), "--once", *flags]), 0)
+                    resolve.assert_called_once_with(name)
+                    transport.assert_not_called()

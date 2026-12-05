@@ -35,7 +35,12 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
         source = Path(args.path).expanduser().read_bytes()
         if Path(args.path).suffix.lower() not in (".yaml", ".yml"):
             raise CommandError("Dry run requires a YAML strategy")
-        plan = YamlDocumentLoader().load(source.decode("utf-8"))
+        resolver = None
+        if args.data is None and args.data_file is None:
+            from tradeplans.brokers.schwab.contracts import resolve_option
+            from tradeplans.strategy.resolver import ContractResolver
+            resolver = ContractResolver(resolve_option)
+        plan = YamlDocumentLoader(resolver=resolver).load(source.decode("utf-8-sig"))
         journal = StdoutJournal(stream=journal_stream, pretty=(False if journal_stream is not None else
                                 args.pretty if args.pretty is not None else sys.stdout.isatty()))
         identity = RecoveredInstance(str(uuid4()), sha256(source).hexdigest(), plan.entry.key, 0)
@@ -58,7 +63,9 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
                 return True
             return False
         return Task(simulate_update, args.interval)
-    plan = get_loader(args.path).load()
+    from tradeplans.brokers.schwab.contracts import resolve_option
+    from tradeplans.strategy.resolver import ContractResolver
+    plan = get_loader(args.path, resolver=ContractResolver(resolve_option)).load()
     runner = StrategyRunner(
         plan, poll_seconds=args.interval, order_executor=diagnostic_order,
         log_sink=lambda message: print(json.dumps({"mode": "diagnostic", "plan": plan.id,

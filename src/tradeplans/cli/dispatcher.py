@@ -82,12 +82,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     from sqlite3 import Error as SQLiteError
     try:
         if args.command == "strategy" and args.strategy_command == "run":
+            if args.path is not None and args.plan_path is not None:
+                if Path(args.path).expanduser().resolve() != Path(args.plan_path).expanduser().resolve():
+                    raise CommandError("Conflicting strategy YAML paths")
             if args.list_runs:
+                args.plan_path = args.plan_path or args.path
                 return strategy.list_runs(args)
             if args.resume is not None and not args.submit:
                 raise CommandError("Durable resume requires --submit")
-            if args.plan_path is not None:
-                raise CommandError("--plan requires --list; supply YAML as positional argument to run")
+            args.path = args.path or args.plan_path
             if args.path is None:
                 raise CommandError("Strategy YAML path required")
         if args.command == "strategy" and args.strategy_command == "run" and args.submit:
