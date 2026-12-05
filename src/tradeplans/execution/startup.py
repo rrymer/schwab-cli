@@ -14,6 +14,7 @@ from tradeplans.strategy.contracts import ConditionEvaluator
 from tradeplans.strategy.core import Strategy
 from tradeplans.execution.order import Order, OrderInstruction
 from tradeplans.execution.runner import StrategyRunner
+from tradeplans.execution.action import AdoptionService
 from tradeplans.execution.state import Journal
 
 
@@ -95,6 +96,7 @@ class StrategyRunnerStartup:
         evaluator: ConditionEvaluator | None = None,
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         event_journal: Journal | None = None,
+        adopter: AdoptionService | None = None,
     ) -> StrategyRunner:
         """Explicitly activate a fresh instance, never resume an old one."""
         if event_journal is not self.journal or not event_journal.durable:
@@ -112,7 +114,7 @@ class StrategyRunnerStartup:
         self.journal.activate(strategy.entry.key, plan_id=strategy.id,
                               terminal_steps=tuple(key for key, step in strategy.steps.items() if step.is_terminal))
         runner = StrategyRunner(strategy, observations=observations, evaluator=evaluator,
-                                order_factory=order_factory, journal=event_journal)
+                                order_factory=order_factory, journal=event_journal, adopter=adopter)
         runner.initialize_execution(instance_id=instance_id, definition_hash=definition_hash)
         return runner
 
@@ -126,6 +128,7 @@ class StrategyRunnerStartup:
         evaluator: ConditionEvaluator | None = None,
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         event_journal: Journal | None = None,
+        adopter: AdoptionService | None = None,
         restore_order: Callable[[ReservedOrder, Strategy, Any, Journal], Order] | None = None,
     ) -> StrategyRunner:
         """Recover an existing instance; never implicitly create one.
@@ -200,7 +203,7 @@ class StrategyRunnerStartup:
         # Startup owns recovery interpretation; the runner gets explicit state.
         runner = StrategyRunner(
             strategy, observations=observations, evaluator=evaluator,
-            order_factory=order_factory, journal=event_journal,
+            order_factory=order_factory, journal=event_journal, adopter=adopter,
             active_step_key=recovered.active_step_key,
         )
         runner.initialize_execution(

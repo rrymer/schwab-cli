@@ -1,4 +1,10 @@
-"""Broker-neutral execution instructions and order lifecycle contracts."""
+"""Broker-neutral order construction and execution.
+
+Architectural role: order lifecycle, downstream of action commands.
+Pattern: Template Method; broker subclasses implement lifecycle operations.
+Order.execute owns reservation, submission, polling and reconciliation;
+it returns an outcome or raises, and never controls strategy state.
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod

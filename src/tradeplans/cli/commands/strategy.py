@@ -161,8 +161,7 @@ def run_adoption(args):
             startup = StrategyRunnerStartup(journal, service)
             method = startup.resume if args.resume else startup.start
             runner = method(instance, strategy=plan, definition_hash=digest,
-                            event_journal=journal, observations=service.snapshot)
-            runner.adopter = service
+                            event_journal=journal, observations=service.snapshot, adopter=service)
             print(f"ADOPT ONLY: {instance}; broker writes disabled", flush=True)
             def update():
                 done = runner.update()

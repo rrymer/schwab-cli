@@ -20,15 +20,17 @@ to the runner's outcome/error boundary.
 
 Refactor status
 ---------------
-The runner still needs to supply resolved arguments and services for
-trade, cancel and adoption. No live execution wiring is introduced here.
+The runner supplies resolved arguments and services; simulation still
+requires its own downstream execution adapter.
 """
 from __future__ import annotations
 
 import logging
+from dataclasses import dataclass
 from decimal import Decimal
 from types import MappingProxyType, MethodType
-from typing import Callable, Protocol
+from typing import Callable, Protocol, Mapping
+from tradeplans.strategy.contracts import Expression
 
 from tradeplans.execution.broker import ExecutionContext, OrderFactory
 from tradeplans.execution.order import Order, OrderInstruction, build_order
@@ -47,12 +49,42 @@ class AdoptionService(Protocol):
               invocation_id: str, *, quantity: int) -> None: ...
 
 
-def advance(self: Advance) -> ActionOutcome:
+@dataclass(frozen=True, kw_only=True)
+class ActionArguments:
+    """Downstream invocation inputs; no evaluator or runner reference."""
+
+    positions: Mapping[str, PositionDefinition]
+    values: Mapping[str, int | Decimal | None]
+    journal: Journal | None = None
+    order_factory: OrderFactory | None = None
+    adopter: AdoptionService | None = None
+    identity: ExecutionContext | None = None
+    restored_order: Order | None = None
+    poll_seconds: float = 5.0
+
+
+def trade_inputs(action: Trade) -> Mapping[str, int | Expression | None]:
+    return {
+        "quantity": action.sizing if action.sizing is not None else action.quantity,
+        "limit_price": action.order.limit_price,
+        "stop_price": action.order.stop_price,
+    }
+
+
+def adoption_inputs(action: Adopt) -> Mapping[str, int | Expression | None]:
+    return {"quantity": action.quantity}
+
+
+def no_inputs(action: Action) -> Mapping[str, int | Expression | None]:
+    return {}
+
+
+def advance(self: Advance, arguments: ActionArguments | None = None) -> ActionOutcome:
     """Request progression; the runner owns the actual transition."""
     return RunOutcome.ADVANCE
 
 
-def log(self: Log, *, logger: logging.Logger | None = None) -> ActionOutcome:
+def log(self: Log, arguments: ActionArguments | None = None, *, logger: logging.Logger | None = None) -> ActionOutcome:
     """Emit the authored message through the supplied diagnostic logger."""
     (logger if logger is not None else logging.getLogger(__name__)).info(
         "%s", self.message
@@ -60,11 +92,12 @@ def log(self: Log, *, logger: logging.Logger | None = None) -> ActionOutcome:
     return RunOutcome.SUCCEEDED
 
 
-def adopt(self: Adopt, *, quantity: int, adopter: AdoptionService,
-          journal: Journal, identity: ExecutionContext) -> ActionOutcome:
-    """Delegate an explicit, resolved adoption to a durable ownership service."""
-    if not journal.durable:
-        raise RuntimeError("ADOPT requires a durable journal")
+def adopt(self: Adopt, arguments: ActionArguments) -> ActionOutcome:
+    """Delegate resolved adoption to the explicitly supplied ownership service."""
+    journal, adopter, identity = arguments.journal, arguments.adopter, arguments.identity
+    quantity = arguments.values.get("quantity")
+    if journal is None or not journal.durable or adopter is None or identity is None:
+        raise RuntimeError("ADOPT requires explicit durable adoption mode")
     if type(quantity) is not int or not 0 < quantity < 2**63:
         raise ValueError("ADOPT requires a resolved positive integral int64")
     adopter.adopt(self, identity.step_key, identity.action_path,
@@ -80,21 +113,20 @@ def _execute_restored(action: Action, order: Order, journal: Journal,
     return order.execute(poll_seconds=poll_seconds)
 
 
-def trade(self: Trade, *, journal: Journal,
-          position: PositionDefinition | None = None,
-          order_factory: OrderFactory | None = None,
-          quantity: int | None = None, limit_price: Decimal | None = None,
-          stop_price: Decimal | None = None, restored_order: Order | None = None,
-          poll_seconds: float = 5.0) -> ActionOutcome:
-    """Construct an instruction from resolved values and execute its order.
-
-    A restored order bypasses all new instruction construction. Missing
-    dependencies or unresolved required values fail before submission.
-    """
-    if restored_order is not None:
-        return _execute_restored(self, restored_order, journal, poll_seconds)
+def trade(self: Trade, arguments: ActionArguments) -> ActionOutcome:
+    """Construct and execute an order using resolved inputs, or resume a pinned order."""
+    journal = arguments.journal
+    if journal is None:
+        raise RuntimeError("Trade requires an execution journal")
+    if arguments.restored_order is not None:
+        return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds)
+    position = arguments.positions.get(self.target)
+    order_factory = arguments.order_factory
     if position is None or order_factory is None:
         raise ValueError("Trade requires a position and order factory")
+    quantity = arguments.values.get("quantity")
+    limit_price = arguments.values.get("limit_price")
+    stop_price = arguments.values.get("stop_price")
     if isinstance(self, (Buy, Sell)) and not isinstance(position, EquityPosition):
         raise ValueError(f"{self.verb} requires an equity position")
     if isinstance(self, Open) and not isinstance(position, OptionsPosition):
@@ -113,24 +145,23 @@ def trade(self: Trade, *, journal: Journal,
         price_effect=self.order.price_effect,
     )
     return build_order(instruction, order_factory, journal).execute(
-        poll_seconds=poll_seconds
+        poll_seconds=arguments.poll_seconds
     )
 
 
-def cancel(self: Cancel, *, journal: Journal,
-           position: PositionDefinition | None = None,
-           order_factory: OrderFactory | None = None,
-           restored_order: Order | None = None,
-           poll_seconds: float = 5.0) -> ActionOutcome:
-    """Execute cancellation of the declared target through the order layer."""
-    if restored_order is not None:
-        return _execute_restored(self, restored_order, journal, poll_seconds)
-    if position is None or order_factory is None:
+def cancel(self: Cancel, arguments: ActionArguments) -> ActionOutcome:
+    """Execute cancellation through the order layer."""
+    journal = arguments.journal
+    if journal is None:
+        raise RuntimeError("CANCEL requires an execution journal")
+    if arguments.restored_order is not None:
+        return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds)
+    position = arguments.positions.get(self.target)
+    if position is None or arguments.order_factory is None:
         raise ValueError("CANCEL requires a position and order factory")
-    instruction = OrderInstruction(action=self, position=position,
-                                   cancel_scope=self.scope)
-    return build_order(instruction, order_factory, journal).execute(
-        poll_seconds=poll_seconds
+    instruction = OrderInstruction(action=self, position=position, cancel_scope=self.scope)
+    return build_order(instruction, arguments.order_factory, journal).execute(
+        poll_seconds=arguments.poll_seconds
     )
 
 
@@ -144,6 +175,18 @@ ACTION_METHODS = MappingProxyType({
     Close: trade,
     Cancel: cancel,
 })
+
+
+ACTION_INPUTS = MappingProxyType({
+    Advance: no_inputs, Log: no_inputs, Adopt: adoption_inputs,
+    Buy: trade_inputs, Sell: trade_inputs, Open: trade_inputs, Close: trade_inputs,
+    Cancel: no_inputs,
+})
+
+
+def action_inputs(action: Action) -> Mapping[str, int | Expression | None]:
+    """Declare expression inputs without evaluating them or performing I/O."""
+    return ACTION_INPUTS[type(action)](action)
 
 
 def bind_action(action: Action) -> Action:
