@@ -15,7 +15,7 @@ from decimal import Decimal
 from typing import Any
 
 from tradeplans.strategy.contracts import ConditionEvaluator, Expression
-from tradeplans.strategy.core import Action, Adopt, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
+from tradeplans.strategy.core import Action, ActionOutcome, RunOutcome, Adopt, Advance, Buy, Cancel, Close, EquityPosition, Log, Open, OptionsPosition, OnFailure, OrderOutcome, Repeat, Rule, Sell, Strategy, StrategyStep, Trade
 from tradeplans.execution.order import Order, OrderInstruction, OrderStatus
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
@@ -163,22 +163,27 @@ class StrategyRunner:
         """Return ordered action definitions."""
         return rule.actions
 
-    def act(self, action: Action) -> None:
-        """Dispatch an action; keep order handling out of the strategy loop."""
-        if isinstance(action, (Trade, Cancel)):
-            outcome = self.process_order(self.build_order(action)) if self.active_order is not None else self.process_order(action)
-            if not outcome.succeeded:
-                reason = f"{action.verb} {action.target}: {outcome.value}"
+    def act(self, action: Action) -> ActionOutcome:
+        """Invoke an action and apply its result to the run state."""
+        try:
+            outcome = action.act()
+            if not isinstance(outcome, ActionOutcome):
+                raise TypeError("Action.act must return an ActionOutcome")
+            if outcome is RunOutcome.UNRESOLVED:
+                self.suspend(f"{action.verb}: unresolved execution")
+            elif outcome is RunOutcome.ADVANCE:
+                self.advance_step()
+            elif not outcome.succeeded:
+                reason = f"{action.verb}: {outcome.value}"
                 if action.on_failure is OnFailure.SUSPEND:
                     self.suspend(reason)
                 else:
                     logging.getLogger(__name__).warning("Accepted action failure: %s", reason)
-        elif isinstance(action, Adopt):
-            self.adopt_position(action)
-        elif isinstance(action, Log):
-            self.process_log(action)
-        else:
-            raise TypeError(f"Unsupported strategy action: {type(action).__name__}")
+            return outcome
+        except Exception as exc:
+            if not self.suspended:
+                self.suspend(f"{action.verb} failed: {exc}")
+            raise
 
     def adopt_position(self, action: Adopt) -> None:
         """Only a configured durable adoption service may claim holdings."""
@@ -400,19 +405,16 @@ class StrategyRunner:
                 actions = self.get_actions(rule)
                 for action in actions:
                     self.active_action = action
-                    if isinstance(action, Advance):
-                        self.advance_step()
-                    else:
-                        self.act(action)
-                        if self.suspended:
-                            break
+                    self.act(action)
+                    if self.suspended:
+                        break
                 if not self.suspended:
                     self._record_rule(EventKind.RULE_COMPLETED, rule_key, rule)
                     self.active_rule = self.active_action = None
         except BaseException:
             # Any failed commit or interrupted sequence must not permit another
             # update in this process. Recovery independently checks the journal.
-            if self.instance_id is not None:
+            if self.instance_id is not None and not self.suspended:
                 self.suspended = True
                 self.suspend_reason = "Interrupted durable update; recovery required"
             raise
@@ -441,7 +443,10 @@ class StrategyRunner:
                 self.suspend("Recovered order resolved; remaining rule actions require operator review")
                 return False
             if remaining:
-                self.advance_step()
+                self.active_action = remaining[0]
+                self.act(remaining[0])
+                if self.suspended:
+                    return False
             self._record_rule(EventKind.RULE_COMPLETED, key, rule)
             self.active_order = self.active_action = self.active_rule = None
             return False

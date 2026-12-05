@@ -146,6 +146,19 @@ class ActionOutcome(str, Enum):
         raise NotImplementedError
 
 
+class RunOutcome(ActionOutcome):
+    """Generic action results interpreted by the strategy runner."""
+
+    SUCCEEDED = "SUCCEEDED"
+    FAILED = "FAILED"
+    ADVANCE = "ADVANCE"
+    UNRESOLVED = "UNRESOLVED"
+
+    @property
+    def succeeded(self) -> bool:
+        return self in (RunOutcome.SUCCEEDED, RunOutcome.ADVANCE)
+
+
 class OrderOutcome(ActionOutcome):
     SUCCEEDED = "SUCCEEDED"
     REJECTED = "REJECTED"
@@ -161,6 +174,10 @@ class OrderOutcome(ActionOutcome):
 
 class Action(ABC):
     """Stateless instruction. Runtime eligibility belongs to the runner."""
+
+    def act(self) -> ActionOutcome:
+        """Execute this action; concrete runtime implementations are bound separately."""
+        raise NotImplementedError(f"{self.verb}.act is not implemented")
 
     @property
     @abstractmethod
