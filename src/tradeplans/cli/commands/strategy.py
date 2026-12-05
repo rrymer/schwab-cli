@@ -13,19 +13,13 @@ from tradeplans.strategy.scaffold import initialize_strategy
 from tradeplans.strategy.utils import get_loader
 
 
-class DiagnosticRunner(StrategyRunner):
-    """Execute local control flow; stop rather than invent an order outcome."""
-
-    def process_order(self, action):
-        self.suspend(f"Diagnostic mode reached {action.verb} {action.target}")
-        raise CommandError(
-            f"Diagnostic run stopped at {action.verb} {action.target}; "
-            "no order submitted and no step advanced. Live execution is disabled."
-        )
-
-    def process_log(self, action):
-        print(json.dumps({"mode": "diagnostic", "plan": self.strategy.id,
-                          "action": "LOG", "message": action.message}), flush=True)
+def diagnostic_order(instruction):
+    """Reject trading in diagnostic mode before any broker request."""
+    action = instruction.action
+    raise CommandError(
+        f"Diagnostic run stopped at {action.verb} {action.target}; "
+        "no order submitted and no step advanced. Live execution is disabled."
+    )
 
 
 def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
@@ -65,7 +59,11 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
             return False
         return Task(simulate_update, args.interval)
     plan = get_loader(args.path).load()
-    runner = DiagnosticRunner(plan, poll_seconds=args.interval)
+    runner = StrategyRunner(
+        plan, poll_seconds=args.interval, order_executor=diagnostic_order,
+        log_sink=lambda message: print(json.dumps({"mode": "diagnostic", "plan": plan.id,
+            "action": "LOG", "message": message}), flush=True),
+    )
     print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "
           "Position observations are account totals, not strategy ownership.", flush=True)
 

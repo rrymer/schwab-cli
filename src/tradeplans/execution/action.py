@@ -61,6 +61,8 @@ class ActionArguments:
     identity: ExecutionContext | None = None
     restored_order: Order | None = None
     poll_seconds: float = 5.0
+    order_executor: Callable[[OrderInstruction], OrderOutcome] | None = None
+    log_sink: Callable[[str], None] | None = None
 
 
 def trade_inputs(action: Trade) -> Mapping[str, int | Expression | None]:
@@ -86,9 +88,10 @@ def advance(self: Advance, arguments: ActionArguments | None = None) -> ActionOu
 
 def log(self: Log, arguments: ActionArguments | None = None, *, logger: logging.Logger | None = None) -> ActionOutcome:
     """Emit the authored message through the supplied diagnostic logger."""
-    (logger if logger is not None else logging.getLogger(__name__)).info(
-        "%s", self.message
-    )
+    if arguments is not None and arguments.log_sink is not None:
+        arguments.log_sink(self.message)
+    else:
+        (logger if logger is not None else logging.getLogger(__name__)).info("%s", self.message)
     return RunOutcome.SUCCEEDED
 
 
@@ -105,6 +108,21 @@ def adopt(self: Adopt, arguments: ActionArguments) -> ActionOutcome:
     return RunOutcome.SUCCEEDED
 
 
+def execute_instruction(instruction: OrderInstruction, arguments: ActionArguments) -> OrderOutcome:
+    """Select an explicitly injected non-live executor or a durable order factory."""
+    if arguments.order_executor is not None:
+        if arguments.order_factory is not None or (arguments.journal is not None and arguments.journal.durable):
+            raise RuntimeError("Non-live executor cannot share a durable order runtime")
+        return arguments.order_executor(instruction)
+    if arguments.journal is None or not arguments.journal.durable:
+        raise RuntimeError("Order execution requires a durable journal")
+    if arguments.order_factory is None:
+        raise RuntimeError("No order factory configured")
+    return build_order(instruction, arguments.order_factory, arguments.journal).execute(
+        poll_seconds=arguments.poll_seconds
+    )
+
+
 def _execute_restored(action: Action, order: Order, journal: Journal,
                       poll_seconds: float) -> OrderOutcome:
     """Resume only the pinned, already linked order; never rebuild it."""
@@ -116,14 +134,13 @@ def _execute_restored(action: Action, order: Order, journal: Journal,
 def trade(self: Trade, arguments: ActionArguments) -> ActionOutcome:
     """Construct and execute an order using resolved inputs, or resume a pinned order."""
     journal = arguments.journal
-    if journal is None:
+    if journal is None and arguments.order_executor is None:
         raise RuntimeError("Trade requires an execution journal")
     if arguments.restored_order is not None:
         return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds)
     position = arguments.positions.get(self.target)
-    order_factory = arguments.order_factory
-    if position is None or order_factory is None:
-        raise ValueError("Trade requires a position and order factory")
+    if position is None:
+        raise ValueError("Undeclared order target")
     quantity = arguments.values.get("quantity")
     limit_price = arguments.values.get("limit_price")
     stop_price = arguments.values.get("stop_price")
@@ -144,25 +161,21 @@ def trade(self: Trade, arguments: ActionArguments) -> ActionOutcome:
         limit_price=limit_price, stop_price=stop_price,
         price_effect=self.order.price_effect,
     )
-    return build_order(instruction, order_factory, journal).execute(
-        poll_seconds=arguments.poll_seconds
-    )
+    return execute_instruction(instruction, arguments)
 
 
 def cancel(self: Cancel, arguments: ActionArguments) -> ActionOutcome:
     """Execute cancellation through the order layer."""
     journal = arguments.journal
-    if journal is None:
+    if journal is None and arguments.order_executor is None:
         raise RuntimeError("CANCEL requires an execution journal")
     if arguments.restored_order is not None:
         return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds)
     position = arguments.positions.get(self.target)
-    if position is None or arguments.order_factory is None:
-        raise ValueError("CANCEL requires a position and order factory")
+    if position is None:
+        raise ValueError("Undeclared order target")
     instruction = OrderInstruction(action=self, position=position, cancel_scope=self.scope)
-    return build_order(instruction, arguments.order_factory, journal).execute(
-        poll_seconds=arguments.poll_seconds
-    )
+    return execute_instruction(instruction, arguments)
 
 
 ACTION_METHODS = MappingProxyType({

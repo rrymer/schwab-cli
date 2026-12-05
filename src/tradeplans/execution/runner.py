@@ -64,7 +64,7 @@ from decimal import Decimal
 from typing import Any
 
 from tradeplans.strategy.contracts import ConditionEvaluator, Expression
-from tradeplans.strategy.core import Action, ActionOutcome, RunOutcome, Advance, OnFailure, Repeat, Rule, Strategy, StrategyStep
+from tradeplans.strategy.core import Action, ActionOutcome, RunOutcome, Advance, OnFailure, OrderOutcome, Repeat, Rule, Strategy, StrategyStep
 from tradeplans.execution.order import Order, OrderInstruction
 from tradeplans.execution.action import ActionArguments, AdoptionService, action_inputs
 from tradeplans.execution.broker import ExecutionContext
@@ -124,6 +124,8 @@ class StrategyRunner:
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
         journal: Journal | None = None,
         adopter: AdoptionService | None = None,
+        order_executor: Callable[[OrderInstruction], OrderOutcome] | None = None,
+        log_sink: Callable[[str], None] | None = None,
         poll_seconds: float = 5.0,
         rule_recovery=None,
     ) -> None:
@@ -140,6 +142,10 @@ class StrategyRunner:
         self.order_factory = order_factory
         self.journal = journal
         self.adopter = adopter
+        if order_executor is not None and (order_factory is not None or (journal is not None and journal.durable)):
+            raise ValueError("Non-live executor cannot share a durable order runtime")
+        self.order_executor = order_executor
+        self.log_sink = log_sink
         if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
             raise ValueError("poll_seconds must be between 0 and 3600")
         self.poll_seconds = float(poll_seconds)
@@ -300,7 +306,7 @@ class StrategyRunner:
         """Evaluate an integral quantity in the current execution context."""
         if expression is None:
             return None
-        value = self.evaluator.evaluate(expression, self._context or {}) if isinstance(expression, Expression) else expression
+        value = self.evaluator.evaluate(expression, {**(self._context or {}), **self.strategy.parameter_context()}) if isinstance(expression, Expression) else expression
         if type(value) not in (int, float) or not 0 < value < 2**63 or int(value) != value:
             raise PlanConditionError("Resolved quantity must be a positive integral int64")
         return int(value)
@@ -309,7 +315,7 @@ class StrategyRunner:
         """Evaluate a finite positive order price using the current snapshot."""
         if expression is None:
             return None
-        value = self.evaluator.evaluate(expression, self._context or {})
+        value = self.evaluator.evaluate(expression, {**(self._context or {}), **self.strategy.parameter_context()})
         if type(value) not in (int, float) or not math.isfinite(value) or value <= 0:
             raise PlanConditionError("Order price must be a finite positive number")
         return Decimal(str(value))
@@ -343,7 +349,8 @@ class StrategyRunner:
             positions=self.strategy.positions, values=MappingProxyType(values),
             journal=self.journal, order_factory=self.order_factory,
             adopter=self.adopter, identity=identity, restored_order=self.active_order,
-            poll_seconds=self.poll_seconds,
+            poll_seconds=self.poll_seconds, order_executor=self.order_executor,
+            log_sink=self.log_sink,
         )
 
     def suspend(self, reason: str) -> None:
