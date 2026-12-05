@@ -26,7 +26,7 @@ def build_parser() -> argparse.ArgumentParser:
     db_backup.add_argument("--source", help="Source database path; defaults to DB_PATH")
 
     tail = db_commands.add_parser("tail", help="Read or follow strategy journal events as JSON lines")
-    tail.add_argument("instance_id", help="Strategy instance identifier")
+    tail.add_argument("instance_id", nargs="?", help="Strategy instance identifier (omit to read all instances)")
     tail.add_argument("--source", help="SQLite database path (default: configured DB_PATH)")
     tail.add_argument("--lines", "-n", type=int, default=20, help="Number of recent events (default: 20)")
     tail.add_argument("--follow", "-f", action="store_true", help="Follow new committed events")
