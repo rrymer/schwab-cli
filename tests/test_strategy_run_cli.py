@@ -57,10 +57,21 @@ class StrategyRunTests(unittest.TestCase):
             connect.assert_not_called()
             self.assertIn("no order submitted", errors.getvalue())
 
-    def test_submit_rejected_before_setup(self):
+    def test_missing_submit_plan_rejected_before_setup(self):
         with (patch("tradeplans.conf.ensure_config_file") as config,
               patch("tradeplans.cli.dispatcher.build_task") as build,
               redirect_stderr(StringIO())):
             self.assertEqual(main(["strategy", "run", "missing.yaml", "--submit"]), 1)
         config.assert_not_called()
         build.assert_not_called()
+
+    def test_submit_routes_to_durable_mode(self):
+        with TemporaryDirectory() as root:
+            path = Path(root) / "plan.yaml"
+            path.write_text(PLAN, encoding="utf-8")
+            with (patch("tradeplans.conf.ensure_config_file"),
+                  patch("tradeplans.cli.commands.strategy.run_adoption", return_value=0) as run,
+                  patch("tradeplans.cli.dispatcher.build_task") as build):
+                self.assertEqual(main(["strategy", "run", str(path), "--submit"]), 0)
+            self.assertTrue(run.call_args.args[0].submit)
+            build.assert_not_called()

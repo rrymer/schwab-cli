@@ -51,8 +51,7 @@ Refactor status
 ---------------
 The action invocation/outcome boundary and resolved arguments are wired.
 Recovery retains a conservative final-ADVANCE guard. Simulation and
-diagnostic execution use explicit non-live executors. Live broker factory
-composition remains separate integration work.
+diagnostic execution use explicit non-live executors. Live order builders receive the pinned execution identity explicitly.
 """
 
 from __future__ import annotations
@@ -68,7 +67,7 @@ from tradeplans.strategy.contracts import ConditionEvaluator, Expression
 from tradeplans.strategy.core import Action, ActionOutcome, RunOutcome, Advance, OnFailure, OrderOutcome, Repeat, Rule, Strategy, StrategyStep
 from tradeplans.execution.order import Order, OrderInstruction
 from tradeplans.execution.action import ActionArguments, AdoptionService, action_inputs
-from tradeplans.execution.broker import ExecutionContext
+from tradeplans.execution.broker import ExecutionContext, OrderBuilder
 from types import MappingProxyType
 from tradeplans.strategy.evaluator import PlanConditionError, SnapshotConditionEvaluator
 from tradeplans.monitoring.strategy import schwab_snapshot
@@ -112,8 +111,7 @@ class StrategyRunner:
 
     Current limitations
     -------------------
-    Recovery-specific constraints remain; the live broker factory is not
-    wired into the CLI. Simulation uses an explicit non-live executor.
+    Recovery-specific constraints remain; live execution is restricted by the CLI preflight. Simulation uses an explicit non-live executor.
     """
     def __init__(
         self,
@@ -123,6 +121,7 @@ class StrategyRunner:
         evaluator: ConditionEvaluator | None = None,
         active_step_key: str | None = None,
         order_factory: Callable[[OrderInstruction, Journal], Order] | None = None,
+        order_builder: OrderBuilder | None = None,
         journal: Journal | None = None,
         adopter: AdoptionService | None = None,
         order_executor: Callable[[OrderInstruction], OrderOutcome] | None = None,
@@ -140,10 +139,13 @@ class StrategyRunner:
         self.active_step_key = resolved_step
         self._observation_source = observations or (lambda: schwab_snapshot(self.strategy))
         self.evaluator = evaluator or SnapshotConditionEvaluator()
+        if order_factory is not None and order_builder is not None:
+            raise ValueError("Configure only one order construction dependency")
         self.order_factory = order_factory
+        self.order_builder = order_builder
         self.journal = journal
         self.adopter = adopter
-        if order_executor is not None and (order_factory is not None or (journal is not None and journal.durable)):
+        if order_executor is not None and (order_factory is not None or order_builder is not None or (journal is not None and journal.durable)):
             raise ValueError("Non-live executor cannot share a durable order runtime")
         self.order_executor = order_executor
         self.log_sink = log_sink
@@ -348,7 +350,7 @@ class StrategyRunner:
             )
         return ActionArguments(
             positions=self.strategy.positions, values=MappingProxyType(values),
-            journal=self.journal, order_factory=self.order_factory,
+            journal=self.journal, order_factory=self.order_factory, order_builder=self.order_builder,
             adopter=self.adopter, identity=identity, restored_order=self.active_order,
             poll_seconds=self.poll_seconds, order_executor=self.order_executor,
             log_sink=self.log_sink,

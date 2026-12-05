@@ -136,7 +136,7 @@ def run_group(args: argparse.Namespace, *, primary: Task | None = None) -> None:
 
 
 def run_adoption(args):
-    """Explicit durable mode; never installs an order factory."""
+    """Run an explicitly authorized durable adoption or live session."""
     from tradeplans.brokers.schwab.api import account_numbers
     from tradeplans.execution.adoption import AccountAdopter
     from tradeplans.execution.startup import StrategyRunnerStartup, StartupReconciliationError
@@ -145,22 +145,51 @@ def run_adoption(args):
     from tradeplans.strategy.loader import YamlDocumentLoader
     from tradeplans.strategy.resolver import ContractResolver
     from tradeplans.brokers.schwab.contracts import resolve_option
+    from tradeplans.brokers.schwab.order import SchwabOrder
+    from tradeplans.brokers.schwab.transport import SchwabHTTPTransport
+    from tradeplans.strategy.core import Trade, Close, Cancel, Repeat, OnFailure
 
     if args.dashboard or args.journal or args.data is not None or args.data_file is not None or args.pretty is not None:
-        raise CommandError("--adopt-only does not support dashboard or synthetic journal options")
+        raise CommandError("Durable mode does not support dashboard or synthetic journal options")
     source = Path(args.path).expanduser().read_bytes()
     plan = YamlDocumentLoader(resolver=ContractResolver(resolve_option)).load(source.decode("utf-8-sig"))
+    if args.submit:
+        # First live slice: only existing, explicitly attributed exposure.
+        # Entry, repeat reservations and cancellation need separate review.
+        for step in plan.steps.values():
+            for rule in step.rules:
+                for action in rule.actions:
+                    if isinstance(action, Cancel) or isinstance(action, Trade) and not isinstance(action, Close):
+                        raise CommandError("Initial live mode supports CLOSE, not entry or CANCEL")
+                    if isinstance(action, Close) and (rule.repeat is not Repeat.ONCE or action.on_failure is not OnFailure.SUSPEND):
+                        raise CommandError("Live CLOSE requires ONCE and SUSPEND")
     digest = sha256(source).hexdigest()
     instance = resolve_instance_id(args.resume) if args.resume else str(uuid4())
     account = account_numbers()
     try:
         with SQLiteJournal(instance, digest, account) as journal:
             service = AccountAdopter(plan, journal, account)
+            if args.submit and len(set(service.keys.values())) != len(service.keys):
+                raise CommandError("Live position aliases must identify distinct instruments")
             startup = StrategyRunnerStartup(journal, service)
             method = startup.resume if args.resume else startup.start
+            builder = None
+            if args.submit:
+                transport = SchwabHTTPTransport(account)
+
+                def builder(instruction, event_journal, identity):
+                    # Recheck actual holdings and conflicting orders immediately
+                    # before construction; journal validates the owned close.
+                    service.check_orders()
+                    service.verify_claims(service.holdings())
+                    return SchwabOrder(instruction, journal=event_journal,
+                                       context=identity, transport=transport, ownership=journal)
+
             runner = method(instance, strategy=plan, definition_hash=digest,
-                            event_journal=journal, observations=service.snapshot, adopter=service)
-            print(f"ADOPT ONLY: {instance}; broker writes disabled", flush=True)
+                            event_journal=journal, observations=service.snapshot,
+                            adopter=service, order_builder=builder)
+            print(f"LIVE: {instance}; broker writes enabled" if args.submit else
+                  f"ADOPT ONLY: {instance}; broker writes disabled", flush=True)
             def update():
                 done = runner.update()
                 if runner.suspended:
@@ -170,7 +199,7 @@ def run_adoption(args):
                                             for alias, key in service.keys.items()}}), flush=True)
                 return done or args.once or runner.get_step().is_terminal
             TaskGroup([Task(update, args.interval)]).run()
-    except (JournalError, StartupReconciliationError, NotImplementedError) as exc:
+    except (JournalError, StartupReconciliationError, NotImplementedError, RuntimeError) as exc:
         raise CommandError(str(exc)) from exc
     return 0
 
@@ -202,6 +231,8 @@ def run(args: argparse.Namespace) -> int:
     if args.strategy_command == "run":
         if args.list_runs:
             return list_runs(args)
+        if args.adopt_only or args.submit:
+            return run_adoption(args)
         run_group(args)
         return 0
     raise CommandError("Unknown strategy command")

@@ -33,7 +33,7 @@ from types import MappingProxyType, MethodType
 from typing import Callable, Protocol, Mapping
 from tradeplans.strategy.contracts import Expression
 
-from tradeplans.execution.broker import ExecutionContext, OrderFactory
+from tradeplans.execution.broker import ExecutionContext, OrderFactory, OrderBuilder
 from tradeplans.execution.order import Order, OrderInstruction, build_order
 from tradeplans.execution.state import Journal
 from tradeplans.strategy.core import (
@@ -58,6 +58,7 @@ class ActionArguments:
     values: Mapping[str, int | Decimal | None]
     journal: Journal | None = None
     order_factory: OrderFactory | None = None
+    order_builder: OrderBuilder | None = None
     adopter: AdoptionService | None = None
     identity: ExecutionContext | None = None
     restored_order: Order | None = None
@@ -112,14 +113,20 @@ def adopt(self: Adopt, arguments: ActionArguments) -> ActionOutcome:
 def execute_instruction(instruction: OrderInstruction, arguments: ActionArguments) -> OrderOutcome:
     """Select an explicitly injected non-live executor or a durable order factory."""
     if arguments.order_executor is not None:
-        if arguments.order_factory is not None or (arguments.journal is not None and arguments.journal.durable):
+        if arguments.order_factory is not None or arguments.order_builder is not None or (arguments.journal is not None and arguments.journal.durable):
             raise RuntimeError("Non-live executor cannot share a durable order runtime")
         return arguments.order_executor(instruction)
     if arguments.journal is None or not arguments.journal.durable:
         raise RuntimeError("Order execution requires a durable journal")
-    if arguments.order_factory is None:
+    factory = arguments.order_factory
+    if arguments.order_builder is not None:
+        if factory is not None or arguments.identity is None:
+            raise RuntimeError("Order builder requires one pinned execution identity")
+        def factory(request, journal):
+            return arguments.order_builder(request, journal, arguments.identity)
+    if factory is None:
         raise RuntimeError("No order factory configured")
-    return build_order(instruction, arguments.order_factory, arguments.journal).execute(
+    return build_order(instruction, factory, arguments.journal).execute(
         poll_seconds=arguments.poll_seconds
     )
 

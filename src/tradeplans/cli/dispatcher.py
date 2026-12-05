@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import argparse
 import sys
+from pathlib import Path
 from .tasks import TaskGroup
 from collections.abc import Sequence
 from tradeplans import conf
@@ -83,14 +84,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         if args.command == "strategy" and args.strategy_command == "run":
             if args.list_runs:
                 return strategy.list_runs(args)
-            if args.resume is not None and not args.adopt_only:
-                raise CommandError("Durable strategy resume is not enabled yet")
+            if args.resume is not None and not (args.adopt_only or args.submit):
+                raise CommandError("Durable resume requires --adopt-only or --submit")
             if args.plan_path is not None:
                 raise CommandError("--plan requires --list; supply YAML as positional argument to run")
             if args.path is None:
                 raise CommandError("Strategy YAML path required")
         if args.command == "strategy" and args.strategy_command == "run" and args.submit:
-            raise CommandError("Live strategy execution is not enabled")
+            if not args.path or not Path(args.path).expanduser().is_file():
+                raise CommandError("Strategy YAML file required")
+            if args.dashboard or args.journal or args.data is not None or args.data_file is not None or args.pretty is not None:
+                raise CommandError("--submit does not support dashboard or synthetic journal options")
         if args.command == "strategy" and args.strategy_command == "run" and args.dry_run and args.dashboard and not args.journal:
             raise CommandError("--dry-run --dashboard requires --journal PATH")
         offline = (args.command == "strategy" and args.strategy_command == "run"
@@ -104,7 +108,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if not offline and (args.command not in ("init", "strategy") or _is_task(args)):
             conf.ensure_config_file()
         if args.command == "strategy" and args.strategy_command == "run":
-            if args.adopt_only:
+            if args.adopt_only or args.submit:
                 return strategy.run_adoption(args)
             strategy.run_group(args, primary=None if args.journal is not None else build_task(args))
             return 0
