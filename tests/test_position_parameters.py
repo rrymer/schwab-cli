@@ -61,9 +61,9 @@ class PositionParameterTests(TestCase):
         self.assertFalse(observe_step(plan, {**snapshot, "positions.shares.quantity": 4}).triggered)
         runner = StrategyRunner(plan)
         runner._context = snapshot
-        request = runner.resolve_instruction(plan.entry.rules[0].actions[0])
-        self.assertEqual(request.quantity, 3)
-        self.assertEqual(request.limit_price, Decimal("2"))
+        request = runner.resolve_arguments(plan.entry.rules[0].actions[0])
+        self.assertEqual(request.values["quantity"], 3)
+        self.assertEqual(request.values["limit_price"], Decimal("2"))
 
     def test_snapshot_resolves_parameters_without_broker_lookup(self):
         plan = YamlDocumentLoader().load(PLAN)
@@ -99,4 +99,4 @@ class PositionParameterTests(TestCase):
         self.assertEqual(plan.positions["shares"].parameters["target_quantity"], 4)
         runner = StrategyRunner(plan)
         runner._context = {"positions.shares.quantity": 1}
-        self.assertEqual(runner.resolve_instruction(plan.entry.rules[0].actions[0]).quantity, 3)
+        self.assertEqual(runner.resolve_arguments(plan.entry.rules[0].actions[0]).values["quantity"], 3)

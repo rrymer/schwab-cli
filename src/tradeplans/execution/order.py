@@ -1,12 +1,20 @@
-"""Broker-neutral execution instructions and order lifecycle contracts."""
+"""Broker-neutral order construction and execution.
+
+Architectural role: order lifecycle, downstream of action commands.
+Pattern: Template Method; broker subclasses implement lifecycle operations.
+Order.execute owns reservation, submission, polling and reconciliation;
+it returns an outcome or raises, and never controls strategy state.
+"""
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+import time
+from collections.abc import Callable
 from typing import Any, Mapping, TYPE_CHECKING
-from tradeplans.strategy.core import Action, Trade, Cancel, PositionDefinition, OrderKind, TimeInForce, PriceEffect, CancelScope
+from tradeplans.strategy.core import Action, Trade, Cancel, OrderOutcome, PositionDefinition, OrderKind, TimeInForce, PriceEffect, CancelScope
 
 if TYPE_CHECKING:
     from .state import Journal, StrategyEvent
@@ -145,3 +153,55 @@ class Order(ABC):
     @abstractmethod
     def cancel(self) -> None:
         """Request cancellation; success does not imply canceled."""
+
+    def execute(self, *, poll_seconds: float = 5.0,
+                wait: Callable[[float], None] = time.sleep) -> OrderOutcome:
+        """Execute one durable order lifecycle without controlling run state.
+
+        A restored order is reconciled without resubmission. Exceptions
+        propagate to the caller; an ambiguous effect is never retried.
+        """
+        if not self.journal.durable:
+            raise RuntimeError("Order execution requires a durable journal")
+        if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
+            raise ValueError("poll_seconds must be between 0 and 3600")
+        cancellation = isinstance(self.source_action, Cancel)
+        if not self.is_restored:
+            self.reserve()
+            self.submit()
+        while True:
+            status = self.get_status()
+            self.record_status(status)
+            if status is OrderStatus.FILLED:
+                self.filled()
+                return OrderOutcome.ALREADY_FILLED if cancellation else OrderOutcome.SUCCEEDED
+            if status is OrderStatus.REJECTED:
+                self.rejected()
+                return OrderOutcome.REJECTED
+            if status in (OrderStatus.CANCELED, OrderStatus.EXPIRED):
+                self.closed()
+                if cancellation and status is OrderStatus.CANCELED:
+                    return OrderOutcome.SUCCEEDED
+                return OrderOutcome(status.value)
+            if status not in (
+                OrderStatus.NEW, OrderStatus.PENDING_ACTIVATION, OrderStatus.WORKING,
+                OrderStatus.PARTIALLY_FILLED, OrderStatus.PENDING_CANCEL,
+            ):
+                raise RuntimeError(f"Unrecognized order status: {status!r}")
+            wait(poll_seconds)
+
+
+def build_order(instruction: OrderInstruction,
+                factory: Callable[[OrderInstruction, Journal], Order],
+                journal: Journal) -> Order:
+    """Construct a fresh order and verify its identity and journal."""
+    if journal is None or not journal.durable:
+        raise RuntimeError("Order construction requires a durable journal")
+    order = factory(instruction, journal)
+    if not isinstance(order, Order):
+        raise TypeError("Order factory must return an Order")
+    if order.journal is not journal or order.source_action is not instruction.action:
+        raise ValueError("Order factory returned mismatched journal or action")
+    if order.is_restored:
+        raise ValueError("Fresh order factory returned a restored order")
+    return order

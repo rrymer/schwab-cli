@@ -170,6 +170,12 @@ class ActionCompiler:
         )
 
     def compile(self, value: Any, *, path: str = "action") -> Action:
+        """Compile the definition and attach its registered runtime command."""
+        from tradeplans.execution.action import bind_action
+
+        return bind_action(self._compile(value, path=path))
+
+    def _compile(self, value: Any, *, path: str) -> Action:
         data = _mapping(value, path)
         verb = _text(data.get("action"), f"{path}.action").upper()
 

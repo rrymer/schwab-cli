@@ -4,7 +4,8 @@ import unittest
 from unittest.mock import Mock, patch
 
 from tradeplans.execution import StrategyRunner
-from tradeplans.strategy.core import Advance, Cancel, CancelScope, Log, Repeat
+from tradeplans.execution.action import bind_action
+from tradeplans.strategy.core import Advance, Cancel, CancelScope, Repeat, RunOutcome, OrderOutcome
 from tradeplans.strategy.loader import YamlDocumentLoader
 from tradeplans.strategy.monitor import PlanConditionError, observe_step
 
@@ -120,59 +121,73 @@ class StrategyRunnerTests(unittest.TestCase):
         runner.update({"spy.close": 550})
         self.assertEqual([a.message for a in runner.actions], ["first", "next"])
 
-    def test_log_action_uses_process_log(self):
-        runner = StrategyRunner(self.strategy)
-        with patch.object(runner, "process_log") as process_log, patch.object(
-            runner, "process_order"
-        ) as process_order:
-            self.assertFalse(runner.update({"spy.close": 550}))
-            process_log.assert_called_once()
-            self.assertIsInstance(process_log.call_args.args[0], Log)
-            process_order.assert_not_called()
+    def test_log_action_uses_injected_sink(self):
+        sink = Mock()
+        executor = Mock()
+        runner = StrategyRunner(self.strategy, log_sink=sink, order_executor=executor)
+        self.assertFalse(runner.update({"spy.close": 550}))
+        sink.assert_called_once_with("first")
+        executor.assert_not_called()
 
-    def test_process_log_emits_message(self):
+    def test_action_log_emits_message(self):
         runner = StrategyRunner(self.strategy)
-        with self.assertLogs("tradeplans.execution.runner", level="INFO") as logs:
+        with self.assertLogs("tradeplans.execution.action", level="INFO") as logs:
             runner.update({"spy.close": 550})
-        self.assertEqual(logs.output, ["INFO:tradeplans.execution.runner:demo_runner: first"])
+        self.assertEqual(logs.output, ["INFO:tradeplans.execution.action:first"])
 
-    def test_trade_action_dispatches_to_process_order(self):
+    def test_trade_action_dispatches_to_executor(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
             '- {action: LOG, message: "first"}',
-            '- {action: BUY, target: shares, sizing: 1, '
-            'order: {type: MARKET, tif: DAY}}',
+            '- {action: BUY, target: shares, sizing: 1, order: {type: MARKET, tif: DAY}}',
         ))
-        runner = StrategyRunner(plan)
-        with patch.object(runner, "process_order") as process_order, patch.object(
-            runner, "process_log"
-        ) as process_log:
-            runner.update({"spy.close": 550})
-            process_order.assert_called_once()
-            self.assertEqual(process_order.call_args.args[0].verb, "BUY")
-            process_log.assert_not_called()
+        executor = Mock(return_value=OrderOutcome.SUCCEEDED)
+        sink = Mock()
+        runner = StrategyRunner(plan, order_executor=executor, log_sink=sink)
+        runner.update({"spy.close": 550})
+        executor.assert_called_once()
+        self.assertEqual(executor.call_args.args[0].action.verb, "BUY")
+        sink.assert_not_called()
 
-    def test_default_process_order_fails_closed(self):
+    def test_default_execution_fails_closed(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
             '- {action: LOG, message: "first"}',
-            '- {action: BUY, target: shares, sizing: 1, '
-            'order: {type: MARKET, tif: DAY}}',
+            '- {action: BUY, target: shares, sizing: 1, order: {type: MARKET, tif: DAY}}',
         ))
         runner = StrategyRunner(plan)
-        with self.assertRaisesRegex(NotImplementedError, "SQLite reservations"):
+        with self.assertRaisesRegex(RuntimeError, "execution journal"):
             runner.update({"spy.close": 550})
+        self.assertTrue(runner.suspended)
         self.assertEqual(runner.active_step_key, "enter")
 
-    def test_cancel_uses_order_management_not_log(self):
-        runner = StrategyRunner(self.strategy)
-        action = Cancel(target="shares", scope=CancelScope.PLAN_POSITION)
-        with patch.object(runner, "process_order") as process_order:
-            runner.act(action)
-            process_order.assert_called_once_with(action)
+    def test_cancel_uses_order_executor_not_log(self):
+        executor = Mock(return_value=OrderOutcome.SUCCEEDED)
+        sink = Mock()
+        runner = StrategyRunner(self.strategy, order_executor=executor, log_sink=sink)
+        action = bind_action(Cancel(target="shares", scope=CancelScope.PLAN_POSITION))
+        runner.act(action)
+        self.assertIs(executor.call_args.args[0].action, action)
+        sink.assert_not_called()
 
-    def test_unknown_action_fails_closed(self):
+    def test_unbound_action_fails_closed(self):
         runner = StrategyRunner(self.strategy)
-        with self.assertRaisesRegex(TypeError, "Unsupported strategy action"):
+        with self.assertRaisesRegex(NotImplementedError, "act is not implemented"):
             runner.act(Advance())
+        self.assertTrue(runner.suspended)
+
+    def test_invalid_action_outcome_suspends(self):
+        action = self.strategy.entry.rules[0].actions[0]
+        object.__setattr__(action, "act", Mock(return_value=None))
+        runner = StrategyRunner(self.strategy)
+        with self.assertRaisesRegex(TypeError, "ActionOutcome"):
+            runner.update({"spy.close": 550})
+        self.assertTrue(runner.suspended)
+
+    def test_unresolved_outcome_suspends(self):
+        action = self.strategy.entry.rules[0].actions[0]
+        object.__setattr__(action, "act", Mock(return_value=RunOutcome.UNRESOLVED))
+        runner = StrategyRunner(self.strategy)
+        runner.update({"spy.close": 550})
+        self.assertTrue(runner.suspended)
 
     def test_no_matching_rule_does_not_act(self):
         runner = StrategyRunner(self.strategy)
@@ -246,24 +261,17 @@ class StrategyRunnerTests(unittest.TestCase):
         self.assertTrue(runner.update({}))
         self.assertEqual(runner.active_step_key, "done")
 
-    def test_advance_calls_dedicated_method_not_act(self):
+    def test_advance_outcome_controls_transition(self):
         plan = YamlDocumentLoader().load(PLAN.replace(
-            '- {action: LOG, message: "first"}',
-            '- {action: ADVANCE}',
+            '- {action: LOG, message: "first"}', '- {action: ADVANCE}',
         ))
-        class TrackingRunner(RecordingRunner):
-            def __init__(self, strategy):
-                super().__init__(strategy)
-                self.advances = 0
-
-            def advance_step(self):
-                self.advances += 1
-
-        runner = TrackingRunner(plan)
+        runner = StrategyRunner(plan)
+        action = plan.entry.rules[0].actions[0]
+        implementation = Mock(wraps=action.act)
+        object.__setattr__(action, "act", implementation)
         runner.update({"spy.close": 550})
-        self.assertEqual(runner.advances, 1)
-        self.assertEqual(runner.actions, [])
-        self.assertEqual(runner.active_step_key, "enter")
+        implementation.assert_called_once()
+        self.assertEqual(runner.active_step_key, "done")
 
     def test_advance_step_directly_uses_current_destination(self):
         runner = StrategyRunner(self.strategy)

@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from tradeplans.execution import Journal, StrategyRunner
+from tradeplans.execution.action import bind_action
 from tradeplans.strategy.core import Cancel, Order, OrderStatus, OrderOutcome
 from tradeplans.strategy.loader import YamlDocumentLoader
 
@@ -81,17 +82,18 @@ class OrderProcessingTests(unittest.TestCase):
         self.strategy = YamlDocumentLoader().load(PLAN)
         self.action = self.strategy.entry.rules[0].actions[0]
 
-    def runner(self, order):
-        order._action = self.action
+    def runner(self, order, action=None):
+        order._action = self.action if action is None else action
         runner = StrategyRunner(self.strategy, order_factory=lambda _, journal: order,
                                 journal=order.journal)
-        runner.wait = lambda: order.events.append("wait")
+        execute = order.execute
+        order.execute = lambda **kwargs: execute(**kwargs, wait=lambda _: order.events.append("wait"))
         return runner
 
     def test_reservation_precedes_broker_and_full_fill(self):
         order = FakeOrder(["WORKING", "FILLED"])
         runner = self.runner(order)
-        self.assertIs(runner.process_order(self.action), OrderOutcome.SUCCEEDED)
+        self.assertIs(runner.act(self.action), OrderOutcome.SUCCEEDED)
         self.assertEqual(order.events, [
             "reserve", "submit",
             "get_status", ("record", OrderStatus.WORKING), "wait",
@@ -101,31 +103,31 @@ class OrderProcessingTests(unittest.TestCase):
 
     def test_partial_fill_is_observed_before_complete_fill(self):
         order = FakeOrder(["PARTIALLY_FILLED", "FILLED"])
-        self.assertIs(self.runner(order).process_order(self.action), OrderOutcome.SUCCEEDED)
+        self.assertIs(self.runner(order).act(self.action), OrderOutcome.SUCCEEDED)
         self.assertIn(("record", OrderStatus.PARTIALLY_FILLED), order.events)
         self.assertEqual(order.events[-1], "filled")
 
     def test_rejected_order_returns_outcome(self):
         order = FakeOrder(["REJECTED"])
         runner = self.runner(order)
-        self.assertIs(runner.process_order(self.action), OrderOutcome.REJECTED)
+        self.assertIs(runner.act(self.action), OrderOutcome.REJECTED)
         self.assertEqual(order.events[-1], "rejected")
-        self.assertFalse(runner.suspended)
+        self.assertTrue(runner.suspended)
 
     def test_cancelled_or_expired_does_not_count_as_filled(self):
         for status in ("CANCELED", "EXPIRED"):
             with self.subTest(status=status):
                 order = FakeOrder([status])
                 runner = self.runner(order)
-                self.assertIs(runner.process_order(self.action), OrderOutcome(status))
+                self.assertIs(runner.act(self.action), OrderOutcome(status))
                 self.assertEqual(order.events[-1], "closed")
-                self.assertFalse(runner.suspended)
+                self.assertTrue(runner.suspended)
 
     def test_cancel_action_succeeds_only_on_confirmed_canceled_status(self):
         action = Cancel(target="shares")
         order = FakeOrder(["PENDING_CANCEL", "CANCELED"])
-        runner = self.runner(order)
-        self.assertIs(runner.process_order(action), OrderOutcome.SUCCEEDED)
+        runner = self.runner(order, action)
+        self.assertIs(runner.act(bind_action(action)), OrderOutcome.SUCCEEDED)
         self.assertEqual(order.events, [
             "reserve", "submit",
             "get_status", ("record", OrderStatus.PENDING_CANCEL), "wait",
@@ -138,15 +140,15 @@ class OrderProcessingTests(unittest.TestCase):
         for status, final_event in (("FILLED", "filled"), ("EXPIRED", "closed")):
             with self.subTest(status=status):
                 order = FakeOrder([status])
-                runner = self.runner(order)
-                self.assertIs(runner.process_order(action), OrderOutcome.ALREADY_FILLED if status == "FILLED" else OrderOutcome.EXPIRED)
+                runner = self.runner(order, action)
+                self.assertIs(runner.act(bind_action(action)), OrderOutcome.ALREADY_FILLED if status == "FILLED" else OrderOutcome.EXPIRED)
                 self.assertEqual(order.events[-1], final_event)
-                self.assertFalse(runner.suspended)
+                self.assertTrue(runner.suspended)
 
     def test_cancel_rejection_is_not_success(self):
         action = Cancel(target="shares")
         order = FakeOrder(["REJECTED"])
-        self.assertIs(self.runner(order).process_order(action), OrderOutcome.REJECTED)
+        self.assertIs(self.runner(order, action).act(bind_action(action)), OrderOutcome.REJECTED)
         self.assertEqual(order.events[-1], "rejected")
 
     def test_failure_policy_controls_remaining_actions(self):
@@ -181,10 +183,10 @@ class OrderProcessingTests(unittest.TestCase):
         order = FakeOrder([], fail_submit=True)
         runner = self.runner(order)
         with self.assertRaisesRegex(TimeoutError, "ambiguous"):
-            runner.process_order(self.action)
+            runner.act(self.action)
         self.assertEqual(order.events, ["reserve", "submit"])
         self.assertTrue(runner.suspended)
-        self.assertIn("Unresolved BUY", runner.suspend_reason)
+        self.assertIn("BUY failed", runner.suspend_reason)
         with self.assertRaisesRegex(RuntimeError, "Strategy suspended"):
             runner.update({})
         self.assertEqual(order.events, ["reserve", "submit"])
@@ -193,7 +195,7 @@ class OrderProcessingTests(unittest.TestCase):
         order = FakeOrder(["INDETERMINATE"])
         runner = self.runner(order)
         with self.assertRaisesRegex(ValueError, "INDETERMINATE"):
-            runner.process_order(self.action)
+            runner.act(self.action)
         self.assertTrue(runner.suspended)
         self.assertEqual(order.events, [
             "reserve", "submit", "get_status",
@@ -203,20 +205,20 @@ class OrderProcessingTests(unittest.TestCase):
         order = FakeOrder([])
         runner = self.runner(order)
         with self.assertRaises(StopIteration):
-            runner.process_order(self.action)
+            runner.act(self.action)
         self.assertTrue(runner.suspended)
 
     def test_reservation_failure_prevents_submission(self):
         order = FakeOrder([], fail_reserve=True)
         runner = self.runner(order)
         with self.assertRaisesRegex(OSError, "SQLite commit failed"):
-            runner.process_order(self.action)
+            runner.act(self.action)
         self.assertEqual(order.events, ["reserve"])
 
     def test_without_factory_order_submission_is_unavailable(self):
         runner = StrategyRunner(self.strategy)
-        with self.assertRaisesRegex(NotImplementedError, "SQLite reservations"):
-            runner.process_order(self.action)
+        with self.assertRaisesRegex(RuntimeError, "execution journal"):
+            runner.act(self.action)
 
 
 if __name__ == "__main__":

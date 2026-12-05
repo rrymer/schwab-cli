@@ -75,9 +75,9 @@ class LegParameterTests(TestCase):
         self.assertTrue(observe_step(plan, fake).triggered)
         runner = StrategyRunner(plan)
         runner._context = fake
-        request = runner.resolve_instruction(plan.entry.rules[0].actions[0])
-        self.assertEqual(request.quantity, 4)
-        self.assertEqual(request.limit_price, Decimal("2"))
+        request = runner.resolve_arguments(plan.entry.rules[0].actions[0])
+        self.assertEqual(request.values["quantity"], 4)
+        self.assertEqual(request.values["limit_price"], Decimal("2"))
         with patch("tradeplans.brokers.schwab.api.get_positions") as positions, patch(
                 "tradeplans.brokers.schwab.quotes.get_quotes") as quotes:
             snapshot = schwab_snapshot(plan, simulated_positions={})

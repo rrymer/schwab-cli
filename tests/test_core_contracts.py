@@ -45,8 +45,7 @@ class CoreContractTests(unittest.TestCase):
         assert Advance().verb == "ADVANCE"
         with self.assertRaises(TypeError):
             Advance(repeat=Repeat.ONCE)
-        with self.assertRaises(TypeError):
-            Advance(name="go")
+        self.assertEqual(Advance(name="go").name, "go")
 
 
     def test_one_active_step_uses_resolved_entry_and_rejects_bad_destinations(self):

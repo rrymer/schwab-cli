@@ -63,25 +63,25 @@ class DurableRuleTests(unittest.TestCase):
             runner.update({"spy.close": 30})
         with self.session() as journal:
             runner = self.runner(journal)
-            with patch.object(runner, "process_log") as log:
+            with patch.object(runner, "log_sink", Mock()) as log:
                 runner.update({"spy.close": 30})
                 log.assert_not_called()
                 runner.update({"spy.close": 5})
             self.assertEqual(journal.recover("instance").rearmed_rules, (("enter", 1),))
         with self.session() as journal:
             runner = self.runner(journal)
-            with patch.object(runner, "process_log") as log:
+            with patch.object(runner, "log_sink", Mock()) as log:
                 runner.update({"spy.close": 30})
                 runner.update({"spy.close": 30})
             log.assert_called_once()
-            self.assertEqual(log.call_args.args[0].message, "edge")
+            self.assertEqual(log.call_args.args[0], "edge")
             self.assertEqual(journal.recover("instance").rearmed_rules, ())
 
     def test_incomplete_sequence_blocks_restart(self):
         with self.session() as journal:
             journal.activate("enter")
             runner = self.runner(journal)
-            with patch.object(runner, "process_log", side_effect=KeyboardInterrupt):
+            with patch.object(runner, "log_sink", Mock(side_effect=KeyboardInterrupt)):
                 with self.assertRaises(KeyboardInterrupt):
                     runner.update({"spy.close": 30})
             self.assertTrue(runner.suspended)
@@ -95,7 +95,7 @@ class DurableRuleTests(unittest.TestCase):
             journal.activate("enter")
             runner = self.runner(journal)
             with (patch.object(journal, "append", side_effect=OSError("disk failure")),
-                  patch.object(runner, "process_log") as log):
+                  patch.object(runner, "log_sink", Mock()) as log):
                 with self.assertRaises(OSError):
                     runner.update({"spy.close": 30})
             log.assert_not_called()

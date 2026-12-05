@@ -111,8 +111,9 @@ class JournalTests(unittest.TestCase):
         factory = Mock()
         runner = StrategyRunner(self.strategy, journal=StdoutJournal(stream), order_factory=factory)
         action = Buy(target="shares", sizing=1, order=OrderSpec(OrderKind.MARKET, TimeInForce.DAY))
-        with self.assertRaisesRegex(RuntimeError, "Diagnostic journal cannot authorize"):
-            runner.process_order(action)
+        from tradeplans.execution.action import bind_action
+        with self.assertRaisesRegex(RuntimeError, "durable journal"):
+            runner.act(bind_action(action))
         factory.assert_not_called()
         self.assertEqual(stream.getvalue(), "")
 
