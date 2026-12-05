@@ -133,6 +133,7 @@ class StrategyRunner:
         log_sink: Callable[[str], None] | None = None,
         poll_seconds: float = 5.0,
         rule_recovery=None,
+        shutdown_requested: Callable[[], bool] | None = None,
     ) -> None:
         if not isinstance(strategy, Strategy):
             raise TypeError("strategy must be a Strategy")
@@ -158,6 +159,7 @@ class StrategyRunner:
             raise ValueError("Non-live executor cannot share a durable order runtime")
         self.order_executor = order_executor
         self.log_sink = log_sink
+        self.shutdown_requested = shutdown_requested
         if type(poll_seconds) not in (int, float) or not 0 < poll_seconds <= 3600:
             raise ValueError("poll_seconds must be between 0 and 3600")
         self.poll_seconds = float(poll_seconds)
@@ -307,6 +309,8 @@ class StrategyRunner:
             outcome = action.act(self.resolve_arguments(action))
             if not isinstance(outcome, ActionOutcome):
                 raise TypeError("Action.act must return an ActionOutcome")
+            if outcome is OrderOutcome.SHUTDOWN:
+                return outcome  # Intentional stop, not a failed or completed action.
             if outcome is RunOutcome.UNRESOLVED:
                 self.suspend(f"{action.verb}: unresolved execution")
             elif outcome is RunOutcome.ADVANCE:
@@ -371,7 +375,7 @@ class StrategyRunner:
             journal=self.journal, order_factory=self.order_factory, order_builder=self.order_builder,
             adopter=self.adopter, identity=identity, restored_order=self.active_order,
             poll_seconds=self.poll_seconds, order_executor=self.order_executor,
-            log_sink=self.log_sink,
+            log_sink=self.log_sink, shutdown_requested=self.shutdown_requested,
         )
 
     def suspend(self, reason: str) -> None:
@@ -404,6 +408,10 @@ class StrategyRunner:
         self._record(EventKind.STEP_ADVANCED, data={"destination": destination})
         self.active_step_key = destination
 
+    def stopping(self) -> bool:
+        """Read the cooperative stop request without changing execution state."""
+        return self.shutdown_requested is not None and self.shutdown_requested()
+
     def update(self, context: Mapping[str, Any] | None = None) -> bool:
         """Coordinate one sequential execution pass.
 
@@ -421,6 +429,8 @@ class StrategyRunner:
         if self.suspended:
             raise RuntimeError(f"Strategy suspended: {self.suspend_reason}")
         self._ensure_execution_identity()
+        if self.stopping():
+            return True
         step = self.get_step()
         if self.active_order is not None:
             return self._update_recovered_order()
@@ -437,6 +447,8 @@ class StrategyRunner:
 
             self._context = {**self._context, **self.strategy.parameter_context()}
             rule = self.evaluate_rules(step)
+            if self.stopping():
+                return True
             if rule is not None:
                 # Consume the whole rule before the first action; an interrupted
                 # sequence must not be replayed blindly on the next update.
@@ -449,8 +461,12 @@ class StrategyRunner:
                 self.active_rule = rule
                 actions = self.get_actions(rule)
                 for action in actions:
+                    if self.stopping():
+                        return True
                     self.active_action = action
-                    self.act(action)
+                    outcome = self.act(action)
+                    if outcome is OrderOutcome.SHUTDOWN:
+                        return True
                     if self.suspended:
                         break
                 if not self.suspended:
@@ -466,7 +482,7 @@ class StrategyRunner:
         finally:
             self._context = None
         # An ADVANCE to a terminal step is observed on the next update().
-        return False
+        return self.stopping()
 
     def _update_recovered_order(self) -> bool:
         """Coordinate recovery of an existing linked order commitment.
@@ -487,7 +503,9 @@ class StrategyRunner:
         index = next(i for i, item in enumerate(rule.actions) if item is action)
         try:
             # act applies the pinned action's failure policy.
-            self.act(action)
+            outcome = self.act(action)
+            if outcome is OrderOutcome.SHUTDOWN:
+                return True
             if self.suspended:
                 return False
             self.active_order = None
@@ -497,6 +515,8 @@ class StrategyRunner:
                 self.suspend("Recovered order resolved; remaining rule actions require operator review")
                 return False
             if remaining:
+                # The only allowed continuation is local ADVANCE; finish it
+                # to close the recovered rule without any new broker effect.
                 self.active_action = remaining[0]
                 self.act(remaining[0])
                 if self.suspended:

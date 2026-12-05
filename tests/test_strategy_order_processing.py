@@ -93,6 +93,42 @@ class OrderProcessingTests(unittest.TestCase):
         order.execute = lambda **kwargs: execute(**kwargs, wait=lambda _: order.events.append("wait"))
         return runner
 
+    def test_shutdown_during_reservation_finishes_submit_before_stopping(self):
+        order = FakeOrder([])
+        order._action = self.action
+        requested = False
+        reserve = order.reserve
+
+        def reserve_and_request():
+            nonlocal requested
+            reserve()
+            requested = True
+
+        order.reserve = reserve_and_request
+        self.assertIs(order.execute(shutdown_requested=lambda: requested), OrderOutcome.SHUTDOWN)
+        self.assertEqual(order.events, ["reserve", "submit"])
+
+    def test_shutdown_before_reservation_prevents_submission(self):
+        order = FakeOrder([])
+        order._action = self.action
+        self.assertIs(order.execute(shutdown_requested=lambda: True), OrderOutcome.SHUTDOWN)
+        self.assertEqual(order.events, [])
+
+    def test_shutdown_during_poll_preserves_observation(self):
+        order = FakeOrder(["WORKING"])
+        order._action = self.action
+        requested = False
+        record = order.record_status
+
+        def record_and_request(status):
+            nonlocal requested
+            record(status)
+            requested = True
+
+        order.record_status = record_and_request
+        self.assertIs(order.execute(shutdown_requested=lambda: requested), OrderOutcome.SHUTDOWN)
+        self.assertEqual(order.events, ["reserve", "submit", "get_status", ("record", OrderStatus.WORKING)])
+
     def test_reservation_precedes_broker_and_full_fill(self):
         order = FakeOrder(["WORKING", "FILLED"])
         runner = self.runner(order)

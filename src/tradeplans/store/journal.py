@@ -423,6 +423,10 @@ class SQLiteJournal(ReservationJournal):
                     self._rule_state(db).apply(event.kind, event.step_key, event.data)
                 except ValueError as exc:
                     raise JournalError(str(exc)) from exc
+            elif event.kind in (EventKind.RUN_SHUTDOWN_REQUESTED, EventKind.RUN_SHUTDOWN_COMPLETED):
+                # Operator shutdown is observational, not suspension or resolution.
+                if event.step_key != instance["active_step_key"]:
+                    raise JournalError("Shutdown event belongs to inactive step")
             elif event.kind is EventKind.RUN_SUSPENDED:
                 db.execute("UPDATE strategy_instance SET suspended=1 WHERE instance_id=?", (self.instance_id,))
             elif event.kind is EventKind.STEP_ADVANCED:

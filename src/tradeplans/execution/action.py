@@ -63,6 +63,7 @@ class ActionArguments:
     identity: ExecutionContext | None = None
     restored_order: Order | None = None
     poll_seconds: float = 5.0
+    shutdown_requested: Callable[[], bool] | None = None
     order_executor: Callable[[OrderInstruction], OrderOutcome] | None = None
     log_sink: Callable[[str], None] | None = None
 
@@ -126,17 +127,21 @@ def execute_instruction(instruction: OrderInstruction, arguments: ActionArgument
             return arguments.order_builder(request, journal, arguments.identity)
     if factory is None:
         raise RuntimeError("No order factory configured")
-    return build_order(instruction, factory, arguments.journal).execute(
-        poll_seconds=arguments.poll_seconds
-    )
+    options = {"poll_seconds": arguments.poll_seconds}
+    if arguments.shutdown_requested is not None:
+        options["shutdown_requested"] = arguments.shutdown_requested
+    return build_order(instruction, factory, arguments.journal).execute(**options)
 
 
 def _execute_restored(action: Action, order: Order, journal: Journal,
-                      poll_seconds: float) -> OrderOutcome:
+                      poll_seconds: float, shutdown_requested=None) -> OrderOutcome:
     """Resume only the pinned, already linked order; never rebuild it."""
     if not order.is_restored or order.source_action is not action or order.journal is not journal:
         raise ValueError("Restored order does not match action and journal")
-    return order.execute(poll_seconds=poll_seconds)
+    options = {"poll_seconds": poll_seconds}
+    if shutdown_requested is not None:
+        options["shutdown_requested"] = shutdown_requested
+    return order.execute(**options)
 
 
 def trade(self: Trade, arguments: ActionArguments) -> ActionOutcome:
@@ -145,7 +150,8 @@ def trade(self: Trade, arguments: ActionArguments) -> ActionOutcome:
     if journal is None and arguments.order_executor is None:
         raise RuntimeError("Trade requires an execution journal")
     if arguments.restored_order is not None:
-        return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds)
+        return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds,
+                                 arguments.shutdown_requested)
     position = arguments.positions.get(self.target)
     if position is None:
         raise ValueError("Undeclared order target")
@@ -178,7 +184,8 @@ def cancel(self: Cancel, arguments: ActionArguments) -> ActionOutcome:
     if journal is None and arguments.order_executor is None:
         raise RuntimeError("CANCEL requires an execution journal")
     if arguments.restored_order is not None:
-        return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds)
+        return _execute_restored(self, arguments.restored_order, journal, arguments.poll_seconds,
+                                 arguments.shutdown_requested)
     position = arguments.positions.get(self.target)
     if position is None:
         raise ValueError("Undeclared order target")

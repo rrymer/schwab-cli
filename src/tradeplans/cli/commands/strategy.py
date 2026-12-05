@@ -154,6 +154,8 @@ def run_live(args):
     from tradeplans.brokers.schwab.order import SchwabOrder
     from tradeplans.brokers.schwab.transport import SchwabHTTPTransport
     from tradeplans.strategy.core import Trade, Close, Cancel, Repeat, OnFailure
+    from tradeplans.execution.state import EventKind
+    import signal
 
     if args.dashboard or args.journal or args.data is not None or args.data_file is not None or args.pretty is not None:
         raise CommandError("Durable mode does not support dashboard or synthetic journal options")
@@ -171,6 +173,8 @@ def run_live(args):
     digest = sha256(source).hexdigest()
     instance = resolve_instance_id(args.resume) if args.resume else str(uuid4())
     account = account_numbers()
+    requested = False
+    shutdown_summary = None
     try:
         with SQLiteJournal(instance, digest, account) as journal:
             service = AccountAdopter(plan, journal, account)
@@ -200,9 +204,46 @@ def run_live(args):
                                   "owned": {alias: journal.owned_legs(alias).get(key, 0)
                                             for alias, key in service.keys.items()}}), flush=True)
                 return done or args.once or runner.get_step().is_terminal
-            TaskGroup([Task(update, args.interval)]).run()
+            def request_shutdown(signum, frame):
+                # No I/O, cancellation, exception or journal call from the
+                # signal handler. Repeated signals remain cooperative.
+                nonlocal requested
+                requested = True
+
+            def stopping():
+                return requested
+
+            runner.shutdown_requested = stopping
+            previous = {}
+            try:
+                for signum in (signal.SIGINT, signal.SIGTERM):
+                    previous[signum] = signal.signal(signum, request_shutdown)
+                TaskGroup([Task(update, args.interval)], shutdown_requested=stopping).run()
+                if requested:
+                    # Read the authoritative persisted state only after the
+                    # order/runner has returned from its critical section.
+                    recovered = journal.recover(instance)
+                    pending = recovered.pending_order
+                    shutdown_summary = {
+                        "instance_id": instance,
+                        "step": runner.active_step_key,
+                        "incomplete_rule": recovered.incomplete_rule,
+                        "pending_order_id": pending.order_id if pending else None,
+                        "unresolved_invocations": list(recovered.unresolved_invocations),
+                    }
+                    runner._record(EventKind.RUN_SHUTDOWN_REQUESTED, data=shutdown_summary)
+                    runner._record(EventKind.RUN_SHUTDOWN_COMPLETED, data=shutdown_summary)
+            finally:
+                for signum, handler in previous.items():
+                    signal.signal(signum, handler)
     except (JournalError, StartupReconciliationError, NotImplementedError, RuntimeError) as exc:
         raise CommandError(str(exc)) from exc
+    if shutdown_summary is not None:
+        print("Shutdown complete; journal committed and execution lock released. "
+              "No orders canceled or positions liquidated.", flush=True)
+        print(json.dumps(shutdown_summary), flush=True)
+        if shutdown_summary["unresolved_invocations"] or shutdown_summary["incomplete_rule"] is not None:
+            print("Resume requires reconciliation/operator review.", flush=True)
     return 0
 
 
