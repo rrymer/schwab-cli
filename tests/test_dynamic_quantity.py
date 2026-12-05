@@ -22,7 +22,7 @@ class DynamicQuantityTests(TestCase):
             with self.subTest(owned=owned):
                 self.runner._context = {"positions.shares.quantity": owned, "spy.bid": 500,
                                         "parameters.target_quantity": 999}
-                self.assertEqual(self.runner.resolve_instruction(self.action).quantity, 4-owned)
+                self.assertEqual(self.runner.resolve_arguments(self.action).values["quantity"], 4-owned)
 
     def test_zero_negative_fractional_boolean_missing_quantity(self):
         for value in (0, -1, 1.5, True, float("inf"), float("nan"), None):
@@ -30,7 +30,7 @@ class DynamicQuantityTests(TestCase):
                 self.runner._context = {"spy.bid": 500, "positions.shares.quantity": value}
                 action = replace(self.action, sizing=Reference("positions.shares.quantity"))
                 with self.assertRaises(PlanConditionError):
-                    self.runner.resolve_instruction(action)
+                    self.runner.resolve_arguments(action)
 
     def test_unknown_action_reference_rejected(self):
         with self.assertRaises(ValueError):
