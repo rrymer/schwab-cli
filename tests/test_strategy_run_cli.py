@@ -141,7 +141,7 @@ class StrategyRunTests(unittest.TestCase):
                     resolve.assert_called_once_with(name)
                     transport.assert_not_called()
 
-    def test_diagnostic_option_adoption_reads_account_without_claiming(self):
+    def test_diagnostic_option_adoption_is_transient(self):
         from datetime import datetime, timezone
         from decimal import Decimal
         from tradeplans.strategy.contracts import Option, Equity
@@ -168,13 +168,17 @@ class StrategyRunTests(unittest.TestCase):
             with (patch("tradeplans.conf.ensure_config_file"),
                   patch("tradeplans.brokers.schwab.contracts.resolve_option", return_value=contract),
                   patch("tradeplans.brokers.schwab.api.get_positions", return_value=holdings),
+                  patch("tradeplans.brokers.schwab.api.account_numbers", return_value="account"),
+                  patch("tradeplans.brokers.schwab.api.get_account_orders", return_value=[]),
                   patch("tradeplans.store.database.connect") as connect,
                   patch("tradeplans.brokers.schwab.transport.SchwabHTTPTransport") as transport,
                   redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as errors):
-                self.assertEqual(main(["strategy", "run", str(path), "--once"]), 1)
+                self.assertEqual(main(["strategy", "run", str(path), "--once"]), 0)
             self.assertIn('"kind": "RULE_INVOKED"', out.getvalue())
-            self.assertNotIn('"kind": "POSITION_ADOPTED"', out.getvalue())
-            self.assertNotIn('"kind": "RULE_COMPLETED"', out.getvalue())
-            self.assertIn("no ownership recorded", errors.getvalue())
+            self.assertIn('"kind": "POSITION_ADOPTED"', out.getvalue())
+            self.assertIn('"durable": false', out.getvalue())
+            self.assertIn('"kind": "RULE_COMPLETED"', out.getvalue())
+            self.assertIn('"step": "done"', out.getvalue())
+            self.assertEqual(errors.getvalue(), "")
             connect.assert_not_called()
             transport.assert_not_called()

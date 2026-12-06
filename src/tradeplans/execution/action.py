@@ -102,10 +102,8 @@ def adopt(self: Adopt, arguments: ActionArguments) -> ActionOutcome:
     """Delegate resolved adoption to the explicitly supplied ownership service."""
     journal, adopter, identity = arguments.journal, arguments.adopter, arguments.identity
     quantity = arguments.values.get("quantity")
-    if journal is None or not journal.durable:
-        raise RuntimeError("ADOPT requires --submit; no ownership recorded")
-    if adopter is None or identity is None:
-        raise RuntimeError("ADOPT requires explicit durable adoption mode")
+    if journal is None or adopter is None or identity is None:
+        raise RuntimeError("ADOPT requires an explicit adoption service and execution identity")
     if type(quantity) is not int or not 0 < quantity < 2**63:
         raise ValueError("ADOPT requires a resolved positive integral int64")
     adopter.adopt(self, identity.step_key, identity.action_path,

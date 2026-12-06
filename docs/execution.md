@@ -533,7 +533,7 @@ the loop. HTTP remains synchronous.
 
 ### Diagnostic strategy run
 
-`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations use read-only account/quote snapshots and zero attributed holdings for a fresh diagnostic instance. ADOPT stops explicitly without claiming ownership; single long standard equity option and equity account quantities are supported. Explicit `--submit` selects the separate durable live execution path. A diagnostic runner may display the account dashboard using `--dashboard`. Pending-order CLI recovery and nonblocking order continuation remain outstanding.
+`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations use read-only account/quote snapshots and zero attributed holdings for a fresh diagnostic instance. ADOPT establishes transient hypothetical ownership without a durable claim; single long standard equity option and equity account quantities are supported. Explicit `--submit` selects the separate durable live execution path. A diagnostic runner may display the account dashboard using `--dashboard`. Pending-order CLI recovery and nonblocking order continuation remain outstanding.
 
 ### Dry run and journal inspection
 
@@ -580,3 +580,5 @@ At the safe boundary the live CLI records RUN_SHUTDOWN_REQUESTED and RUN_SHUTDOW
 
 
 Diagnostic stdout journals default to indented JSON; use `--jsonl` for compact event output. Rule lifecycle events identify the rule in `data` (index, authored ID and name) and have no action path. Action-caused step advances and suspensions carry their invocation identity; activation and whole-rule events do not invent an action identity.
+
+Diagnostic ADOPT uses the same account holdings and conflicting working-order checks as live adoption. Its attribution is in memory, published as a non-durable POSITION_ADOPTED event, and lost on exit. It does not inspect or reserve durable claims belonging to other instances, so success is not proof that live adoption will be authorized. The next observation reflects the transient quantity. Broker writes remain blocked.

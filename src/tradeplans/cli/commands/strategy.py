@@ -51,7 +51,10 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
         runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"simulated": True, "plan": plan.id})
         print("DRY RUN: immediate synthetic fills; starts flat, no live orders or database journal.", file=sys.stderr)
         def simulate_update():
-            finished = runner.update()
+            try:
+                finished = runner.update()
+            except RuntimeError as exc:
+                raise CommandError(str(exc)) from exc
             if runner.suspended:
                 raise CommandError(runner.suspend_reason)
             if finished or runner.get_step().is_terminal or args.once:
@@ -68,22 +71,41 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
     plan = get_loader(args.path, resolver=ContractResolver(resolve_option)).load()
     from tradeplans.monitoring.strategy import schwab_snapshot
     from tradeplans.execution.state import StdoutJournal
+    from tradeplans.strategy.core import Adopt
+    journal = StdoutJournal(pretty=args.pretty if args.pretty is not None else True)
+    instance_id = str(uuid4())
+    definition_hash = sha256(Path(args.path).expanduser().read_bytes()).hexdigest()
+    adopter = None
+    if any(isinstance(action, Adopt) for step in plan.steps.values()
+           for rule in step.rules for action in rule.actions):
+        from tradeplans.brokers.schwab.api import account_numbers
+        from tradeplans.execution.adoption import AccountAdopter
+        try:
+            adopter = AccountAdopter(plan, journal, account_numbers(),
+                                     instance_id=instance_id, definition_hash=definition_hash)
+        except RuntimeError as exc:
+            raise CommandError(str(exc)) from exc
     runner = StrategyRunner(
         plan, poll_seconds=args.interval, order_executor=diagnostic_order,
-        journal=StdoutJournal(pretty=args.pretty if args.pretty is not None else True),
-        observations=lambda: schwab_snapshot(plan, simulated_positions={}, read_account_positions=True),
+        journal=journal, adopter=adopter,
+        observations=(adopter.snapshot if adopter is not None else
+                      lambda: schwab_snapshot(plan, simulated_positions={}, read_account_positions=True)),
         log_sink=lambda message: print(json.dumps({"mode": "diagnostic", "plan": plan.id,
             "action": "LOG", "message": message}), flush=True),
     )
     from tradeplans.execution.state import EventKind
-    runner.initialize_execution(instance_id=str(uuid4()),
-                                definition_hash=sha256(Path(args.path).expanduser().read_bytes()).hexdigest())
+    runner.initialize_execution(instance_id=instance_id, definition_hash=definition_hash)
     runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"diagnostic": True, "plan": plan.id})
     print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "
           "Account holdings are read-only; attributed strategy holdings start at zero.", flush=True)
 
     def update() -> bool:
-        finished = runner.update()
+        try:
+            finished = runner.update()
+        except RuntimeError as exc:
+            raise CommandError(str(exc)) from exc
+        if runner.suspended:
+            raise CommandError(runner.suspend_reason)
         print(json.dumps({"mode": "diagnostic", "plan": plan.id,
                           "step": runner.active_step_key,
                           "finished": finished}), flush=True)
