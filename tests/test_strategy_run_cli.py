@@ -41,8 +41,10 @@ class StrategyRunTests(unittest.TestCase):
             snapshot.assert_called_once()
             self.assertIn('"message": "hello"', out.getvalue())
             self.assertIn('"step": "done"', out.getvalue())
-            self.assertIn('"kind":"RULE_INVOKED"', out.getvalue())
-            self.assertIn('"kind":"RULE_COMPLETED"', out.getvalue())
+            self.assertIn('"kind": "RULE_INVOKED"', out.getvalue())
+            self.assertIn('"kind": "RULE_COMPLETED"', out.getvalue())
+            self.assertIn('\n  "action_path": "enter/rule[0]/action[1]"', out.getvalue())
+            self.assertIn('\n  "kind": "PLAN_VERSION_ACTIVATED"', out.getvalue())
 
     def test_trade_stops_without_submission(self):
         with TemporaryDirectory() as root:
@@ -170,9 +172,9 @@ class StrategyRunTests(unittest.TestCase):
                   patch("tradeplans.brokers.schwab.transport.SchwabHTTPTransport") as transport,
                   redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as errors):
                 self.assertEqual(main(["strategy", "run", str(path), "--once"]), 1)
-            self.assertIn('"kind":"RULE_INVOKED"', out.getvalue())
-            self.assertNotIn('"kind":"POSITION_ADOPTED"', out.getvalue())
-            self.assertNotIn('"kind":"RULE_COMPLETED"', out.getvalue())
+            self.assertIn('"kind": "RULE_INVOKED"', out.getvalue())
+            self.assertNotIn('"kind": "POSITION_ADOPTED"', out.getvalue())
+            self.assertNotIn('"kind": "RULE_COMPLETED"', out.getvalue())
             self.assertIn("no ownership recorded", errors.getvalue())
             connect.assert_not_called()
             transport.assert_not_called()

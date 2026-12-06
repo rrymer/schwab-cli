@@ -67,8 +67,10 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
     from tradeplans.strategy.resolver import ContractResolver
     plan = get_loader(args.path, resolver=ContractResolver(resolve_option)).load()
     from tradeplans.monitoring.strategy import schwab_snapshot
+    from tradeplans.execution.state import StdoutJournal
     runner = StrategyRunner(
         plan, poll_seconds=args.interval, order_executor=diagnostic_order,
+        journal=StdoutJournal(pretty=args.pretty if args.pretty is not None else True),
         observations=lambda: schwab_snapshot(plan, simulated_positions={}, read_account_positions=True),
         log_sink=lambda message: print(json.dumps({"mode": "diagnostic", "plan": plan.id,
             "action": "LOG", "message": message}), flush=True),

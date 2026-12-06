@@ -168,6 +168,21 @@ class JournalTests(unittest.TestCase):
         self.assertEqual([row["sequence"] for row in records], [1, 2])
         self.assertTrue(all(row["instance_id"] == runner.instance_id for row in records))
 
+    def test_advance_records_the_actual_action_identity(self):
+        source = PLAN.replace('{action: LOG, message: "hello"}', '{action: ADVANCE}')
+        strategy = YamlDocumentLoader().load(source)
+        stream = io.StringIO()
+        runner = StrategyRunner(strategy, journal=StdoutJournal(stream))
+        runner.update({})
+        records = [json.loads(line) for line in stream.getvalue().splitlines()]
+        invoked, advanced, completed = records
+        self.assertEqual(advanced["kind"], "STEP_ADVANCED")
+        self.assertEqual(advanced["action_path"], "start/rule[0]/action[0]")
+        self.assertTrue(advanced["invocation_id"])
+        self.assertIsNone(invoked["action_path"])
+        self.assertIsNone(completed["action_path"])
+        self.assertEqual(completed["step_key"], "start")
+
     def test_emit_calls_journal_exactly_once(self):
         e = event()
         committed = replace(e, sequence=1)

@@ -214,19 +214,22 @@ class StrategyRunner:
             self.initialize_execution(instance_id=str(uuid4()),
                                       definition_hash=sha256(repr(self.strategy).encode()).hexdigest())
 
-    def _record(self, kind, *, step_key=None, data=None):
+    def _record(self, kind, *, step_key=None, data=None, identity=None):
         """Append every run-state event through the configured journal."""
         self._ensure_execution_identity()
         self.emit_event(StrategyEvent(
             kind=kind, instance_id=self.instance_id,
             definition_hash=self.definition_hash,
             step_key=step_key or self.active_step_key, data=data or {},
+            action_path=identity.action_path if identity is not None else None,
+            invocation_id=identity.invocation_id if identity is not None else None,
         ))
 
     def _record_rule(self, kind, key, rule):
         """Record a rule transition using its pinned step and rule index."""
         self._record(kind, step_key=key[0],
-                     data={"rule_index": key[1], "repeat": rule.repeat.value})
+                     data={"rule_index": key[1], "repeat": rule.repeat.value,
+                           "rule_id": rule.id, "rule_name": rule.name})
 
 
     def emit_event(self, event: StrategyEvent) -> StrategyEvent:
@@ -269,7 +272,11 @@ class StrategyRunner:
             raise RuntimeError("evaluate_rules requires an active update snapshot")
         first: Rule | None = None
         for index, rule in enumerate(step.rules):
-            outcome = self.evaluator.evaluate(rule.condition, self._context)
+            try:
+                outcome = self.evaluator.evaluate(rule.condition, self._context)
+            except PlanConditionError as exc:
+                name = f" ({rule.name})" if rule.name else ""
+                raise PlanConditionError(f"WHEN in {step.key}/rule[{index}]{name}: {exc}") from exc
             if type(outcome) is not bool:
                 raise PlanConditionError(
                     f"WHEN in {step.key} rule[{index}] did not evaluate to a boolean"
@@ -305,26 +312,29 @@ class StrategyRunner:
         Resolve arguments immediately before invocation and pass only
         downstream dependencies. Recovered orders bypass resolution.
         """
+        identity = None
         try:
-            outcome = action.act(self.resolve_arguments(action))
+            arguments = self.resolve_arguments(action)
+            identity = arguments.identity
+            outcome = action.act(arguments)
             if not isinstance(outcome, ActionOutcome):
                 raise TypeError("Action.act must return an ActionOutcome")
             if outcome is OrderOutcome.SHUTDOWN:
                 return outcome  # Intentional stop, not a failed or completed action.
             if outcome is RunOutcome.UNRESOLVED:
-                self.suspend(f"{action.verb}: unresolved execution")
+                self.suspend(f"{action.verb}: unresolved execution", identity=identity)
             elif outcome is RunOutcome.ADVANCE:
-                self.advance_step()
+                self.advance_step(identity=identity)
             elif not outcome.succeeded:
                 reason = f"{action.verb}: {outcome.value}"
                 if action.on_failure is OnFailure.SUSPEND:
-                    self.suspend(reason)
+                    self.suspend(reason, identity=identity)
                 else:
                     logging.getLogger(__name__).warning("Accepted action failure: %s", reason)
             return outcome
         except Exception as exc:
             if not self.suspended:
-                self.suspend(f"{action.verb} failed: {exc}")
+                self.suspend(f"{action.verb} failed: {exc}", identity=identity)
             raise
 
     def resolve_quantity(self, expression: int | Expression | None) -> int | None:
@@ -378,7 +388,7 @@ class StrategyRunner:
             log_sink=self.log_sink, shutdown_requested=self.shutdown_requested,
         )
 
-    def suspend(self, reason: str) -> None:
+    def suspend(self, reason: str, *, identity=None) -> None:
         """Block further updates and record the first suspension transition.
 
         Suspension is runner-owned execution state, not an action or order
@@ -389,10 +399,10 @@ class StrategyRunner:
         self.suspended = True
         self.suspend_reason = reason
         if not already_suspended:
-            self._record(EventKind.RUN_SUSPENDED, data={"reason": reason})
+            self._record(EventKind.RUN_SUSPENDED, data={"reason": reason}, identity=identity)
         logging.getLogger(__name__).error("Strategy %s suspended: %s", self.strategy.id, reason)
 
-    def advance_step(self) -> None:
+    def advance_step(self, *, identity=None) -> None:
         """Apply the active step's declared destination to run state.
 
         Validate the destination and record STEP_ADVANCED before updating
@@ -405,7 +415,7 @@ class StrategyRunner:
             raise ValueError(f"Step {step.key!r} has no destination")
         if destination not in self.strategy.steps:
             raise ValueError(f"Unknown destination step: {destination!r}")
-        self._record(EventKind.STEP_ADVANCED, data={"destination": destination})
+        self._record(EventKind.STEP_ADVANCED, data={"destination": destination}, identity=identity)
         self.active_step_key = destination
 
     def stopping(self) -> bool:

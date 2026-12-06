@@ -202,7 +202,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     strategy_run.add_argument("--journal", metavar="PATH", help="Write dry-run events to a new JSONL file instead of stdout")
     output = strategy_run.add_mutually_exclusive_group()
-    output.add_argument("--pretty", dest="pretty", action="store_true", default=None, help="Pretty-print dry-run journal JSON (default on a terminal)")
+    output.add_argument("--pretty", dest="pretty", action="store_true", default=None, help="Pretty-print non-live journal JSON (default for diagnostics and terminal dry runs)")
     output.add_argument("--jsonl", dest="pretty", action="store_false", help="Emit compact one-event-per-line JSON")
     data = strategy_run.add_mutually_exclusive_group()
     data.add_argument("--data", help="Inline JSON snapshot or array of snapshots (dry run only)")
