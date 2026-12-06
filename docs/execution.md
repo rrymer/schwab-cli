@@ -533,7 +533,7 @@ the loop. HTTP remains synchronous.
 
 ### Diagnostic strategy run
 
-`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations are read-only account/quote snapshots, not ownership evidence. Explicit `--submit` selects the separate durable live execution path. A diagnostic runner may display the account dashboard using `--dashboard`. Pending-order CLI recovery and nonblocking order continuation remain outstanding.
+`tradeplans strategy run plan.yaml [--interval 5] [--once]` loads a validated definition and schedules a diagnostic StrategyRunner through the same cooperative task group. LOG and ADVANCE execute locally, and rule eligibility persists for the current process only. On reaching a trade or cancel action, the runner suspends and returns an error without inventing a fill, advancing past the action, reserving an order, or activating an instance. Observations use read-only account/quote snapshots and zero attributed holdings for a fresh diagnostic instance. ADOPT stops explicitly without claiming ownership; single long standard equity option and equity account quantities are supported. Explicit `--submit` selects the separate durable live execution path. A diagnostic runner may display the account dashboard using `--dashboard`. Pending-order CLI recovery and nonblocking order continuation remain outstanding.
 
 ### Dry run and journal inspection
 

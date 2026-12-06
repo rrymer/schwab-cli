@@ -35,7 +35,7 @@ class StrategyRunTests(unittest.TestCase):
             path = Path(root) / "plan.yaml"
             path.write_text(PLAN, encoding="utf-8")
             with (patch("tradeplans.conf.ensure_config_file"),
-                  patch("tradeplans.execution.runner.schwab_snapshot", return_value={}) as snapshot,
+                  patch("tradeplans.monitoring.strategy.schwab_snapshot", return_value={}) as snapshot,
                   redirect_stdout(StringIO()) as out):
                 self.assertEqual(main(["strategy", "run", str(path), "--once"]), 0)
             snapshot.assert_called_once()
@@ -50,7 +50,7 @@ class StrategyRunTests(unittest.TestCase):
             path.write_text(PLAN.replace('{action: LOG, message: "hello"}',
                                          '{action: BUY, target: shares, sizing: 1}'), encoding="utf-8")
             with (patch("tradeplans.conf.ensure_config_file"),
-                  patch("tradeplans.execution.runner.schwab_snapshot", return_value={}),
+                  patch("tradeplans.monitoring.strategy.schwab_snapshot", return_value={}),
                   patch("tradeplans.brokers.schwab.orders.submit_order") as submit,
                   patch("tradeplans.store.database.connect") as connect,
                   redirect_stdout(StringIO()), redirect_stderr(StringIO()) as errors):
@@ -131,10 +131,48 @@ class StrategyRunTests(unittest.TestCase):
                 with (self.subTest(flags=flags),
                       patch("tradeplans.conf.ensure_config_file"),
                       patch("tradeplans.brokers.schwab.contracts.resolve_option", return_value=contract) as resolve,
-                      patch("tradeplans.execution.runner.schwab_snapshot", return_value={}),
+                      patch("tradeplans.monitoring.strategy.schwab_snapshot", return_value={}),
                       patch("tradeplans.execution.simulation.schwab_snapshot", return_value={}),
                       patch("tradeplans.brokers.schwab.transport.SchwabHTTPTransport") as transport,
                       redirect_stdout(StringIO()), redirect_stderr(StringIO())):
                     self.assertEqual(main(["strategy", "run", "--plan", str(path), "--once", *flags]), 0)
                     resolve.assert_called_once_with(name)
                     transport.assert_not_called()
+
+    def test_diagnostic_option_adoption_reads_account_without_claiming(self):
+        from datetime import datetime, timezone
+        from decimal import Decimal
+        from tradeplans.strategy.contracts import Option, Equity
+        name = "IBIT  261231P00025000"
+        contract = Option(name=name, underlying=Equity("IBIT"),
+            expiration=datetime(2026, 12, 31, 21, tzinfo=timezone.utc),
+            strike=Decimal("25"), right=Option.Right.PUT, multiplier=Decimal("100"),
+            settlement_type=Option.Settlement.PHYSICAL, exercise_type=Option.Exercise.AMERICAN)
+        source = PLAN.replace("shares: {type: EQUITY, symbol: SPY}", """long_put:
+      type: OPTIONS
+      legs:
+        - {side: BUY, underlying: IBIT, right: PUT, strike: 25, expiration: "2026-12-31", ratio: 1}""")
+        source = source.replace('when: {op: "*"}', """when: {op: AND, args: [
+            {op: "==", args: [{ref: positions.long_put.quantity}, 0]},
+            {op: ">=", args: [{ref: account.positions.long_put.quantity}, 4]}]}""")
+        source = source.replace('{action: LOG, message: "hello"}',
+                                '{action: ADOPT, target: long_put, quantity: 4, on_failure: SUSPEND}')
+        with TemporaryDirectory() as root:
+            path = Path(root) / "plan.yaml"
+            path.write_text(source, encoding="utf-8")
+            holdings = [{"securitiesAccount": {"positions": [
+                {"instrument": {"assetType": "OPTION", "symbol": name},
+                 "longQuantity": 4, "shortQuantity": 0}]}}]
+            with (patch("tradeplans.conf.ensure_config_file"),
+                  patch("tradeplans.brokers.schwab.contracts.resolve_option", return_value=contract),
+                  patch("tradeplans.brokers.schwab.api.get_positions", return_value=holdings),
+                  patch("tradeplans.store.database.connect") as connect,
+                  patch("tradeplans.brokers.schwab.transport.SchwabHTTPTransport") as transport,
+                  redirect_stdout(StringIO()) as out, redirect_stderr(StringIO()) as errors):
+                self.assertEqual(main(["strategy", "run", str(path), "--once"]), 1)
+            self.assertIn('"kind":"RULE_INVOKED"', out.getvalue())
+            self.assertNotIn('"kind":"POSITION_ADOPTED"', out.getvalue())
+            self.assertNotIn('"kind":"RULE_COMPLETED"', out.getvalue())
+            self.assertIn("no ownership recorded", errors.getvalue())
+            connect.assert_not_called()
+            transport.assert_not_called()

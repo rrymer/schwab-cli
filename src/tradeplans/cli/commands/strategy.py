@@ -66,8 +66,10 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
     from tradeplans.brokers.schwab.contracts import resolve_option
     from tradeplans.strategy.resolver import ContractResolver
     plan = get_loader(args.path, resolver=ContractResolver(resolve_option)).load()
+    from tradeplans.monitoring.strategy import schwab_snapshot
     runner = StrategyRunner(
         plan, poll_seconds=args.interval, order_executor=diagnostic_order,
+        observations=lambda: schwab_snapshot(plan, simulated_positions={}, read_account_positions=True),
         log_sink=lambda message: print(json.dumps({"mode": "diagnostic", "plan": plan.id,
             "action": "LOG", "message": message}), flush=True),
     )
@@ -76,7 +78,7 @@ def run_task(args: argparse.Namespace, *, journal_stream=None) -> Task:
                                 definition_hash=sha256(Path(args.path).expanduser().read_bytes()).hexdigest())
     runner._record(EventKind.PLAN_VERSION_ACTIVATED, data={"diagnostic": True, "plan": plan.id})
     print(f"Diagnostic strategy run: {plan.id}; no live orders or durable activation. "
-          "Position observations are account totals, not strategy ownership.", flush=True)
+          "Account holdings are read-only; attributed strategy holdings start at zero.", flush=True)
 
     def update() -> bool:
         finished = runner.update()
