@@ -117,3 +117,23 @@ class AdoptionTests(TestCase):
             with self.session("first") as journal:
                 self.start(journal).update()
                 self.assertEqual(journal.owned_legs("shares"), {("EQUITY", "SPY"): 4})
+
+    def test_transient_adoption_updates_next_snapshot_without_database(self):
+        from io import StringIO
+        from tradeplans.execution.runner import StrategyRunner
+        from tradeplans.execution.state import StdoutJournal
+        journal = StdoutJournal(StringIO())
+        service = AccountAdopter(self.plan, journal, 'account', instance_id='test', definition_hash='hash')
+        runner = StrategyRunner(self.plan, journal=journal, adopter=service, observations=service.snapshot)
+        runner.initialize_execution(instance_id='test', definition_hash='hash')
+        self.assertEqual(service.snapshot()['positions.shares.quantity'], 0)
+        runner.update()
+        self.assertEqual(runner.active_step_key, 'manage')
+        self.assertEqual(service.snapshot()['positions.shares.quantity'], 1)
+        runner.update()
+        self.assertEqual(runner.active_step_key, 'manage')
+        fresh = AccountAdopter(self.plan, StdoutJournal(StringIO()), 'account', instance_id='other', definition_hash='hash')
+        self.assertEqual(fresh.snapshot()['positions.shares.quantity'], 0)
+        with patch('tradeplans.execution.adoption.api.get_positions', return_value=[{'securitiesAccount': {'positions': []}}]):
+            with self.assertRaisesRegex(JournalError, 'differ'):
+                service.snapshot()

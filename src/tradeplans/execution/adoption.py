@@ -3,7 +3,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 
 from tradeplans.brokers.schwab import api
-from tradeplans.execution.state import EventKind, StrategyEvent
+from tradeplans.execution.state import EventKind, StrategyEvent, StdoutJournal, append_checked
 from tradeplans.monitoring.strategy import schwab_snapshot
 from tradeplans.store.journal import JournalError, _integer
 from tradeplans.strategy.core import EquityPosition, OptionsPosition, LegSide
@@ -20,11 +20,21 @@ def position_key(position):
 
 
 class AccountAdopter:
-    def __init__(self, strategy, journal, account_hash):
-        if sha256(account_hash.encode()).hexdigest() != journal.account_key:
-            raise JournalError("Account binding differs from journal")
+    def __init__(self, strategy, journal, account_hash, *, instance_id=None, definition_hash=None):
+        if journal.durable:
+            if sha256(account_hash.encode()).hexdigest() != journal.account_key:
+                raise JournalError("Account binding differs from journal")
+            self.instance_id, self.definition_hash = journal.instance_id, journal.definition_hash
+        elif isinstance(journal, StdoutJournal) and instance_id and definition_hash:
+            self.instance_id, self.definition_hash = instance_id, definition_hash
+        else:
+            raise JournalError("Transient adoption requires a stdout journal and execution identity")
+        self._transient_owned = {}
+        self._transient_paths = set()
         self.strategy, self.journal, self.account_hash = strategy, journal, account_hash
         self.keys = {alias: position_key(position) for alias, position in strategy.positions.items()}
+        if not journal.durable and len(set(self.keys.values())) != len(self.keys):
+            raise JournalError("Diagnostic position aliases must identify distinct instruments")
 
     def holdings(self):
         accounts = api.get_positions(account_hash=self.account_hash)
@@ -74,7 +84,9 @@ class AccountAdopter:
             check(order)
 
     def verify_claims(self, holdings):
-        for key, quantity in self.journal.account_owned_legs().items():
+        claims = (self.journal.account_owned_legs() if self.journal.durable else
+                  {self.keys[alias]: qty for alias, qty in self._transient_owned.items()})
+        for key, quantity in claims.items():
             if key not in self.keys.values():
                 continue
             actual = holdings.get(key, 0)
@@ -95,8 +107,9 @@ class AccountAdopter:
         self.check_orders()
         holdings = self.holdings()
         self.verify_claims(holdings)
-        owned = {alias: self.journal.owned_legs(alias).get(key, 0)
-                 for alias, key in self.keys.items()}
+        owned = ({alias: self.journal.owned_legs(alias).get(key, 0)
+                  for alias, key in self.keys.items()} if self.journal.durable else
+                 dict(self._transient_owned))
         account = {alias: holdings.get(key, 0) for alias, key in self.keys.items()}
         return schwab_snapshot(self.strategy, simulated_positions=owned, account_positions=account)
 
@@ -106,9 +119,21 @@ class AccountAdopter:
         holdings = self.holdings()
         self.verify_claims(holdings)
         event = StrategyEvent(kind=EventKind.POSITION_ADOPTED,
-            instance_id=self.journal.instance_id, definition_hash=self.journal.definition_hash,
+            instance_id=self.instance_id, definition_hash=self.definition_hash,
             step_key=step, action_path=action_path, invocation_id=invocation_id,
             data={"target": action.target, "legs": [
                 {"asset_type": key[0], "symbol": key[1], "quantity": quantity}],
                 "observed_quantity": holdings.get(key, 0)})
-        self.journal.adopt_position(event, holdings=holdings, requested={key: quantity})
+        if self.journal.durable:
+            self.journal.adopt_position(event, holdings=holdings, requested={key: quantity})
+        else:
+            if action.target in self._transient_owned or action_path in self._transient_paths:
+                raise JournalError("Target already adopted")
+            if type(quantity) is not int or quantity <= 0 or holdings.get(key, 0) < quantity:
+                raise JournalError("Insufficient account holdings for diagnostic adoption")
+            # Local hypothetical attribution, not an exclusive account claim.
+            from dataclasses import replace
+            event = replace(event, data={**event.data, "diagnostic": True, "durable": False})
+            append_checked(self.journal, event)
+            self._transient_owned[action.target] = quantity
+            self._transient_paths.add(action_path)
